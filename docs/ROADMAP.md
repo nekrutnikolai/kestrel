@@ -1,6 +1,6 @@
 # Kestrel — Execution Roadmap
 
-This roadmap breaks Kestrel into six incremental, testable phases. Each phase produces a runnable macOS app with clear acceptance criteria so work can proceed cleanly across future sessions.
+This roadmap breaks Kestrel into six incremental, testable phases. Each phase produces a runnable native macOS app adhering to [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines) with clear acceptance criteria so work can proceed cleanly across future sessions.
 
 ---
 

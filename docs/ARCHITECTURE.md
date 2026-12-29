@@ -1,6 +1,6 @@
 # Kestrel — Technical Architecture & Proposal
 
-This document details how Kestrel works end-to-end across **RAW imaging**, **Apple Photos integration**, **automatic group detection**, **Metal focus stacking & panorama stitching**, and **hybrid offline/online wildlife species identification**.
+This document details how Kestrel works end-to-end across **RAW imaging**, **Apple Photos integration**, **automatic group detection**, **Metal focus stacking & panorama stitching**, and **hybrid offline/online wildlife species identification**, with all UI and interaction contracts aligned to [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines).
 
 ---
 
@@ -145,7 +145,7 @@ Users can always override any auto-group (`Split Group`, `Merge Selected`, or `C
 Naive global sharpness fails in wildlife photography because sharp background foliage outscores a shallow-DOF shot of a bird. Kestrel scores each frame inside a burst using a **subject-masked quality score**:
 
 1. **Subject Mask (ANE):**
-   - Run `VNRecognizeAnimalsRequest` + `VNGenerateForegroundInstanceMaskRequest` (falling back to `VNGenerateAttentionBasedSaliencyImageRequest` for non-animal scenes).
+   - Run `VNGenerateForegroundInstanceMaskRequest` + `VNClassifyImageRequest` (falling back to `VNGenerateObjectnessBasedSaliencyImageRequest` for cluttered scenes, and optional `MDv6-mit-yolov9-c` / `MDv1000` when the wildlife pack is installed). *(Note: Apple's `VNRecognizeAnimalsRequest` only detects domestic cats and dogs and is not used for general wildlife.)*
    - Weight the head/eye region higher when animal landmarks or upper-saliency peaks are detected.
 2. **In-Mask Sharpness (Metal / Accelerate):**
    - Compute high-frequency gradient energy (Tenengrad / Sobel magnitude + Laplacian variance) **strictly inside the subject mask**, normalized by mask luminance to avoid high-ISO noise masquerading as sharpness.
@@ -198,19 +198,19 @@ Designed for wide habitat vistas and multi-frame landscape sweeps:
 
 ## 7. Wildlife Species Identification (Offline-First + Optional Online Lookup)
 
-Apple's built-in `Vision` framework detects generic animal categories (e.g., `bird`, `fox`, `deer`), not exact species. Kestrel uses a **two-stage offline ANE pipeline** with an **optional, explicit online verification tier**.
+Apple's built-in `Vision` framework provides foreground instance masks and coarse scene tags (`VNGenerateForegroundInstanceMaskRequest`, `VNClassifyImageRequest`), not fine-grained species IDs (and `VNRecognizeAnimalsRequest` only detects domestic cats and dogs). Kestrel uses a **two-stage offline ANE pipeline** with an **optional, explicit online verification tier** (see [Species ID Research](SPECIES_ID_RESEARCH.md) for full Apple Silicon benchmarks).
 
 ### Tier 1 — Offline ANE Species Identification (Default, 100% Private)
 1. **Animal Detection & Tight Crop:**
-   - First pass: `VNRecognizeAnimalsRequest` + `VNGenerateForegroundInstanceMaskRequest` (built-in, zero bundle size).
-   - Optional enhanced detector: Core ML–converted **MegaDetector** (dramatically improves recall on small, distant, or camouflaged wildlife—birds in canopy, mammals at dusk, reptiles/insects).
+   - First pass: `VNGenerateForegroundInstanceMaskRequest` + `VNClassifyImageRequest` (built-in, zero bundle size).
+   - Enhanced detector (model pack): Core ML–converted **MegaDetector (`MDv6-mit-yolov9-c` / `MDv1000-redwood`)** for high recall on small, distant, or camouflaged wildlife and multi-subject separation.
    - Crop tightly around each detected animal with ~15% padding before classification (huge accuracy gain on telephoto shots where the subject is only 5–15% of the frame).
 2. **Fine-Grained Species Classifier (Core ML on ANE):**
-   - Run an open, iNaturalist/TreeOfLife-trained Core ML `.mlpackage` (e.g., **BioCLIP / BioCLIP-2** image encoder with precomputed species text embeddings, or an **iNat21 ConvNeXt / EVA-02** classifier covering 10,000+ taxa) quantized to FP16/INT8 for sub-50 ms inference on the Neural Engine.
+   - Run MIT-licensed **BioCLIP 2 (`ViT-L/14`, Default Pack)** or **BioCLIP 2.5 Huge (`ViT-H/14`, Pro Pack)** split into ≤300 MB Core ML `.mlmodelc` chunks so 100% of transformer ops stay on the Apple Neural Engine (verified via `MLComputePlan`), paired with a precomputed all-kingdom species embedding bank (explicitly covering reptiles, amphibians, and fish).
    - **Model Delivery:** Keep the base macOS app lightweight; download/verify the species model pack on first opt-in enablement (stored in `~/Library/Application Support/Kestrel/Models/`), allowing model updates without reinstalling the app.
 3. **Spatiotemporal Geo-Prior Re-ranking (Offline):**
-   - Read EXIF GPS coordinates (or user-supplied shoot region) + capture month.
-   - Apply a lightweight offline species-range prior (coarse H3/geohash occurrence table derived from open biodiversity data like iNaturalist/GBIF) to re-rank top-$K$ visual logits—preventing European lookalikes from outranking North American species shot in Colorado, for example.
+   - Read EXIF GPS coordinates (or user-supplied shoot region / camera clock-offset recovery) + capture month.
+   - Apply a lightweight offline species-range prior (GBIF CC0/CC-BY H3 seasonal occurrence SQLite + optional SINR neural prior) plus a worldwide sanity check (`FAR_MARGIN`) and taxonomic roll-up (`species → genus → family`).
 4. **Output:**
    - Top-3 candidates with **Common Name**, **Scientific Name**, **Taxonomic Group** (Bird, Mammal, Insect, Reptile, Plant, etc.), and **Confidence Score**.
    - Auto-grouped under sidebar **By Species** smart filters and written to IPTC/XMP keywords (`species:Falco sparverius`, `American Kestrel`) upon export/Apple Photos ingest.
@@ -223,8 +223,8 @@ When offline confidence is low (e.g., `< 70%`), juvenile plumage is ambiguous, o
   - Even when enabled, **never uploads in the background silently** unless the user explicitly clicks **"Verify Online"** (or enables an explicit "Auto-verify low-confidence picks" toggle).
   - **Minimal Payload:** Sends *only* a downscaled (~1024 px max edge) JPEG crop of the detected animal, stripping all camera EXIF/serial metadata—optionally attaching only coarsened coordinates (~10 km precision) + month if the user opts into geographic filtering.
 - **Pluggable Online Providers:**
-  1. **iNaturalist Taxa / Vision Lookup** (or compatible biodiversity API) — returns authoritative taxonomy, regional occurrence likelihood, and links to reference field photos.
-  2. **Optional BYO Vision-LLM Provider** (user supplies their own API key/endpoint) — useful for hard field-mark explanations (e.g., *"Why is this a Cooper's Hawk rather than a Sharp-shinned Hawk? Note the graduated tail feathers and strong supraorbital ridge."*).
+  1. **Candidate-Grounded BYO Vision-LLM Provider** (user supplies their own Gemini / Claude / OpenAI API key in macOS Keychain) — receives the cropped animal + Top-5 local BioCLIP candidates + coarsened region/month to verify diagnostic field marks and explain reasoning.
+  2. **Optional BYO Pl@ntNet API** — official commercial-allowed flora specialist (500 free IDs/day, 87k+ plant species). *(Note: iNaturalist's undocumented `/v1/computervision/score_image` endpoint is intentionally avoided; public `/v1/taxa` links are used for reference only.)*
 - **Local Caching:** Confirmed IDs are cached per asset hash so the same photo/burst never needs repeated network lookups, and confirming an ID on one frame can propagate to the entire burst with one click.
 
 ---

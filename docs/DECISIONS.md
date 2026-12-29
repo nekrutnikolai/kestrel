@@ -1,6 +1,6 @@
 # Kestrel — Architectural Decision Records (ADRs)
 
-Key design trade-offs captured upfront so future implementation sessions have clear defaults while keeping reversible seams where opinions may evolve.
+Key design trade-offs captured upfront so future implementation sessions have clear defaults while keeping reversible seams where opinions may evolve. All user-facing workflows, controls, and macOS system integrations follow [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines).
 
 ---
 
@@ -67,4 +67,4 @@ Key design trade-offs captured upfront so future implementation sessions have cl
 
 1. **Primary camera body / RAW formats to test first:** Which camera(s) (e.g., Sony ARW, Canon CR3, Nikon NEF, Fujifilm RAF, OM/Olympus ORF) should be in the initial Phase 0 test suite?
 2. **Preferred master format sent to Apple Photos:** 10-bit HEIF (tiny, HDR-ready, great for iCloud) vs. 16-bit TIFF (maximum editability, large) vs. full-quality JPEG? (Plan: default to 10-bit HEIF or high-quality JPEG for Apple Photos with a 1-click setting for 16-bit TIFF.)
-3. **Initial Wildlife Species Model Pack:** Start with **BioCLIP / BioCLIP-2** (flexible zero-shot + broad Tree of Life coverage, great for birds/mammals/insects/plants) or a dedicated **iNat21 ConvNeXt/ViT** classifier? (Recommended: start with BioCLIP/BioCLIP-2 + offline regional species list embeddings so adding/updating species requires no retraining.)
+3. **Initial Wildlife Species Model Pack *(Resolved — see [SPECIES_ID_RESEARCH.md](SPECIES_ID_RESEARCH.md))*:** Use MIT-licensed **BioCLIP 2 (`ViT-L/14`) + `MDv6-mit-yolov9-c`** as the Default Pack and **BioCLIP 2.5 Huge (`ViT-H/14`, 4-part ANE split) + `MDv1000-redwood`** as the optional Pro Pack, paired with a CC0/CC-BY GBIF H3 offline geo-prior (avoiding `iNat21` `CC-BY-NC-4.0` checkpoints and `SpeciesNet`'s narrow 2.5k-taxon camera-trap taxonomy).

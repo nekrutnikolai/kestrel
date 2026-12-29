@@ -38,8 +38,11 @@ TestFixtures/RAW/
 *.tif
 *.tiff
 
-# Local Kestrel caches
+# Local Kestrel caches & app bundles
 .kestrel/
+dist/
+*.app
+*.icns
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
