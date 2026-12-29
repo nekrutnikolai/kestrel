@@ -1,4 +1,8 @@
-# Kestrel
+<p align="center">
+  <img src="assets/kestrel-icon.png" alt="Kestrel app icon" width="144" height="144">
+</p>
+
+<h1 align="center">Kestrel</h1>
 
 **Kestrel** is a native, Apple Silicon hardware-accelerated macOS app for **group-first RAW photo triage**, **focus stacking**, **panorama stitching**, and **wildlife species identification**—designed around [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines).
 
