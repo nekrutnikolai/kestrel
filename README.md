@@ -1,5 +1,9 @@
 <p align="center">
-  <img src="assets/kestrel-icon.png" alt="Kestrel app icon" width="144" height="144">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/kestrel-icon-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/kestrel-icon.png">
+    <img src="assets/kestrel-icon.png" alt="Kestrel app icon" width="144" height="144">
+  </picture>
 </p>
 
 <h1 align="center">Kestrel</h1>
