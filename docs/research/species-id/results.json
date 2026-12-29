@@ -1,0 +1,165 @@
+{
+  "date": "2026-12-29",
+  "hardware": "Apple M2 laptop, 24 GB",
+  "model": "hf-hub:imageomics/bioclip-2.5-vith14",
+  "compute": {
+    "fp32": {
+      "crops_per_s": 5.8916,
+      "weights_gb": 2.5283,
+      "peak_gb": 3.2678,
+      "finite": true
+    },
+    "fp16": {
+      "crops_per_s": 6.6815,
+      "weights_gb": 1.2642,
+      "peak_gb": 2.1943,
+      "finite": true,
+      "cos_mean": 1.0,
+      "cos_min": 0.9997,
+      "same_answer": 120,
+      "same_top": 120,
+      "conf_mean": 0.0003,
+      "conf_max": 0.003
+    },
+    "bf16": {
+      "crops_per_s": 3.7556,
+      "weights_gb": 1.2642,
+      "peak_gb": 2.1943,
+      "finite": true,
+      "cos_mean": 0.9999,
+      "cos_min": 0.9982,
+      "same_answer": 120,
+      "same_top": 120,
+      "conf_mean": 0.001,
+      "conf_max": 0.012
+    },
+    "ne": {
+      "crops_per_s": 14.7863,
+      "load_s": 13.5872,
+      "cos_mean": 0.9997,
+      "cos_min": 0.9962,
+      "same_answer": 119,
+      "same_top": 120,
+      "conf_mean": 0.005,
+      "conf_max": 0.293
+    },
+    "cpu": {
+      "crops_per_s": 5.4983
+    },
+    "coreml_gpu": {
+      "crops_per_s": 6.0506
+    }
+  },
+  "compute_notes": "409 crops, 120 photos. fp32/fp16/bf16 are PyTorch MPS at batch 16; ne (4 parts), cpu and coreml_gpu are Core ML FP16, one crop at a time. same_answer and cos are against fp32.",
+  "mps_fp16_crops_per_s_by_batch": {
+    "1": 5.6993,
+    "2": 6.081,
+    "4": 6.2731,
+    "8": 6.4673,
+    "16": 6.5954,
+    "32": 6.7337
+  },
+  "text_encoder_per_s": 46.3259,
+  "stage_seconds_per_photo": {
+    ".cr2": {
+      "decode": 0.0507,
+      "vision": 0.1377,
+      "crop_and_thumbnails": 0.2367,
+      "bioclip_gpu": 0.5583,
+      "crops": 3.5,
+      "n": 6
+    },
+    ".dng": {
+      "decode": 0.2093,
+      "vision": 0.1027,
+      "crop_and_thumbnails": 0.1451,
+      "bioclip_gpu": 0.4153,
+      "crops": 2.5,
+      "n": 6
+    },
+    ".heic": {
+      "decode": 0.2254,
+      "vision": 0.1592,
+      "crop_and_thumbnails": 0.3702,
+      "bioclip_gpu": 0.418,
+      "crops": 2.5,
+      "n": 6
+    },
+    ".jpg": {
+      "decode": 0.0222,
+      "vision": 0.0709,
+      "crop_and_thumbnails": 0.0919,
+      "bioclip_gpu": 0.4771,
+      "crops": 3.0,
+      "n": 12
+    }
+  },
+  "library_ne_vs_gpu": {
+    "photos_compared": 1744,
+    "same_result": 1738,
+    "changed": 6,
+    "crops_total": 5257,
+    "image_stage_s_gpu": 925,
+    "image_stage_s_ne": 411.5572,
+    "cos_mean": 0.9996,
+    "cos_min": 0.9803
+  },
+  "verified_inat_test": {
+    "n": 264,
+    "top1_species": 246,
+    "top1_genus": 254,
+    "top1_family": 259,
+    "named_species_conf_ge_90": [
+      184,
+      185
+    ],
+    "named_species_conf_70_89": [
+      37,
+      40
+    ],
+    "by_group": {
+      "Plantae": {
+        "top1": 63,
+        "n": 66
+      },
+      "Aves": {
+        "top1": 49,
+        "n": 50
+      },
+      "Mammalia": {
+        "top1": 16,
+        "n": 16
+      },
+      "Fungi": {
+        "top1": 23,
+        "n": 27
+      },
+      "Amphibia": {
+        "top1": 16,
+        "n": 16
+      },
+      "Actinopterygii": {
+        "top1": 24,
+        "n": 25
+      },
+      "Reptilia": {
+        "top1": 22,
+        "n": 25
+      },
+      "Insecta": {
+        "top1": 28,
+        "n": 34
+      },
+      "Arachnida": {
+        "top1": 5,
+        "n": 5
+      }
+    }
+  },
+  "eye_checked_random_sample": {
+    "Plausible": 27,
+    "Correct": 63,
+    "No name given": 2,
+    "Likely wrong": 4
+  }
+}
