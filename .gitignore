@@ -1,0 +1,45 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode & SwiftPM
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+xcuserdata/
+
+# Compiled shaders & binary model weights
+*.metallib
+*.mlmodelc/
+*.mlpackage/
+Models/weights/
+
+# Local test fixtures & RAW scratch data
+TestFixtures/RAW/
+*.CR2
+*.CR3
+*.ARW
+*.NEF
+*.RAF
+*.ORF
+*.RW2
+*.DNG
+*.tif
+*.tiff
+
+# Local Kestrel caches
+.kestrel/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
