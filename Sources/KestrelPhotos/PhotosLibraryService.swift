@@ -249,14 +249,14 @@ public final class PhotosLibraryService: @unchecked Sendable {
     ///
     /// Args:
     ///   albumID: The `PHAssetCollection.localIdentifier` of the album to read.
-    ///   limit: Maximum number of most recent photos to fetch (`0` loads all photos in user albums; defaults to `1000` for huge smart libraries).
+    ///   limit: Maximum number of most recent photos to fetch (`0` loads all photos in the album, including full system Smart Albums).
     ///
     /// Returns:
     ///   Chronologically sorted `PhotoAsset` values ready for instant grouping and filmstrip rendering.
     ///
     /// Throws:
     ///   `PhotosServiceError.unauthorized` if Photos access is not granted, or `CancellationError`.
-    public func fetchAssets(inAlbumID albumID: String, limit: Int = 1_000) async throws -> [PhotoAsset] {
+    public func fetchAssets(inAlbumID albumID: String, limit: Int = 0) async throws -> [PhotoAsset] {
         guard currentAccessState().canRead else {
             throw PhotosServiceError.unauthorized
         }
@@ -270,30 +270,35 @@ public final class PhotosLibraryService: @unchecked Sendable {
             let rawIDs = Self.fetchRAWAssetIdentifiers()
             try Task.checkCancellation()
 
+            let applyRecentCap = (collection.assetCollectionType == .smartAlbum && limit > 0)
             let options = PHFetchOptions()
             options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
-            options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-            // User albums load completely by default; huge system smart albums honor `limit`.
-            if collection.assetCollectionType == .smartAlbum && limit > 0 {
+            if applyRecentCap {
+                options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
                 options.fetchLimit = limit
+            } else {
+                // Full-library / full-album load: sort ascending directly in PhotoKit's SQLite index.
+                options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
             }
 
             let result = PHAsset.fetchAssets(in: collection, options: options)
             var assets: [PhotoAsset] = []
             assets.reserveCapacity(result.count)
 
-            var index = result.count
+            let totalCount = result.count
+            var step = 0
             result.enumerateObjects { phAsset, _, stop in
                 if Task.isCancelled {
                     stop.pointee = true
                     return
                 }
+                step += 1
+                let displayOrdinal = applyRecentCap ? (totalCount - step + 1) : step
                 let localID = phAsset.localIdentifier
                 let isRAW = rawIDs.contains(localID)
                 let shortCode = String(localID.prefix(8))
                 let extLabel = isRAW ? "RAW" : "IMG"
-                let displayName = "\(extLabel)_\(String(format: "%04d", index))_\(shortCode)"
-                index -= 1
+                let displayName = "\(extLabel)_\(String(format: "%04d", displayOrdinal))_\(shortCode)"
 
                 let meta = EXIFMetadata(
                     captureDate: phAsset.creationDate,
@@ -347,7 +352,8 @@ public final class PhotosLibraryService: @unchecked Sendable {
     public func loadThumbnail(
         localIdentifier: String,
         targetSize: CGSize = CGSize(width: 320, height: 320),
-        fastFormat: Bool = false
+        fastFormat: Bool = false,
+        allowNetworkAccess: Bool = true
     ) async throws -> CGImage {
         try Task.checkCancellation()
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
@@ -359,7 +365,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
         let options = PHImageRequestOptions()
         options.deliveryMode = fastFormat ? .fastFormat : .highQualityFormat
         options.resizeMode = .fast
-        options.isNetworkAccessAllowed = true
+        options.isNetworkAccessAllowed = allowNetworkAccess
 
         struct Gate {
             var resumed = false

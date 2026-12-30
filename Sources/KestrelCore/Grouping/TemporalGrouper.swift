@@ -47,6 +47,7 @@ public struct TemporalGrouper: Sendable {
         }
         buckets.append(current)
 
+        var seenIDs = Set<String>()
         return buckets.enumerated().map { idx, bucket in
             let kind: GroupKind = bucket.count > 1 ? .burst : .single
             let recommendedID: String?
@@ -57,8 +58,11 @@ public struct TemporalGrouper: Sendable {
                 recommendedID = nil
             }
 
+            let baseID = "group-\(bucket[0].id)"
+            let uniqueID = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)-\(idx)"
+
             return PhotoGroup(
-                id: "group-\(idx)-\(bucket[0].id)",
+                id: uniqueID,
                 kind: kind,
                 assetIDs: bucket.map(\.id),
                 recommendedAssetID: recommendedID,

@@ -71,8 +71,16 @@ public final class KestrelAppState {
 
     // MARK: - Asset, Group & Insights Filter State
 
-    public var assets: [PhotoAsset] = []
-    public var groups: [PhotoGroup] = []
+    public var assets: [PhotoAsset] = [] {
+        didSet {
+            rebuildAssetIndexes()
+        }
+    }
+    public var groups: [PhotoGroup] = [] {
+        didSet {
+            rebuildGroupIndexes()
+        }
+    }
     public var groupFilter: GroupFilter = .all
     public var insightsDrilldownFilter: InsightsDrilldownFilter?
     public var speciesFilterLabel: String?
@@ -174,9 +182,15 @@ public final class KestrelAppState {
 
     // MARK: - Concurrency, Key Monitor & Bounded LRU Tracking
 
+    @ObservationIgnored private var assetIndexByID: [String: Int] = [:]
+    @ObservationIgnored private var cachedAssetsByIDStorage: [String: PhotoAsset]?
+    @ObservationIgnored private var groupIndexByID: [String: Int] = [:]
+    @ObservationIgnored private var owningGroupIDByAssetID: [String: String] = [:]
+
     private var sourceGeneration: UInt64 = 0
     private var sourceLoadTask: Task<Void, Never>?
     private var groupRefinementTask: Task<Void, Never>?
+    private var activeGroupScoringTask: Task<Void, Never>?
     private var decodeTask: Task<Void, Never>?
     private var burstScoringTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
@@ -185,7 +199,49 @@ public final class KestrelAppState {
     private var thumbnailLRUOrder: [String] = []
     private let maxCachedThumbnails = 320
     private let maxConcurrentThumbnailLoads = 6
+    private let maxPendingThumbnails = 96
     private var pendingThumbnailQueue: [PhotoAsset] = []
+
+    private func rebuildAssetIndexes() {
+        cachedAssetsByIDStorage = nil
+        var idxMap: [String: Int] = [:]
+        idxMap.reserveCapacity(assets.count)
+        for (i, item) in assets.enumerated() where idxMap[item.id] == nil {
+            idxMap[item.id] = i
+        }
+        assetIndexByID = idxMap
+    }
+
+    private func rebuildGroupIndexes() {
+        var gIdx: [String: Int] = [:]
+        gIdx.reserveCapacity(groups.count)
+        var ownerMap: [String: String] = [:]
+        ownerMap.reserveCapacity(max(groups.count, assets.count))
+        for (i, group) in groups.enumerated() {
+            if gIdx[group.id] == nil {
+                gIdx[group.id] = i
+            }
+            for assetID in group.assetIDs where ownerMap[assetID] == nil {
+                ownerMap[assetID] = group.id
+            }
+        }
+        groupIndexByID = gIdx
+        owningGroupIDByAssetID = ownerMap
+    }
+
+    /// Cached `O(1)` `[assetID: PhotoAsset]` dictionary invalidated only when `assets` mutates.
+    public var assetsByIDSnapshot: [String: PhotoAsset] {
+        _ = assets.count
+        if let existing = cachedAssetsByIDStorage {
+            return existing
+        }
+        let built = Dictionary(
+            assets.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        cachedAssetsByIDStorage = built
+        return built
+    }
 
     /// Creates an empty `KestrelAppState` with zero synchronous I/O or shader compilation.
     ///
@@ -481,7 +537,7 @@ public final class KestrelAppState {
 
     /// Aggregated `ShootInsightsSnapshot` computed dynamically over currently filtered groups.
     public var currentInsightsSnapshot: ShootInsightsSnapshot {
-        let lookup = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
+        let lookup = assetsByIDSnapshot
         let targetGroups = groupsMatchingToolbarAndSpeciesFilters()
         return ShootInsightsAggregator.aggregate(
             groups: targetGroups,
@@ -505,26 +561,32 @@ public final class KestrelAppState {
     }
 
     public var selectedAsset: PhotoAsset? {
-        guard let id = selectedAssetID else { return nil }
-        return assets.first { $0.id == id }
+        asset(forID: selectedAssetID)
     }
 
     public var selectedGroup: PhotoGroup? {
-        guard let id = selectedGroupID else { return nil }
-        return groups.first { $0.id == id }
+        group(forID: selectedGroupID)
     }
 
     public var displayedFilmstripAssets: [PhotoAsset] {
         if let group = selectedGroup {
-            let lookup = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
-            return group.assetIDs.compactMap { lookup[$0] }
+            return group.assetIDs.compactMap { asset(forID: $0) }
         }
         return assets
     }
 
     public func asset(forID id: String?) -> PhotoAsset? {
         guard let id else { return nil }
-        return assets.first { $0.id == id }
+        _ = assets.count
+        guard let idx = assetIndexByID[id], assets.indices.contains(idx) else { return nil }
+        return assets[idx]
+    }
+
+    public func group(forID id: String?) -> PhotoGroup? {
+        guard let id else { return nil }
+        _ = groups.count
+        guard let idx = groupIndexByID[id], groups.indices.contains(idx) else { return nil }
+        return groups[idx]
     }
 
     public func showTransientHUD(_ message: String) {
@@ -592,7 +654,7 @@ public final class KestrelAppState {
         let photoSource = services.photoSource
         sourceLoadTask = Task {
             do {
-                var loaded = try await photoSource.fetchAlbumAssets(albumID: album.id, limit: 1_000)
+                var loaded = try await photoSource.fetchAlbumAssets(albumID: album.id, limit: 0)
                 guard gen == self.sourceGeneration, !Task.isCancelled else { return }
                 loaded = await self.mergeCatalogState(into: loaded)
                 guard gen == self.sourceGeneration, !Task.isCancelled else { return }
@@ -684,9 +746,9 @@ public final class KestrelAppState {
     public func selectAsset(id: String, forceReload: Bool = false) {
         guard forceReload || selectedAssetID != id else { return }
         selectedAssetID = id
-        if let owningGroup = groups.first(where: { $0.assetIDs.contains(id) }),
-           selectedGroupID != owningGroup.id {
-            selectedGroupID = owningGroup.id
+        if let owningGroupID = owningGroupIDByAssetID[id],
+           selectedGroupID != owningGroupID {
+            selectedGroupID = owningGroupID
         }
         if !isCompareModeActive {
             resetViewportTransform()
@@ -702,6 +764,7 @@ public final class KestrelAppState {
         errorMessage = nil
 
         loadFullResolution(for: id, fullSensorResolution: isCompareModeActive && zoomScale > 1.5)
+        ensureSelectedGroupScoredIfNeeded()
     }
 
     public func selectAdjacentAsset(offset: Int) {
@@ -743,7 +806,8 @@ public final class KestrelAppState {
 
     public func setPickState(_ state: PickState, forAssetID targetID: String? = nil, advance: Bool = false) {
         guard let id = targetID ?? selectedAssetID,
-              let idx = assets.firstIndex(where: { $0.id == id }) else { return }
+              let idx = assetIndexByID[id],
+              assets.indices.contains(idx) else { return }
         let previousState = assets[idx].pickState
         guard previousState != state else {
             if advance { selectAdjacentAsset(offset: 1) }
@@ -866,16 +930,21 @@ public final class KestrelAppState {
         }
     }
 
-    // MARK: - Bounded Thumbnail Pipeline
+    // MARK: - Bounded Thumbnail Pipeline (LIFO Viewport Prioritization)
 
     public func requestThumbnailIfNeeded(for asset: PhotoAsset) {
         if thumbnails[asset.id] != nil {
             touchThumbnailLRU(asset.id)
             return
         }
-        guard thumbnailTasks[asset.id] == nil,
-              !pendingThumbnailQueue.contains(where: { $0.id == asset.id }) else {
+        guard thumbnailTasks[asset.id] == nil else {
             return
+        }
+        if let existingIdx = pendingThumbnailQueue.firstIndex(where: { $0.id == asset.id }) {
+            pendingThumbnailQueue.remove(at: existingIdx)
+        } else if pendingThumbnailQueue.count >= maxPendingThumbnails {
+            // Drop oldest off-screen queued tile when scrolling rapidly across large 20,000+ photo libraries.
+            pendingThumbnailQueue.removeFirst()
         }
         pendingThumbnailQueue.append(asset)
         pumpThumbnailQueue()
@@ -883,7 +952,8 @@ public final class KestrelAppState {
 
     private func pumpThumbnailQueue() {
         while thumbnailTasks.count < maxConcurrentThumbnailLoads, !pendingThumbnailQueue.isEmpty {
-            let asset = pendingThumbnailQueue.removeFirst()
+            // LIFO: serve the tiles currently on screen first after a rapid scroll jump.
+            let asset = pendingThumbnailQueue.removeLast()
             guard thumbnails[asset.id] == nil, thumbnailTasks[asset.id] == nil else { continue }
 
             let photoSource = services.photoSource
@@ -928,7 +998,7 @@ public final class KestrelAppState {
 
     private func loadFullResolution(for assetID: String, fullSensorResolution: Bool) {
         decodeTask?.cancel()
-        guard let asset = assets.first(where: { $0.id == assetID }) else { return }
+        guard let asset = asset(forID: assetID) else { return }
 
         isDecodingFullImage = true
         let renderer = services.imageRenderer
@@ -971,7 +1041,7 @@ public final class KestrelAppState {
                 try Task.checkCancellation()
                 guard self.selectedAssetID == assetID else { return }
 
-                if let idx = self.assets.firstIndex(where: { $0.id == assetID }) {
+                if let idx = self.assetIndexByID[assetID], self.assets.indices.contains(idx) {
                     if let updatedMeta = decoded.updatedMetadata {
                         self.assets[idx].metadata = updatedMeta
                     }
@@ -999,10 +1069,44 @@ public final class KestrelAppState {
         }
     }
 
-    // MARK: - Decoupled Grouping & Burst Ranking
+    // MARK: - Decoupled Progressive Grouping & Chunked Burst Ranking
+
+    private struct EpisodeSlice {
+        let range: Range<Int>
+        var isMultiFrameCandidate: Bool { range.count > 1 }
+    }
+
+    /// Partitions chronologically ordered assets into self-contained episode slices separated by >12s gaps
+    /// so chunked Vision multi-signal refinement never splits across a focus-bracket or panorama boundary.
+    private nonisolated static func buildEpisodeSlices(
+        for sortedAssets: [PhotoAsset],
+        episodeGapSeconds: TimeInterval
+    ) -> [EpisodeSlice] {
+        guard !sortedAssets.isEmpty else { return [] }
+        var slices: [EpisodeSlice] = []
+        var sliceStart = 0
+        for idx in 1..<sortedAssets.count {
+            let prevDate = sortedAssets[idx - 1].metadata.captureDate
+            let currDate = sortedAssets[idx].metadata.captureDate
+            let shouldSplit: Bool
+            if let p = prevDate, let c = currDate {
+                shouldSplit = abs(c.timeIntervalSince(p)) > episodeGapSeconds
+            } else {
+                shouldSplit = true
+            }
+            if shouldSplit {
+                slices.append(EpisodeSlice(range: sliceStart..<idx))
+                sliceStart = idx
+            }
+        }
+        slices.append(EpisodeSlice(range: sliceStart..<sortedAssets.count))
+        return slices
+    }
 
     private func applyLoadedAssets(_ loaded: [PhotoAsset], generation: UInt64) async {
         groupRefinementTask?.cancel()
+        activeGroupScoringTask?.cancel()
+        burstScoringTask?.cancel()
         self.assets = loaded
         self.insightsDrilldownFilter = nil
         self.speciesFilterLabel = nil
@@ -1015,7 +1119,7 @@ public final class KestrelAppState {
         let grouper = services.grouper
         let gapSeconds = burstMaxGapSeconds
 
-        // Stage 1 (<50 ms): Immediately paint baseline temporal groups & select the first frame.
+        // Stage 1 (<50-100 ms even on 25,000+ photos): Immediately paint baseline temporal groups.
         let baselineGroups = await grouper.classifyGroups(
             assets: loaded,
             maxBurstGapSeconds: gapSeconds,
@@ -1024,89 +1128,266 @@ public final class KestrelAppState {
         guard self.sourceGeneration == generation, !Task.isCancelled else { return }
         self.groups = baselineGroups
 
-        if let firstGroup = baselineGroups.first {
-            selectedGroupID = firstGroup.id
-            if let firstAsset = firstGroup.primaryAssetID {
-                selectAsset(id: firstAsset)
+        // For Smart Albums (Recents, RAW, Favorites), select the newest group at the bottom just like Apple Photos;
+        // for shoot folders and user albums, start at the first group.
+        let prefersNewestInitialSelection: Bool
+        if case let .photosAlbum(album) = activeSource {
+            prefersNewestInitialSelection = album.isSmartAlbum
+        } else {
+            prefersNewestInitialSelection = false
+        }
+        let initialGroup = prefersNewestInitialSelection ? baselineGroups.last : baselineGroups.first
+        if let initialGroup {
+            selectedGroupID = initialGroup.id
+            if let initialAsset = initialGroup.primaryAssetID {
+                selectAsset(id: initialAsset)
             }
         }
 
-        // Stage 2: Refine multi-signal groups asynchronously with previews, then rank bursts.
+        // Stage 2 + 3: Stream Vision multi-signal refinement & burst ranking in newest-first local-only chunks
+        // of up to 12 multi-frame episodes so 20,000+ photo libraries stay responsive and never trigger mass iCloud pulls.
+        let episodeGap = max(12.0, gapSeconds)
+        let slices = Self.buildEpisodeSlices(for: loaded, episodeGapSeconds: episodeGap)
+
+        struct RefinementChunk {
+            let sliceIndices: [Int]
+            let assetRange: Range<Int>
+            let hasMultiFrameEpisode: Bool
+        }
+
+        var chunks: [RefinementChunk] = []
+        var currentIndices: [Int] = []
+        var multiFrameCount = 0
+        let maxMultiFrameEpisodesPerChunk = 12
+
+        for (sIdx, slice) in slices.enumerated() {
+            currentIndices.append(sIdx)
+            if slice.isMultiFrameCandidate {
+                multiFrameCount += 1
+            }
+            if multiFrameCount >= maxMultiFrameEpisodesPerChunk {
+                let firstStart = slices[currentIndices[0]].range.lowerBound
+                let lastEnd = slices[currentIndices[currentIndices.count - 1]].range.upperBound
+                chunks.append(
+                    RefinementChunk(
+                        sliceIndices: currentIndices,
+                        assetRange: firstStart..<lastEnd,
+                        hasMultiFrameEpisode: true
+                    )
+                )
+                currentIndices.removeAll(keepingCapacity: true)
+                multiFrameCount = 0
+            }
+        }
+        if !currentIndices.isEmpty {
+            let firstStart = slices[currentIndices[0]].range.lowerBound
+            let lastEnd = slices[currentIndices[currentIndices.count - 1]].range.upperBound
+            chunks.append(
+                RefinementChunk(
+                    sliceIndices: currentIndices,
+                    assetRange: firstStart..<lastEnd,
+                    hasMultiFrameEpisode: multiFrameCount > 0
+                )
+            )
+        }
+
+        let multiFrameChunkIndices = chunks.indices.filter { chunks[$0].hasMultiFrameEpisode }
+        guard !multiFrameChunkIndices.isEmpty else { return }
+
+        // Order chunks newest-first, boosting whichever chunk contains the user's currently selected asset to #1.
+        let selectedIdx = selectedAssetID.flatMap { assetIndexByID[$0] }
+        var executionOrder = Array(multiFrameChunkIndices.reversed())
+        if let selectedIdx,
+           let priorityPos = executionOrder.firstIndex(where: { chunks[$0].assetRange.contains(selectedIdx) }),
+           priorityPos > 0 {
+            let boosted = executionOrder.remove(at: priorityPos)
+            executionOrder.insert(boosted, at: 0)
+        }
+
         let photoSource = services.photoSource
+        let activeCatalog = catalog
+        isRankingBursts = true
+
         groupRefinementTask = Task { [weak self] in
             guard let self else { return }
-            let refined = await grouper.classifyGroups(
-                assets: loaded,
-                maxBurstGapSeconds: gapSeconds
-            ) { item in
-                try await photoSource.loadThumbnail(for: item, maxPixelSize: 512, fastFormat: false)
-            }
-            guard self.sourceGeneration == generation, !Task.isCancelled else { return }
-
-            let currentAssetID = self.selectedAssetID
-            self.groups = refined
-
-            if let currentAssetID,
-               let matchingGroup = refined.first(where: { $0.assetIDs.contains(currentAssetID) }) {
-                self.selectedGroupID = matchingGroup.id
-            } else if let firstGroup = refined.first {
-                self.selectedGroupID = firstGroup.id
-                if self.selectedAssetID == nil, let firstAsset = firstGroup.primaryAssetID {
-                    self.selectAsset(id: firstAsset)
+            defer {
+                if self.sourceGeneration == generation {
+                    self.isRankingBursts = false
                 }
             }
 
-            self.startBackgroundBurstRanking(generation: generation)
+            // Initialize per-chunk group segments from Stage 1 baseline groups so refined chunks splice cleanly in O(chunks).
+            var groupsByChunk: [[PhotoGroup]] = chunks.map { chunk in
+                let chunkAssets = Array(loaded[chunk.assetRange])
+                let idSet = Set(chunkAssets.map(\.id))
+                return baselineGroups.filter { grp in
+                    guard let firstID = grp.assetIDs.first else { return false }
+                    return idSet.contains(firstID)
+                }
+            }
+
+            for chunkIndex in executionOrder {
+                guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+                let chunk = chunks[chunkIndex]
+                // Pull latest asset metadata/scores (in case catalog or on-demand scoring already populated scores).
+                let chunkAssets = Array(self.assets[chunk.assetRange])
+
+                let refinedChunkGroups = await Task.detached(priority: .utility) {
+                    await grouper.classifyGroups(
+                        assets: chunkAssets,
+                        maxBurstGapSeconds: gapSeconds
+                    ) { item in
+                        try await photoSource.loadThumbnail(
+                            for: item,
+                            maxPixelSize: 384,
+                            fastFormat: false,
+                            allowNetworkAccess: false
+                        )
+                    }
+                }.value
+
+                guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+
+                // Rank only multi-frame bursts in this chunk that lack persisted sharpness scores.
+                let unrankedBursts = refinedChunkGroups.filter { grp in
+                    guard grp.kind == .burst, grp.assetIDs.count > 1 else { return false }
+                    return grp.recommendedAssetID == nil
+                }
+
+                var finalChunkGroups = refinedChunkGroups
+                var newChunkScores: [String: Double] = [:]
+
+                if !unrankedBursts.isEmpty {
+                    let rankedResult = await Task.detached(priority: .utility) {
+                        await grouper.rankBursts(
+                            assets: chunkAssets,
+                            groups: unrankedBursts
+                        ) { item in
+                            try await photoSource.loadThumbnail(
+                                for: item,
+                                maxPixelSize: 384,
+                                fastFormat: false,
+                                allowNetworkAccess: false
+                            )
+                        }
+                    }.value
+
+                    if Task.isCancelled || self.sourceGeneration != generation { return }
+                    newChunkScores = rankedResult.scores
+                    let recByGroupID = Dictionary(
+                        uniqueKeysWithValues: rankedResult.groups.map { ($0.id, $0.recommendedAssetID) }
+                    )
+                    for idx in finalChunkGroups.indices {
+                        if let rec = recByGroupID[finalChunkGroups[idx].id] {
+                            finalChunkGroups[idx].recommendedAssetID = rec
+                        }
+                    }
+
+                    if let activeCatalog, !newChunkScores.isEmpty {
+                        let scoresToPersist = newChunkScores
+                        let chunkLookup = Dictionary(
+                            chunkAssets.map { ($0.id, $0) },
+                            uniquingKeysWith: { first, _ in first }
+                        )
+                        Task.detached(priority: .background) {
+                            for (assetID, score) in scoresToPersist {
+                                if let existing = chunkLookup[assetID] {
+                                    try? await activeCatalog.saveState(
+                                        assetID: assetID,
+                                        pickState: existing.pickState,
+                                        sharpnessScore: score,
+                                        speciesLabel: existing.speciesLabel
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+
+                for (assetID, score) in newChunkScores {
+                    if let aIdx = self.assetIndexByID[assetID], self.assets.indices.contains(aIdx) {
+                        self.assets[aIdx].sharpnessScore = score
+                    }
+                }
+
+                groupsByChunk[chunkIndex] = finalChunkGroups
+                let currentAssetID = self.selectedAssetID
+                self.groups = groupsByChunk.flatMap { $0 }
+
+                if let currentAssetID,
+                   let ownerGroupID = self.owningGroupIDByAssetID[currentAssetID] {
+                    self.selectedGroupID = ownerGroupID
+                }
+
+                await Task.yield()
+            }
         }
     }
 
-    private func startBackgroundBurstRanking(generation: UInt64) {
-        burstScoringTask?.cancel()
-        let burstGroups = groups.filter { $0.kind == .burst }
-        guard !burstGroups.isEmpty else { return }
+    /// Scores the user's actively selected multi-frame burst on demand (with iCloud network access allowed)
+    /// when selecting an older or cloud-evicted burst before background chunk scoring has populated its crown.
+    private func ensureSelectedGroupScoredIfNeeded() {
+        guard let activeGroup = selectedGroup,
+              activeGroup.kind == .burst,
+              activeGroup.assetIDs.count > 1,
+              activeGroup.recommendedAssetID == nil else {
+            return
+        }
 
-        isRankingBursts = true
+        let targetGroupID = activeGroup.id
+        let memberAssets = activeGroup.assetIDs.compactMap { asset(forID: $0) }
+        guard memberAssets.count > 1 else { return }
+
+        activeGroupScoringTask?.cancel()
+        let generation = sourceGeneration
         let grouper = services.grouper
         let photoSource = services.photoSource
         let activeCatalog = catalog
-        let snapshotAssets = assets
-        let snapshotGroups = groups
 
-        burstScoringTask = Task.detached(priority: .utility) { [weak self] in
-            let ranked = await grouper.rankBursts(assets: snapshotAssets, groups: snapshotGroups) { item in
-                try await photoSource.loadThumbnail(for: item, maxPixelSize: 512, fastFormat: false)
-            }
-            if Task.isCancelled { return }
+        activeGroupScoringTask = Task { [weak self] in
+            guard let self else { return }
+            let ranked = await Task.detached(priority: .userInitiated) {
+                await grouper.rankBursts(
+                    assets: memberAssets,
+                    groups: [activeGroup]
+                ) { item in
+                    try await photoSource.loadThumbnail(
+                        for: item,
+                        maxPixelSize: 512,
+                        fastFormat: false,
+                        allowNetworkAccess: true
+                    )
+                }
+            }.value
 
-            if let activeCatalog {
-                let lookup = Dictionary(uniqueKeysWithValues: snapshotAssets.map { ($0.id, $0) })
-                for (assetID, score) in ranked.scores {
-                    if Task.isCancelled { return }
-                    if let existing = lookup[assetID] {
-                        try? await activeCatalog.saveState(
-                            assetID: assetID,
-                            pickState: existing.pickState,
-                            sharpnessScore: score,
-                            speciesLabel: existing.speciesLabel
-                        )
-                    }
+            guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+            for (assetID, score) in ranked.scores {
+                if let aIdx = self.assetIndexByID[assetID], self.assets.indices.contains(aIdx) {
+                    self.assets[aIdx].sharpnessScore = score
                 }
             }
+            if let recommended = ranked.groups.first?.recommendedAssetID,
+               let gIdx = self.groupIndexByID[targetGroupID],
+               self.groups.indices.contains(gIdx) {
+                self.groups[gIdx].recommendedAssetID = recommended
+            }
 
-            await MainActor.run {
-                guard let self, self.sourceGeneration == generation, !Task.isCancelled else { return }
-                for idx in self.assets.indices {
-                    if let s = ranked.scores[self.assets[idx].id] {
-                        self.assets[idx].sharpnessScore = s
+            if let activeCatalog, !ranked.scores.isEmpty {
+                let lookup = Dictionary(memberAssets.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+                Task.detached(priority: .utility) {
+                    for (assetID, score) in ranked.scores {
+                        if let existing = lookup[assetID] {
+                            try? await activeCatalog.saveState(
+                                assetID: assetID,
+                                pickState: existing.pickState,
+                                sharpnessScore: score,
+                                speciesLabel: existing.speciesLabel
+                            )
+                        }
                     }
                 }
-                let rankedLookup = Dictionary(uniqueKeysWithValues: ranked.groups.map { ($0.id, $0.recommendedAssetID) })
-                for gIdx in self.groups.indices {
-                    if let rec = rankedLookup[self.groups[gIdx].id] {
-                        self.groups[gIdx].recommendedAssetID = rec
-                    }
-                }
-                self.isRankingBursts = false
             }
         }
     }
@@ -1135,6 +1416,8 @@ public final class KestrelAppState {
     private func clearCurrentImages() {
         groupRefinementTask?.cancel()
         groupRefinementTask = nil
+        activeGroupScoringTask?.cancel()
+        activeGroupScoringTask = nil
         decodeTask?.cancel()
         burstScoringTask?.cancel()
         ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)

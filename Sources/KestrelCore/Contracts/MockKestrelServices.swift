@@ -117,8 +117,14 @@ public enum MockKestrelServices {
         func scanFolder(url: URL) async throws -> [PhotoAsset] {
             try await folderScanner.scan(folderURL: url)
         }
-        func loadThumbnail(for asset: PhotoAsset, maxPixelSize: Int, fastFormat: Bool) async throws -> CGImage {
-            makePlaceholderImage(width: min(maxPixelSize, 256), height: min(maxPixelSize, 192))
+        func loadThumbnail(
+            for asset: PhotoAsset,
+            maxPixelSize: Int,
+            fastFormat: Bool,
+            allowNetworkAccess: Bool
+        ) async throws -> CGImage {
+            _ = (asset, fastFormat, allowNetworkAccess)
+            return makePlaceholderImage(width: min(maxPixelSize, 256), height: min(maxPixelSize, 192))
         }
     }
 

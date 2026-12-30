@@ -258,8 +258,14 @@ struct LiveMetalViewportProvider: ViewportSurfaceProvider {
         onDoubleClick: @escaping () -> Void,
         onHighZoomRequested: @escaping () -> Void
     ) -> AnyView {
-        if let mtlTexture = frame?.backendObject as? MTLTexture {
-            return AnyView(
+        let mtlTexture = frame?.backendObject as? MTLTexture
+        let transientCG = (mtlTexture == nil) ? (fallbackImage ?? frame?.previewCGImage) : nil
+
+        // Keep `MetalImageViewport` (`InteractiveMTKView`) permanently mounted across frame transitions
+        // at exact 0pt full-bleed aspect-fit geometry so switching photos never tears down the NSView
+        // and never triggers padding/scale jumps or cross-fade animations.
+        return AnyView(
+            ZStack {
                 MetalImageViewport(
                     metalContext: metalContext,
                     texture: mtlTexture,
@@ -272,19 +278,20 @@ struct LiveMetalViewportProvider: ViewportSurfaceProvider {
                     onDoubleClick: onDoubleClick,
                     onHighZoomRequested: onHighZoomRequested
                 )
-            )
-        }
-        return FallbackViewportSurfaceProvider().makeViewport(
-            frame: frame,
-            fallbackImage: fallbackImage,
-            zoomScale: zoomScale,
-            panOffset: panOffset,
-            drawableSize: drawableSize,
-            exposureEV: exposureEV,
-            focusPeaking: focusPeaking,
-            accessibilityDescription: accessibilityDescription,
-            onDoubleClick: onDoubleClick,
-            onHighZoomRequested: onHighZoomRequested
+
+                if let cgImage = transientCG {
+                    Image(decorative: cgImage, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .scaleEffect(CGFloat(zoomScale.wrappedValue))
+                        .allowsHitTesting(false)
+                }
+            }
+            .transaction { tx in
+                tx.disablesAnimations = true
+                tx.animation = nil
+            }
         )
     }
 }
@@ -324,13 +331,23 @@ struct LivePhotoSourceAdapter: PhotoSourceService {
         try await folderScanner.scan(folderURL: url)
     }
 
-    func loadThumbnail(for asset: PhotoAsset, maxPixelSize: Int, fastFormat: Bool) async throws -> CGImage {
+    func loadThumbnail(
+        for asset: PhotoAsset,
+        maxPixelSize: Int,
+        fastFormat: Bool,
+        allowNetworkAccess: Bool
+    ) async throws -> CGImage {
         switch asset.origin {
         case let .localFile(url):
             return try await rawDecoder.decodePreview(from: url, maxPixelSize: maxPixelSize)
         case let .photoLibrary(localID):
             let size = CGSize(width: maxPixelSize, height: maxPixelSize)
-            return try await photosService.loadThumbnail(localIdentifier: localID, targetSize: size, fastFormat: fastFormat)
+            return try await photosService.loadThumbnail(
+                localIdentifier: localID,
+                targetSize: size,
+                fastFormat: fastFormat,
+                allowNetworkAccess: allowNetworkAccess
+            )
         }
     }
 

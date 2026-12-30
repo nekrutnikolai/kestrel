@@ -46,11 +46,15 @@ public struct FallbackViewportSurfaceProvider: ViewportSurfaceProvider {
                         Image(decorative: cgImage, scale: 1.0)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .scaleEffect(CGFloat(zoomScale.wrappedValue))
-                            .padding(16)
                             .onTapGesture(count: 2, perform: onDoubleClick)
                             .accessibilityLabel(accessibilityDescription)
                     }
+                }
+                .transaction { tx in
+                    tx.disablesAnimations = true
+                    tx.animation = nil
                 }
                 .onAppear {
                     if geo.size.width > 0 && geo.size.height > 0 {

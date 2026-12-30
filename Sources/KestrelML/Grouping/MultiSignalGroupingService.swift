@@ -928,7 +928,8 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
     // MARK: - Helpers
 
     private func materializeGroups(from clusters: [([PhotoAsset], GroupKind)]) -> [PhotoGroup] {
-        clusters.enumerated().compactMap { idx, entry in
+        var seenIDs = Set<String>()
+        return clusters.enumerated().compactMap { idx, entry in
             let (members, kind) = entry
             guard let first = members.first else { return nil }
 
@@ -940,8 +941,11 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                 recommendedID = nil
             }
 
+            let baseID = "group-\(first.id)"
+            let uniqueID = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)-\(idx)"
+
             return PhotoGroup(
-                id: "group-\(idx)-\(first.id)",
+                id: uniqueID,
                 kind: members.count > 1 ? kind : .single,
                 assetIDs: members.map(\.id),
                 recommendedAssetID: recommendedID,

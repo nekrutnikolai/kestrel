@@ -25,6 +25,10 @@ public struct KestrelRootView: View {
                 .navigationSplitViewColumnWidth(min: 225, ideal: 255, max: 320)
         } detail: {
             detailWorkspace
+                .transaction { tx in
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                }
                 .inspector(isPresented: $state.showInspector) {
                     InspectorView(state: state)
                         .inspectorColumnWidth(min: 255, ideal: 280, max: 350)
@@ -157,7 +161,7 @@ public struct KestrelRootView: View {
         List(selection: Binding(
             get: { state.selectedGroupID },
             set: { newID in
-                if let newID, let group = state.groups.first(where: { $0.id == newID }) {
+                if let newID, let group = state.group(forID: newID) {
                     state.selectGroup(group)
                 }
             }
@@ -275,7 +279,7 @@ public struct KestrelRootView: View {
 
                 if state.isCompareModeActive && (state.selectedGroup?.count ?? 0) > 1 {
                     LoupeCompareView(state: state)
-                } else if state.activeFrame != nil || state.activeFallbackImage != nil {
+                } else if !state.assets.isEmpty {
                     ZStack {
                         state.viewportProvider.makeViewport(
                             frame: state.activeFrame,

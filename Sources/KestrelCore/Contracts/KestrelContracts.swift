@@ -430,7 +430,24 @@ public protocol PhotoSourceService: Sendable {
     func fetchAlbums() async throws -> [LibraryAlbum]
     func fetchAlbumAssets(albumID: String, limit: Int) async throws -> [PhotoAsset]
     func scanFolder(url: URL) async throws -> [PhotoAsset]
-    func loadThumbnail(for asset: PhotoAsset, maxPixelSize: Int, fastFormat: Bool) async throws -> CGImage
+    func loadThumbnail(
+        for asset: PhotoAsset,
+        maxPixelSize: Int,
+        fastFormat: Bool,
+        allowNetworkAccess: Bool
+    ) async throws -> CGImage
+}
+
+public extension PhotoSourceService {
+    /// Convenience overload permitting iCloud network thumbnail fetches for interactive UI surfaces.
+    func loadThumbnail(for asset: PhotoAsset, maxPixelSize: Int, fastFormat: Bool) async throws -> CGImage {
+        try await loadThumbnail(
+            for: asset,
+            maxPixelSize: maxPixelSize,
+            fastFormat: fastFormat,
+            allowNetworkAccess: true
+        )
+    }
 }
 
 /// Abstracts Tier 1 preview upload and Tier 2 16-bit GPU RAW demosaicing into opaque `RenderedFrame` handles.

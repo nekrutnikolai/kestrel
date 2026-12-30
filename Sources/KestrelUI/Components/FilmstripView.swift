@@ -43,7 +43,12 @@ struct FilmstripView: View {
             }
             .onChange(of: state.selectedAssetID) { _, newID in
                 if let newID {
-                    proxy.scrollTo(newID, anchor: .center)
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        proxy.scrollTo(newID, anchor: .center)
+                    }
                 }
             }
         }

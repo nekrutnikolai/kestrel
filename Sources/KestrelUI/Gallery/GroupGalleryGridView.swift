@@ -78,10 +78,6 @@ public struct GroupGalleryGridView: View {
 
     public var body: some View {
         let visibleGroups = state.filteredGroups
-        let assetsByID = Dictionary(
-            state.assets.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
 
         ZStack(alignment: .bottomTrailing) {
             Self.surfaceColor
@@ -98,7 +94,7 @@ public struct GroupGalleryGridView: View {
                 } else if visibleGroups.isEmpty {
                     emptyFilteredPlaceholder
                 } else {
-                    galleryScrollGrid(groups: visibleGroups, assetsByID: assetsByID)
+                    galleryScrollGrid(groups: visibleGroups)
                 }
             }
 
@@ -162,8 +158,7 @@ public struct GroupGalleryGridView: View {
     // MARK: - Adaptive Lazy Grid
 
     private func galleryScrollGrid(
-        groups: [PhotoGroup],
-        assetsByID: [String: PhotoAsset]
+        groups: [PhotoGroup]
     ) -> some View {
         let minWidth = max(Self.tileSizeRange.lowerBound, min(Self.tileSizeRange.upperBound, state.galleryTileSize))
         let columns = [
@@ -174,7 +169,7 @@ public struct GroupGalleryGridView: View {
             ScrollView(.vertical) {
                 LazyVGrid(columns: columns, alignment: .leading, spacing: 16) {
                     ForEach(groups) { group in
-                        let members = group.assetIDs.compactMap { assetsByID[$0] }
+                        let members = group.assetIDs.compactMap { state.asset(forID: $0) }
                         let hasMergedMaster =
                             (group.kind == .focusBracket && state.focusStackResults[group.id] != nil) ||
                             (group.kind == .panorama && state.panoramaResults[group.id] != nil)
@@ -197,7 +192,17 @@ public struct GroupGalleryGridView: View {
             }
             .onChange(of: state.selectedGroupID) { _, newGroupID in
                 if let newGroupID {
-                    proxy.scrollTo(newGroupID)
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        proxy.scrollTo(newGroupID)
+                    }
+                }
+            }
+            .onAppear {
+                if let initialGroupID = state.selectedGroupID {
+                    proxy.scrollTo(initialGroupID, anchor: .bottom)
                 }
             }
         }

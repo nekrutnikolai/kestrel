@@ -42,10 +42,7 @@ public struct ShootInsightsView: View {
 
     public var body: some View {
         let snapshot = state.currentInsightsSnapshot
-        let assetsByID = Dictionary(
-            state.assets.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let assetsByID = state.assetsByIDSnapshot
 
         ZStack {
             Self.surfaceColor
