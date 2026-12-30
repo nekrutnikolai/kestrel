@@ -1,7 +1,5 @@
 import AppKit
-import KestrelCompute
 import KestrelCore
-import KestrelPhotos
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -197,10 +195,10 @@ public struct KestrelRootView: View {
             ZStack {
                 Color(red: 0.118, green: 0.118, blue: 0.125)
 
-                if let metalContext = state.metalContext, state.activeTexture != nil {
-                    MetalImageViewport(
-                        metalContext: metalContext,
-                        texture: state.activeTexture,
+                if state.activeFrame != nil || state.activeFallbackImage != nil {
+                    state.viewportProvider.makeViewport(
+                        frame: state.activeFrame,
+                        fallbackImage: state.activeFallbackImage,
                         zoomScale: $state.zoomScale,
                         panOffset: $state.panOffset,
                         drawableSize: $state.viewportDrawableSize,
@@ -210,12 +208,6 @@ public struct KestrelRootView: View {
                         onDoubleClick: { state.toggleZoom100() },
                         onHighZoomRequested: { state.upgradeToFullSensorIfNeeded() }
                     )
-                } else if let fallback = state.activeFallbackImage {
-                    Image(decorative: fallback, scale: 1.0)
-                        .resizable()
-                        .aspectRatio(contentMode: .fit)
-                        .padding(16)
-                        .accessibilityLabel(canvasAccessibilityLabel)
                 } else if state.isLoadingSource {
                     ProgressView()
                         .controlSize(.regular)

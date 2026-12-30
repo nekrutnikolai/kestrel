@@ -1,0 +1,382 @@
+import Foundation
+
+/// Active drill-down filter applied when clicking a map cluster or chart bar in `Insights` (`⌘3`).
+public struct InsightsDrilldownFilter: Equatable, Hashable, Sendable {
+    public let title: String
+    public let matchingGroupIDs: Set<String>
+
+    /// Creates an Insights-to-Gallery drill-down filter.
+    ///
+    /// Args:
+    ///   title: Human-readable filter chip label (e.g., `"600+ mm"` or `"American Kestrel"`).
+    ///   matchingGroupIDs: Set of `PhotoGroup.id` values matching the clicked slice.
+    public init(title: String, matchingGroupIDs: Set<String>) {
+        self.title = title
+        self.matchingGroupIDs = matchingGroupIDs
+    }
+}
+
+/// Geotagged sighting cluster displayed on the `MapKit` sightings map in `Insights`.
+public struct SightingMapCluster: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let latitude: Double
+    public let longitude: Double
+    public let representativeAssetID: String
+    public let groupIDs: [String]
+    public let primarySpeciesName: String?
+    public let primaryTaxonGroup: String?
+
+    /// Creates a clustered map pin model.
+    public init(
+        id: String,
+        latitude: Double,
+        longitude: Double,
+        representativeAssetID: String,
+        groupIDs: [String],
+        primarySpeciesName: String?,
+        primaryTaxonGroup: String?
+    ) {
+        self.id = id
+        self.latitude = latitude
+        self.longitude = longitude
+        self.representativeAssetID = representativeAssetID
+        self.groupIDs = groupIDs
+        self.primarySpeciesName = primarySpeciesName
+        self.primaryTaxonGroup = primaryTaxonGroup
+    }
+
+    /// Number of distinct photo groups (sightings) represented by this map pin.
+    public var sightingCount: Int { groupIDs.count }
+}
+
+/// Ranked wildlife species distribution entry counted by distinct Sightings (Groups), not raw burst frames.
+public struct SpeciesDistributionBin: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { label }
+    public let label: String
+    public let scientificName: String?
+    public let taxonomicGroup: String?
+    public let sightingGroupCount: Int
+    public let totalFrameCount: Int
+    public let matchingGroupIDs: Set<String>
+
+    /// Creates a species distribution bin.
+    public init(
+        label: String,
+        scientificName: String?,
+        taxonomicGroup: String?,
+        sightingGroupCount: Int,
+        totalFrameCount: Int,
+        matchingGroupIDs: Set<String>
+    ) {
+        self.label = label
+        self.scientificName = scientificName
+        self.taxonomicGroup = taxonomicGroup
+        self.sightingGroupCount = sightingGroupCount
+        self.totalFrameCount = totalFrameCount
+        self.matchingGroupIDs = matchingGroupIDs
+    }
+}
+
+/// Binned focal-length histogram bucket for the `Insights` optics chart.
+public struct FocalLengthBin: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let label: String
+    public let orderIndex: Int
+    public let groupCount: Int
+    public let photoCount: Int
+    public let matchingGroupIDs: Set<String>
+
+    /// Creates a focal-length histogram bucket.
+    public init(
+        id: String,
+        label: String,
+        orderIndex: Int,
+        groupCount: Int,
+        photoCount: Int,
+        matchingGroupIDs: Set<String>
+    ) {
+        self.id = id
+        self.label = label
+        self.orderIndex = orderIndex
+        self.groupCount = groupCount
+        self.photoCount = photoCount
+        self.matchingGroupIDs = matchingGroupIDs
+    }
+}
+
+/// Camera body and lens combination usage bar for the `Insights` gear breakdown card.
+public struct GearUsageBin: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { label }
+    public let label: String
+    public let photoCount: Int
+    public let shareFraction: Double
+    public let matchingGroupIDs: Set<String>
+
+    /// Creates a camera/lens breakdown bin.
+    public init(label: String, photoCount: Int, shareFraction: Double, matchingGroupIDs: Set<String>) {
+        self.label = label
+        self.photoCount = photoCount
+        self.shareFraction = shareFraction
+        self.matchingGroupIDs = matchingGroupIDs
+    }
+}
+
+/// Complete aggregated shoot telemetry backing the `Insights` (`⌘3`) view.
+public struct ShootInsightsSnapshot: Equatable, Sendable {
+    public let totalPhotos: Int
+    public let totalGroups: Int
+    public let pickedPhotos: Int
+    public let staleGPSExcludedCount: Int
+    public let mapClusters: [SightingMapCluster]
+    public let speciesBins: [SpeciesDistributionBin]
+    public let focalLengthBins: [FocalLengthBin]
+    public let gearBins: [GearUsageBin]
+
+    /// Whether at least one valid, non-stale geotagged sighting exists (controls map auto-collapse).
+    public var hasValidGeotags: Bool { !mapClusters.isEmpty }
+
+    public static let empty = ShootInsightsSnapshot(
+        totalPhotos: 0,
+        totalGroups: 0,
+        pickedPhotos: 0,
+        staleGPSExcludedCount: 0,
+        mapClusters: [],
+        speciesBins: [],
+        focalLengthBins: [],
+        gearBins: []
+    )
+
+    /// Creates a shoot insights snapshot.
+    public init(
+        totalPhotos: Int,
+        totalGroups: Int,
+        pickedPhotos: Int,
+        staleGPSExcludedCount: Int,
+        mapClusters: [SightingMapCluster],
+        speciesBins: [SpeciesDistributionBin],
+        focalLengthBins: [FocalLengthBin],
+        gearBins: [GearUsageBin]
+    ) {
+        self.totalPhotos = totalPhotos
+        self.totalGroups = totalGroups
+        self.pickedPhotos = pickedPhotos
+        self.staleGPSExcludedCount = staleGPSExcludedCount
+        self.mapClusters = mapClusters
+        self.speciesBins = speciesBins
+        self.focalLengthBins = focalLengthBins
+        self.gearBins = gearBins
+    }
+}
+
+/// Pure value-type analytics engine computing `ShootInsightsSnapshot` from `PhotoAsset` and `PhotoGroup`.
+///
+/// Explicitly excludes vanity telemetry (shutter/aperture/ISO charts), filters `>24h` stale camera GPS fixes,
+/// and counts wildlife distribution by **distinct Sightings (Groups)** rather than raw burst frame counts.
+public enum ShootInsightsAggregator {
+    private static let focalBuckets: [(id: String, label: String, min: Double, max: Double)] = [
+        ("lt35", "<35 mm", 0, 35),
+        ("35_85", "35–85 mm", 35, 85),
+        ("85_200", "85–200 mm", 85, 200),
+        ("200_400", "200–400 mm", 200, 400),
+        ("400_600", "400–600 mm", 400, 600),
+        ("600plus", "600+ mm", 600, .infinity)
+    ]
+
+    /// Computes an `Insights` snapshot over the given visible groups and assets.
+    ///
+    /// Args:
+    ///   groups: Visible `PhotoGroup` collection (respecting active toolbar filters such as `Picked`).
+    ///   assetsByID: Lookup dictionary mapping `PhotoAsset.id` to `PhotoAsset`.
+    ///   predictionsByAssetID: Optional detailed `SpeciesPrediction` lookup keyed by `PhotoAsset.id`.
+    ///
+    /// Returns:
+    ///   Aggregated `ShootInsightsSnapshot` ready for instant `MapKit` and `SwiftCharts` rendering.
+    public static func aggregate(
+        groups: [PhotoGroup],
+        assetsByID: [String: PhotoAsset],
+        predictionsByAssetID: [String: SpeciesPrediction] = [:]
+    ) -> ShootInsightsSnapshot {
+        guard !groups.isEmpty else { return .empty }
+
+        var totalPhotos = 0
+        var pickedPhotos = 0
+        var staleGPSCount = 0
+
+        // Spatial grid (~0.005 deg ~= 500 m) for lightweight deterministic clustering.
+        struct GridAccum {
+            var sumLat: Double = 0
+            var sumLon: Double = 0
+            var count: Int = 0
+            var repAssetID: String
+            var groupIDs: [String] = []
+            var speciesName: String?
+            var taxonGroup: String?
+        }
+        var gridClusters: [String: GridAccum] = [:]
+
+        struct SpeciesAccum {
+            var scientificName: String?
+            var taxonGroup: String?
+            var groupIDs: Set<String> = []
+            var frameCount: Int = 0
+        }
+        var speciesMap: [String: SpeciesAccum] = [:]
+
+        var focalPhotoCounts = [Int](repeating: 0, count: focalBuckets.count)
+        var focalGroupSets = [Set<String>](repeating: [], count: focalBuckets.count)
+
+        var gearPhotoCounts: [String: Int] = [:]
+        var gearGroupSets: [String: Set<String>] = [:]
+
+        for group in groups {
+            let members = group.assetIDs.compactMap { assetsByID[$0] }
+            guard !members.isEmpty else { continue }
+            totalPhotos += members.count
+            pickedPhotos += members.filter { $0.pickState == .picked }.count
+
+            // 1. Group-level Species Sighting tally (1 burst = 1 wildlife sighting, preventing 30fps burst skew).
+            var groupSpeciesLabel: String?
+            var groupScientific: String?
+            var groupTaxon: String?
+            for member in members {
+                if let pred = predictionsByAssetID[member.id] {
+                    groupSpeciesLabel = pred.primary.commonName
+                    groupScientific = pred.primary.scientificName
+                    groupTaxon = pred.primary.taxonomicGroup
+                    break
+                } else if let label = member.speciesLabel, !label.isEmpty {
+                    groupSpeciesLabel = label
+                    break
+                }
+            }
+            if let speciesLabel = groupSpeciesLabel {
+                var entry = speciesMap[speciesLabel] ?? SpeciesAccum(scientificName: groupScientific, taxonGroup: groupTaxon)
+                entry.groupIDs.insert(group.id)
+                entry.frameCount += members.count
+                if entry.scientificName == nil { entry.scientificName = groupScientific }
+                if entry.taxonGroup == nil { entry.taxonGroup = groupTaxon }
+                speciesMap[speciesLabel] = entry
+            }
+
+            // 2. Group-level Geotag pin (excluding stale >24h GPS fixes and near-(0,0) null-island glitches).
+            let primaryAsset = group.primaryAssetID.flatMap { assetsByID[$0] } ?? members[0]
+            if let lat = primaryAsset.metadata.latitude,
+               let lon = primaryAsset.metadata.longitude,
+               abs(lat) <= 90, abs(lon) <= 180,
+               !(abs(lat) < 0.0001 && abs(lon) < 0.0001) {
+                if primaryAsset.metadata.hasLikelyStaleGPSFix {
+                    staleGPSCount += 1
+                } else {
+                    let qLat = Int((lat / 0.005).rounded())
+                    let qLon = Int((lon / 0.005).rounded())
+                    let key = "\(qLat):\(qLon)"
+                    var acc = gridClusters[key] ?? GridAccum(repAssetID: primaryAsset.id)
+                    acc.sumLat += lat
+                    acc.sumLon += lon
+                    acc.count += 1
+                    acc.groupIDs.append(group.id)
+                    if acc.speciesName == nil { acc.speciesName = groupSpeciesLabel }
+                    if acc.taxonGroup == nil { acc.taxonGroup = groupTaxon }
+                    gridClusters[key] = acc
+                }
+            }
+
+            // 3. Per-photo Optics & Gear accounting with group drill-down links.
+            for member in members {
+                if let fl = member.metadata.focalLengthMM, fl > 0 {
+                    if let bIdx = focalBuckets.firstIndex(where: { fl >= $0.min && fl < $0.max }) {
+                        focalPhotoCounts[bIdx] += 1
+                        focalGroupSets[bIdx].insert(group.id)
+                    }
+                }
+
+                let gearLabel = formatGearLabel(for: member.metadata)
+                if let gearLabel {
+                    gearPhotoCounts[gearLabel, default: 0] += 1
+                    gearGroupSets[gearLabel, default: []].insert(group.id)
+                }
+            }
+        }
+
+        let mapClusters: [SightingMapCluster] = gridClusters
+            .sorted { $0.key < $1.key }
+            .map { key, acc in
+                SightingMapCluster(
+                    id: "cluster-\(key)",
+                    latitude: acc.sumLat / Double(max(acc.count, 1)),
+                    longitude: acc.sumLon / Double(max(acc.count, 1)),
+                    representativeAssetID: acc.repAssetID,
+                    groupIDs: acc.groupIDs,
+                    primarySpeciesName: acc.speciesName,
+                    primaryTaxonGroup: acc.taxonGroup
+                )
+            }
+
+        let speciesBins: [SpeciesDistributionBin] = speciesMap
+            .map { label, acc in
+                SpeciesDistributionBin(
+                    label: label,
+                    scientificName: acc.scientificName,
+                    taxonomicGroup: acc.taxonGroup,
+                    sightingGroupCount: acc.groupIDs.count,
+                    totalFrameCount: acc.frameCount,
+                    matchingGroupIDs: acc.groupIDs
+                )
+            }
+            .sorted {
+                if $0.sightingGroupCount != $1.sightingGroupCount {
+                    return $0.sightingGroupCount > $1.sightingGroupCount
+                }
+                return $0.label < $1.label
+            }
+
+        let focalBins: [FocalLengthBin] = focalBuckets.enumerated().compactMap { idx, spec in
+            guard focalPhotoCounts[idx] > 0 else { return nil }
+            return FocalLengthBin(
+                id: spec.id,
+                label: spec.label,
+                orderIndex: idx,
+                groupCount: focalGroupSets[idx].count,
+                photoCount: focalPhotoCounts[idx],
+                matchingGroupIDs: focalGroupSets[idx]
+            )
+        }
+
+        let totalGearPhotos = max(1, gearPhotoCounts.values.reduce(0, +))
+        let gearBins: [GearUsageBin] = gearPhotoCounts
+            .map { label, count in
+                GearUsageBin(
+                    label: label,
+                    photoCount: count,
+                    shareFraction: Double(count) / Double(totalGearPhotos),
+                    matchingGroupIDs: gearGroupSets[label] ?? []
+                )
+            }
+            .sorted {
+                if $0.photoCount != $1.photoCount { return $0.photoCount > $1.photoCount }
+                return $0.label < $1.label
+            }
+
+        return ShootInsightsSnapshot(
+            totalPhotos: totalPhotos,
+            totalGroups: groups.count,
+            pickedPhotos: pickedPhotos,
+            staleGPSExcludedCount: staleGPSCount,
+            mapClusters: mapClusters,
+            speciesBins: speciesBins,
+            focalLengthBins: focalBins,
+            gearBins: gearBins
+        )
+    }
+
+    private static func formatGearLabel(for meta: EXIFMetadata) -> String? {
+        let cam = meta.cameraModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lens = meta.lensModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (cam?.isEmpty == false ? cam : nil, lens?.isEmpty == false ? lens : nil) {
+        case let (c?, l?): return "\(c) · \(l)"
+        case let (c?, nil): return c
+        case let (nil, l?): return l
+        case (nil, nil): return nil
+        }
+    }
+}

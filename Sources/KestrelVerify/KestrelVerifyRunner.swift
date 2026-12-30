@@ -283,23 +283,26 @@ struct KestrelVerifyRunner {
             let state = KestrelAppState()
             let initMs = (CFAbsoluteTimeGetCurrent() - t0) * 1_000.0
             try expect(initMs < 25.0, "KestrelAppState.init blocked main actor for \(initMs) ms")
-            try expect(!state.isBootstrapped && state.metalContext == nil, "State should defer heavy init to bootstrap()")
+            try expect(!state.isBootstrapped && state.activeFrame == nil, "State should defer heavy init to bootstrap()")
             try expect(state.showInspector == false, "Canvas-first launch must collapse inspector by default")
 
-            // Populate 3 synthetic assets across 2 groups and verify true 1:1 zoom, cross-group roll-over, and subtitle:
+            // Populate 3 synthetic assets across 2 groups and verify true 1:1 zoom, cross-group roll-over, insights & subtitle:
             state.viewportDrawableSize = CGSize(width: 1500, height: 1000)
             let a1 = PhotoAsset(
                 id: "s1", filename: "K1.ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/nonexistent1.ARW")),
-                metadata: EXIFMetadata(pixelWidth: 6000, pixelHeight: 4000, isRAW: true)
+                metadata: EXIFMetadata(cameraModel: "ILCE-1", lensModel: "FE 600mm", focalLengthMM: 600, pixelWidth: 6000, pixelHeight: 4000, latitude: 40.015, longitude: -105.27, isRAW: true),
+                speciesLabel: "American Kestrel"
             )
             let a2 = PhotoAsset(
                 id: "s2", filename: "K2.ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/nonexistent2.ARW")),
-                metadata: EXIFMetadata(pixelWidth: 2000, pixelHeight: 3000, isRAW: true)
+                metadata: EXIFMetadata(cameraModel: "ILCE-1", lensModel: "FE 600mm", focalLengthMM: 600, pixelWidth: 2000, pixelHeight: 3000, isRAW: true),
+                speciesLabel: "American Kestrel"
             )
             let a3 = PhotoAsset(
                 id: "s3", filename: "K3.JPG", origin: .localFile(URL(fileURLWithPath: "/tmp/nonexistent3.JPG")),
-                metadata: EXIFMetadata(pixelWidth: 4000, pixelHeight: 3000, isRAW: false),
-                pickState: .picked
+                metadata: EXIFMetadata(cameraModel: "ILCE-1", lensModel: "FE 90mm", focalLengthMM: 90, pixelWidth: 4000, pixelHeight: 3000, isRAW: false),
+                pickState: .picked,
+                speciesLabel: "Osprey"
             )
             state.assets = [a1, a2, a3]
             state.groups = [
@@ -309,16 +312,22 @@ struct KestrelVerifyRunner {
             state.selectedGroupID = "g1"
             state.selectedAssetID = "s1"
 
+            // Verify ShootInsightsAggregator counts species by Sightings (1 burst of 2 frames = 1 sighting, not 2):
+            let insights = state.currentInsightsSnapshot
+            try expect(insights.hasValidGeotags && insights.mapClusters.count == 1, "Expected 1 map cluster")
+            let kestrelBin = insights.speciesBins.first { $0.label == "American Kestrel" }
+            try expect(kestrelBin?.sightingGroupCount == 1 && kestrelBin?.totalFrameCount == 2, "Species distribution must count Sightings (Groups), not raw burst frames")
+
             try expect(state.hasMixedFormats == true, "Expected mixed RAW + JPG detection")
             try expect(state.windowSubtitle == "1 Picked · 3 Photos · 2 Groups", "Unexpected windowSubtitle: \(state.windowSubtitle)")
 
             let z100 = state.true100PercentZoomScale()
             try expect(abs(z100 - 4.0) < 0.01, "Expected 6000px in 1500px drawable to have 4.0x 1:1 zoom, got \(z100)")
 
-            // Simulate switching to s2 and verify stale activeTextureAssetID is immediately cleared (C-1):
-            state.activeTextureAssetID = "s1"
+            // Simulate switching to s2 and verify stale activeFrameAssetID is immediately cleared (C-1):
+            state.activeFrameAssetID = "s1"
             state.selectAsset(id: "s2")
-            try expect(state.activeTexture == nil && state.activeTextureAssetID == nil, "selectAsset left stale texture from s1")
+            try expect(state.activeFrame == nil && state.activeFrameAssetID == nil, "selectAsset left stale frame from s1")
 
             // Verify portrait fitScale in landscape 1500x1000 viewport:
             let fitPortrait = state.currentAspectFitScale()

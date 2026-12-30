@@ -32,7 +32,9 @@ let package = Package(
                 .linkedFramework("MetalKit"),
                 .linkedFramework("CoreImage"),
                 .linkedFramework("ImageIO"),
-                .linkedFramework("Accelerate")
+                .linkedFramework("Accelerate"),
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("AppKit")
             ]
         ),
         .target(
@@ -53,18 +55,15 @@ let package = Package(
                 .linkedFramework("ImageIO")
             ]
         ),
+        // Pure frontend target: depends ONLY on KestrelCore contracts (zero compute/ML/PhotoKit coupling).
         .target(
             name: "KestrelUI",
-            dependencies: [
-                "KestrelCore",
-                "KestrelCompute",
-                "KestrelML",
-                "KestrelPhotos"
-            ],
+            dependencies: ["KestrelCore"],
             linkerSettings: [
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("AppKit"),
-                .linkedFramework("MetalKit")
+                .linkedFramework("MapKit"),
+                .linkedFramework("Charts")
             ]
         ),
         .executableTarget(

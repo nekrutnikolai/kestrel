@@ -29,7 +29,9 @@ final class KestrelAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct KestrelApp: App {
     @NSApplicationDelegateAdaptor(KestrelAppDelegate.self) private var appDelegate
-    private let appState = KestrelAppState()
+    private let appState = KestrelAppState(bootstrapFactory: {
+        await LiveServicesFactory.buildAsync()
+    })
 
     init() {
         appDelegate.appState = appState

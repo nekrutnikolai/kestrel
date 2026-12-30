@@ -1,5 +1,4 @@
 import AppKit
-import KestrelCompute
 import Metal
 import MetalKit
 import SwiftUI
