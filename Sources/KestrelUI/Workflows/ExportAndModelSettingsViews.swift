@@ -85,7 +85,7 @@ public final class WildlifePreferencesStore {
         return onlineAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Prompts for a local BioCLIP 2.5 model pack directory and imports it via `SpeciesIDService`.
+    /// Prompts for a local BioCLIP 2.5 model pack directory and links it in place via `SpeciesIDService`.
     ///
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
@@ -94,8 +94,8 @@ public final class WildlifePreferencesStore {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.prompt = "Import Model Pack"
-        panel.message = "Select a local BioCLIP 2.5 Core ML model pack folder."
+        panel.prompt = "Link Model Pack"
+        panel.message = "Select a local BioCLIP 2.5 Core ML model pack folder to link in place."
 
         guard panel.runModal() == .OK, let folderURL = panel.url else { return }
 
@@ -112,7 +112,7 @@ public final class WildlifePreferencesStore {
                 try Task.checkCancellation()
                 state.modelPackStatus = status
                 self.isManagingModelPack = false
-                self.modelStatusMessage = "Local model pack imported."
+                self.modelStatusMessage = "Local model pack linked in place."
             } catch is CancellationError {
                 self.isManagingModelPack = false
             } catch {
@@ -614,10 +614,16 @@ public struct WildlifeModelSettingsSection: View {
                 }
 
                 HStack(spacing: 8) {
-                    Button("Import Local Model Pack Folder…") {
+                    Button("Link Local Folder…") {
                         store.promptImportLocalModelPack(state: state)
                     }
                     .disabled(store.isManagingModelPack)
+
+                    if case let .ready(_, _, storagePath) = state.modelPackStatus {
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: storagePath)])
+                        }
+                    }
 
                     if store.isManagingModelPack {
                         Button("Cancel") {
@@ -642,6 +648,11 @@ public struct WildlifeModelSettingsSection: View {
                             || store.manifestURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     )
                 }
+
+                Toggle(
+                    "Automatically identify wildlife when opening shoots",
+                    isOn: $state.autoIdentifyWildlifeOnOpen
+                )
 
                 if let note = store.modelStatusMessage {
                     Text(note)
@@ -735,7 +746,7 @@ public struct WildlifeModelSettingsSection: View {
     private var statusDetailText: some View {
         switch state.modelPackStatus {
         case .notInstalled:
-            Text("Import a local BioCLIP 2.5 folder or download from a manifest URL.")
+            Text("Link a local BioCLIP 2.5 folder in place or download from a manifest URL.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         case let .installing(stage, _):

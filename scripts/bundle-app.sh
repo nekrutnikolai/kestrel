@@ -25,6 +25,15 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
+# Optional: Embed pre-compiled BioCLIP 2.5 Neural Engine pack inside Kestrel.app/Contents/Resources/ModelPack
+# Set KESTREL_MODEL_PACK_DIR=/path/to/pack (or place pack at dist/model-pack) to build a batteries-included .app.
+MODEL_PACK_SRC="${KESTREL_MODEL_PACK_DIR:-${ROOT_DIR}/dist/model-pack}"
+if [[ -d "${MODEL_PACK_SRC}/part0.mlmodelc" && -d "${MODEL_PACK_SRC}/part3.mlmodelc" ]]; then
+  echo "==> Embedding BioCLIP 2.5 Neural Engine model pack from ${MODEL_PACK_SRC}..."
+  mkdir -p "${RESOURCES_DIR}/ModelPack"
+  cp -R "${MODEL_PACK_SRC}/." "${RESOURCES_DIR}/ModelPack/"
+fi
+
 # Copy Dark & Light icon PNGs into Resources and generate Kestrel.icns
 ICON_LIGHT="${ROOT_DIR}/assets/kestrel-icon.png"
 ICON_DARK="${ROOT_DIR}/assets/kestrel-icon-dark.png"

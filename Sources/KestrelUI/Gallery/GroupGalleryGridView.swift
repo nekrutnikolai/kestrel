@@ -189,7 +189,21 @@ public struct GroupGalleryGridView: View {
                 .padding(.horizontal, 18)
                 .padding(.top, 14)
                 .padding(.bottom, 72)
+                .background(
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            state.selectedGroupID = nil
+                        }
+                )
             }
+            .background(
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        state.selectedGroupID = nil
+                    }
+            )
             .onChange(of: state.selectedGroupID) { _, newGroupID in
                 if let newGroupID {
                     var tx = Transaction()
@@ -316,24 +330,10 @@ public struct GroupGalleryGridView: View {
             Text("No photo groups match the active filter.")
         } actions: {
             HStack(spacing: 10) {
-                if state.insightsDrilldownFilter != nil {
-                    Button("Clear Insights Filter") {
-                        state.clearInsightsDrilldown()
-                    }
-                    .buttonStyle(.borderedProminent)
+                Button("Clear All Filters") {
+                    state.clearAllFilters()
                 }
-                if state.groupFilter != .all {
-                    Button("Show All Groups") {
-                        state.groupFilter = .all
-                    }
-                    .buttonStyle(.bordered)
-                }
-                if state.speciesFilterLabel != nil {
-                    Button("Clear Species Filter") {
-                        state.speciesFilterLabel = nil
-                    }
-                    .buttonStyle(.bordered)
-                }
+                .buttonStyle(.borderedProminent)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -359,6 +359,7 @@ private struct GroupGalleryTile: View {
         let displayedThumbnail = displayedAsset.flatMap { state.thumbnails[$0.id] }
             ?? primaryAsset.flatMap { state.thumbnails[$0.id] }
         let hasPickedKeeper = memberAssets.contains { $0.pickState == .picked }
+        let hasFavorite = memberAssets.contains { $0.isFavorite }
         let isAllRejected = !memberAssets.isEmpty && memberAssets.allSatisfy { $0.pickState == .rejected }
 
         VStack(spacing: 0) {
@@ -376,7 +377,8 @@ private struct GroupGalleryTile: View {
                                 thumbnail: displayedThumbnail,
                                 isMultiFrame: isMultiFrame,
                                 isHovered: isHovered,
-                                hasPickedKeeper: hasPickedKeeper
+                                hasPickedKeeper: hasPickedKeeper,
+                                hasFavorite: hasFavorite
                             )
                             .onContinuousHover(coordinateSpace: .local) { phase in
                                 handleHover(phase: phase, width: geo.size.width)
@@ -397,6 +399,37 @@ private struct GroupGalleryTile: View {
                 state.workspaceMode = .loupe
             }
         )
+        .contextMenu {
+            if let primaryAsset {
+                Button {
+                    state.toggleFavorite(forAssetID: primaryAsset.id)
+                } label: {
+                    Label(
+                        primaryAsset.isFavorite ? "Unfavorite" : "Favorite",
+                        systemImage: primaryAsset.isFavorite ? "heart.slash" : "heart"
+                    )
+                }
+            }
+
+            Button {
+                state.identifyWildlife(inGroup: group)
+            } label: {
+                Label("Identify Wildlife", systemImage: "bird")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                Task {
+                    _ = await state.deleteAssets(ids: group.assetIDs)
+                }
+            } label: {
+                Label(
+                    group.count > 1 ? "Delete Group (\(group.count) Photos)…" : "Delete…",
+                    systemImage: "trash"
+                )
+            }
+        }
         .onAppear {
             if let primaryAsset {
                 state.requestThumbnailIfNeeded(for: primaryAsset)
@@ -450,7 +483,8 @@ private struct GroupGalleryTile: View {
         thumbnail: CGImage?,
         isMultiFrame: Bool,
         isHovered: Bool,
-        hasPickedKeeper: Bool
+        hasPickedKeeper: Bool,
+        hasFavorite: Bool
     ) -> some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -487,16 +521,25 @@ private struct GroupGalleryTile: View {
                 .padding(8)
             }
 
-            // Bottom-right quiet green keeper dot ONLY when >= 1 member asset is picked.
-            if hasPickedKeeper {
+            // Bottom indicators: subtle pink heart on bottom-left when favorited; quiet green keeper dot on bottom-right.
+            if hasFavorite || hasPickedKeeper {
                 VStack {
                     Spacer(minLength: 0)
                     HStack {
+                        if hasFavorite {
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(.pink)
+                                .padding(3.5)
+                                .background(Circle().fill(Color.black.opacity(0.68)))
+                        }
                         Spacer(minLength: 0)
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.green)
-                            .background(Circle().fill(Color.black.opacity(0.72)).padding(1))
+                        if hasPickedKeeper {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.green)
+                                .background(Circle().fill(Color.black.opacity(0.72)).padding(1))
+                        }
                     }
                 }
                 .padding(8)

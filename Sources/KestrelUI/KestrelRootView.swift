@@ -58,35 +58,18 @@ public struct KestrelRootView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if !state.groups.isEmpty {
-                    Menu {
-                        Picker("Filter Groups", selection: $state.groupFilter) {
-                            ForEach(GroupFilter.allCases) { filter in
-                                Label(filter.rawValue, systemImage: filter.systemImage).tag(filter)
-                            }
-                        }
-                        if state.speciesFilterLabel != nil || state.insightsDrilldownFilter != nil {
-                            Divider()
-                            Button("Clear Active Filters") {
-                                state.speciesFilterLabel = nil
-                                state.clearInsightsDrilldown()
-                            }
-                        }
+                if state.workspaceMode == .loupe, let selected = state.selectedAsset {
+                    Button {
+                        state.toggleFavorite()
                     } label: {
-                        let hasCustomFilter = state.groupFilter != .all ||
-                            state.speciesFilterLabel != nil ||
-                            state.insightsDrilldownFilter != nil
                         Label(
-                            state.groupFilter.rawValue,
-                            systemImage: hasCustomFilter
-                                ? "line.3.horizontal.decrease.circle.fill"
-                                : "line.3.horizontal.decrease.circle"
+                            selected.isFavorite ? "Unfavorite" : "Favorite",
+                            systemImage: selected.isFavorite ? "heart.fill" : "heart"
                         )
+                        .foregroundStyle(selected.isFavorite ? Color.pink : Color.primary)
                     }
-                    .help("Filter displayed groups")
-                }
+                    .help(selected.isFavorite ? "Unfavorite Photo (.)" : "Favorite Photo (.)")
 
-                if state.workspaceMode == .loupe && state.selectedAsset != nil {
                     Toggle(isOn: $state.showFocusPeaking) {
                         Label("Focus Peaking", systemImage: "camera.metering.spot")
                     }
@@ -155,23 +138,37 @@ public struct KestrelRootView: View {
         }
     }
 
-    // MARK: - Scannable Collapsible Sidebar
+    // MARK: - Scannable Apple Photos–Style Collapsible Sidebar
+
+    private static let sidebarSmartFilters: [GroupFilter] = [
+        .all, .favorites, .picked, .bursts, .focusStacks, .panoramas, .rejected
+    ]
+
+    private func shouldShowSidebarMediaGroupRow(_ filter: GroupFilter, count: Int) -> Bool {
+        if state.groupFilter == filter {
+            return true
+        }
+        switch filter {
+        case .all, .picked, .bursts, .focusStacks, .panoramas:
+            return true
+        case .favorites, .rejected, .singles:
+            return count > 0
+        }
+    }
 
     private var sidebar: some View {
-        List(selection: Binding(
-            get: { state.selectedGroupID },
-            set: { newID in
-                if let newID, let group = state.group(forID: newID) {
-                    state.selectGroup(group)
-                }
-            }
-        )) {
+        List {
             Section(isExpanded: $state.isPhotosSectionExpanded) {
                 if state.photosAccess.canRead {
                     ForEach(state.photosAlbums) { album in
                         let isActive = state.activeSource == .photosAlbum(album)
                         Button {
-                            state.openPhotosAlbum(album)
+                            if isActive {
+                                state.clearAllFilters()
+                            } else {
+                                state.clearAllFilters()
+                                state.openPhotosAlbum(album)
+                            }
                         } label: {
                             HStack {
                                 Label(album.title, systemImage: album.systemImage)
@@ -221,7 +218,12 @@ public struct KestrelRootView: View {
                     ForEach(state.recentFolders, id: \.self) { folder in
                         let isActive = state.activeSource == .localFolder(folder)
                         Button {
-                            state.openFolder(folder)
+                            if isActive {
+                                state.clearAllFilters()
+                            } else {
+                                state.clearAllFilters()
+                                state.openFolder(folder)
+                            }
                         } label: {
                             Label(folder.lastPathComponent, systemImage: "folder")
                                 .fontWeight(isActive ? .semibold : .regular)
@@ -233,36 +235,177 @@ public struct KestrelRootView: View {
                 }
             }
 
-            let speciesList = state.discoveredSpeciesLabels
-            if !speciesList.isEmpty {
-                Section("Wildlife") {
-                    ForEach(speciesList, id: \.self) { species in
-                        let isSelected = state.speciesFilterLabel == species
-                        Button {
-                            state.speciesFilterLabel = isSelected ? nil : species
-                        } label: {
-                            HStack {
-                                Label(species, systemImage: "bird")
-                                    .fontWeight(isSelected ? .semibold : .regular)
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
+            if !state.groups.isEmpty {
+                Section("Media Groups") {
+                    let rejectedPhotosCount = state.rejectedAssetCount
+                    ForEach(Self.sidebarSmartFilters) { filter in
+                        let count = state.groupCount(for: filter)
+                        if shouldShowSidebarMediaGroupRow(filter, count: count) {
+                            let isSelected = state.groupFilter == filter
+                            HStack(spacing: 6) {
+                                Button {
+                                    if filter == .all {
+                                        if state.groupFilter == .all {
+                                            state.clearAllFilters()
+                                        } else {
+                                            state.groupFilter = .all
+                                        }
+                                    } else {
+                                        state.groupFilter = isSelected ? .all : filter
+                                    }
+                                } label: {
+                                    HStack {
+                                        Label(filter.rawValue, systemImage: filter.systemImage)
+                                            .fontWeight(isSelected ? .semibold : .regular)
+                                        Spacer()
+                                        Text("\(count)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if filter == .rejected && rejectedPhotosCount > 0 {
+                                    Button {
+                                        state.deleteAllRejectedAssets()
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Delete \(rejectedPhotosCount) Rejected… (⇧⌘⌫)")
+                                    .accessibilityLabel("Delete \(rejectedPhotosCount) Rejected")
                                 }
                             }
-                            .contentShape(Rectangle())
+                            .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+                            .contextMenu {
+                                if filter == .rejected && rejectedPhotosCount > 0 {
+                                    Button(role: .destructive) {
+                                        state.deleteAllRejectedAssets()
+                                    } label: {
+                                        Label("Delete \(rejectedPhotosCount) Rejected…", systemImage: "trash")
+                                    }
+                                }
+                            }
                         }
-                        .buttonStyle(.plain)
                     }
                 }
-            }
 
-            if !state.groups.isEmpty {
-                Section(state.groupFilter == .all ? "Groups" : state.groupFilter.rawValue) {
-                    ForEach(state.filteredGroups) { group in
-                        SidebarGroupRow(state: state, group: group)
-                            .tag(Optional(group.id))
+                Section {
+                    let familyList = state.discoveredFamilyLabels
+                    let speciesList = state.discoveredSpeciesLabels
+
+                    if familyList.isEmpty && speciesList.isEmpty {
+                        if state.isScanningWildlife {
+                            HStack(spacing: 6) {
+                                Text("Scanning groups for wildlife…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                        } else if state.unscannedWildlifeGroupCount > 0 {
+                            Button {
+                                state.scanUnscannedWildlife(automaticBackground: false)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text("Identify species & families…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityHidden(true)
+                                    Spacer()
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Scan wildlife groups")
+                        } else {
+                            Text("No wildlife subjects detected")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                        }
+                    } else {
+                        ForEach(familyList, id: \.self) { family in
+                            let isSelected = state.speciesFamilyFilterLabel == family
+                            Button {
+                                state.speciesFamilyFilterLabel = isSelected ? nil : family
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Label(family, systemImage: "pawprint")
+                                        .fontWeight(isSelected ? .semibold : .regular)
+                                        .lineLimit(1)
+                                    Spacer(minLength: 4)
+                                    Text("Family")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(.quaternary.opacity(0.6), in: Capsule())
+                                    if isSelected {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+                        }
+
+                        ForEach(speciesList, id: \.self) { species in
+                            let isSelected = state.speciesFilterLabel == species
+                            Button {
+                                state.speciesFilterLabel = isSelected ? nil : species
+                            } label: {
+                                HStack {
+                                    Label(species, systemImage: "bird")
+                                        .fontWeight(isSelected ? .semibold : .regular)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if isSelected {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+                        }
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text("Wildlife")
+                        Spacer()
+                        if state.isScanningWildlife {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("\(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)")
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button("Stop") {
+                                state.cancelWildlifeScan()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .accessibilityLabel("Stop wildlife scan")
+                        } else if state.unscannedWildlifeGroupCount > 0 {
+                            Button("Scan") {
+                                state.scanUnscannedWildlife(automaticBackground: false)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .help("Scan \(state.unscannedWildlifeGroupCount) unscanned groups for wildlife")
+                            .accessibilityLabel("Scan wildlife in view")
+                        }
                     }
                 }
             }
@@ -446,73 +589,6 @@ public struct KestrelRootView: View {
             }
         }
         return true
-    }
-}
-
-/// Visually scannable sidebar row showing a 28×28 keyframe thumbnail, group title, capture time, and count.
-private struct SidebarGroupRow: View {
-    @Bindable var state: KestrelAppState
-    let group: PhotoGroup
-
-    var body: some View {
-        let keyAsset = state.asset(forID: group.primaryAssetID)
-        let thumb = keyAsset.flatMap { state.thumbnails[$0.id] }
-
-        HStack(spacing: 9) {
-            Group {
-                if let thumb {
-                    Image(decorative: thumb, scale: 1.0)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } else {
-                    ZStack {
-                        Color.secondary.opacity(0.16)
-                        Image(systemName: group.kind.systemImage)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .frame(width: 28, height: 28)
-            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(rowTitle(keyAsset: keyAsset))
-                    .font(.subheadline)
-                    .lineLimit(1)
-                if let date = group.startDate {
-                    Text(date.formatted(date: .omitted, time: .shortened))
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Spacer(minLength: 4)
-
-            if group.count > 1 {
-                Text("\(group.count)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .padding(.vertical, 1)
-        .onAppear {
-            if let keyAsset {
-                state.requestThumbnailIfNeeded(for: keyAsset)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(group.kind.displayName), \(group.count) \(group.count == 1 ? "photo" : "photos")")
-    }
-
-    private func rowTitle(keyAsset: PhotoAsset?) -> String {
-        if let custom = group.customTitle, !custom.isEmpty {
-            return custom
-        }
-        if group.kind == .single, let name = keyAsset?.filename {
-            return name
-        }
-        return group.kind.displayName
     }
 }
 

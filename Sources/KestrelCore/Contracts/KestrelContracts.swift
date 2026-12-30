@@ -258,12 +258,15 @@ public struct SpeciesCandidate: Identifiable, Hashable, Codable, Sendable {
     public let commonName: String
     public let scientificName: String
     public let taxonomicGroup: String
+    public let familyName: String?
     public let rank: TaxonomicRank
     public let confidence: Double
     public let localObservationCount: Int?
+    public let isWildlife: Bool
 
     /// Reference URL to public read-only iNaturalist taxon search page.
     public var iNaturalistReferenceURL: URL? {
+        guard isWildlife, !scientificName.isEmpty else { return nil }
         var comps = URLComponents(string: "https://www.inaturalist.org/taxa/search")
         comps?.queryItems = [URLQueryItem(name: "q", value: scientificName)]
         return comps?.url
@@ -274,16 +277,20 @@ public struct SpeciesCandidate: Identifiable, Hashable, Codable, Sendable {
         commonName: String,
         scientificName: String,
         taxonomicGroup: String,
+        familyName: String? = nil,
         rank: TaxonomicRank = .species,
         confidence: Double,
-        localObservationCount: Int? = nil
+        localObservationCount: Int? = nil,
+        isWildlife: Bool = true
     ) {
         self.commonName = commonName
         self.scientificName = scientificName
         self.taxonomicGroup = taxonomicGroup
+        self.familyName = familyName
         self.rank = rank
         self.confidence = confidence
         self.localObservationCount = localObservationCount
+        self.isWildlife = isWildlife
     }
 }
 
@@ -522,7 +529,8 @@ public protocol SpeciesIDService: Sendable {
     func saveAPIKey(_ apiKey: String?, for provider: OnlineVerifierKind) throws
 }
 
-/// Abstracts non-destructive export to Apple Photos (`PhotoKit`) or disk folders and bi-directional Favorite write-back.
+/// Abstracts non-destructive export to Apple Photos (`PhotoKit`) or disk folders, bi-directional Favorite write-back,
+/// and safe reversible deletion (Apple Photos Recently Deleted / macOS Finder Trash).
 public protocol LibraryExportService: Sendable {
     func export(
         _ request: ExportRequest,
@@ -530,6 +538,16 @@ public protocol LibraryExportService: Sendable {
     ) async throws -> ExportResult
 
     func setApplePhotosFavorite(localIdentifier: String, isFavorite: Bool) async throws
+
+    /// Moves Apple Photos assets to Recently Deleted via `PHAssetChangeRequest.deleteAssets`
+    /// and local files to macOS Trash via `FileManager.trashItem`, returning the count deleted.
+    func deleteAssets(_ assets: [PhotoAsset]) async throws -> Int
+}
+
+public extension LibraryExportService {
+    func deleteAssets(_ assets: [PhotoAsset]) async throws -> Int {
+        assets.count
+    }
 }
 
 /// Dependency injection container holding all backend services consumed by `KestrelUI`.

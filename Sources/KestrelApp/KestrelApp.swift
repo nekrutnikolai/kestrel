@@ -126,21 +126,46 @@ struct KestrelApp: App {
                 .keyboardShortcut("f", modifiers: [.command, .control])
             }
 
-            CommandMenu("Photo") {
+            CommandMenu("Photos") {
+                Button(appState.selectedAsset?.isFavorite == true ? "Unfavorite" : "Toggle Favorite") {
+                    appState.toggleFavorite()
+                }
+                .keyboardShortcut(".", modifiers: [])
+                .disabled(appState.assets.isEmpty || appState.isAnyModalPopoverOpen)
+
+                Divider()
+
                 Button("Mark as Pick") {
                     appState.setPickState(.picked, advance: true)
                 }
                 .keyboardShortcut("p", modifiers: [.command, .option])
+                .disabled(appState.assets.isEmpty)
 
                 Button("Mark as Reject") {
                     appState.setPickState(.rejected, advance: true)
                 }
                 .keyboardShortcut("x", modifiers: [.command, .option])
+                .disabled(appState.assets.isEmpty)
 
                 Button("Clear Flag") {
                     appState.setPickState(.undecided)
                 }
                 .keyboardShortcut("u", modifiers: [.command, .option])
+                .disabled(appState.assets.isEmpty)
+
+                Divider()
+
+                Button("Identify Wildlife in Current Photo") {
+                    appState.identifyWildlifeInSelectedPhoto()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(appState.selectedAsset == nil)
+
+                Button("Identify Wildlife in Current View") {
+                    appState.scanUnscannedWildlife(automaticBackground: false)
+                }
+                .keyboardShortcut("i", modifiers: [.command, .option, .shift])
+                .disabled(appState.groups.isEmpty || appState.isScanningWildlife)
 
                 Divider()
 
@@ -148,11 +173,31 @@ struct KestrelApp: App {
                     appState.selectAdjacentAsset(offset: -1)
                 }
                 .keyboardShortcut("[", modifiers: [.command])
+                .disabled(appState.assets.isEmpty)
 
                 Button("Next Photo") {
                     appState.selectAdjacentAsset(offset: 1)
                 }
                 .keyboardShortcut("]", modifiers: [.command])
+                .disabled(appState.assets.isEmpty)
+
+                Divider()
+
+                Button("Delete Selected") {
+                    appState.deleteSelectedPhotoOrGroup()
+                }
+                .keyboardShortcut(.delete, modifiers: [.command])
+                .disabled(
+                    appState.assets.isEmpty
+                        || (appState.workspaceMode == .gallery && appState.selectedGroup == nil)
+                        || (appState.workspaceMode != .gallery && appState.selectedAsset == nil)
+                )
+
+                Button("Delete All Rejected…") {
+                    appState.deleteAllRejectedAssets()
+                }
+                .keyboardShortcut(.delete, modifiers: [.command, .shift])
+                .disabled(appState.rejectedAssetCount == 0)
             }
         }
 

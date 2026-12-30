@@ -93,6 +93,94 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
         }
     }
 
+    /// Reversibly deletes photo assets via Apple Photos' Recently Deleted album or macOS Finder Trash.
+    ///
+    /// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    /// for destructive actions by ensuring every deletion is recoverable and mediated by sanctioned OS APIs:
+    /// - `.photoLibrary` assets are deleted in a single batched `PHPhotoLibrary.shared().performChanges`
+    ///   transaction using `PHAssetChangeRequest.deleteAssets`, triggering macOS's native confirmation sheet
+    ///   and moving photos into Apple Photos' **Recently Deleted** album (never touching private SQLite).
+    /// - `.localFile` assets (and any companion `.xmp` sidecars alongside them) are moved reversibly to
+    ///   macOS Finder Trash via `FileManager.trashItem(at:resultingItemURL:)`—never `removeItem`.
+    ///
+    /// Args:
+    ///   assets: The `PhotoAsset` items requested for deletion.
+    ///
+    /// Returns:
+    ///   The total count of Apple Photos assets and local image files moved to Recently Deleted or Trash.
+    ///
+    /// Throws:
+    ///   `LibraryExportError.unauthorized` if Apple Photos read/write access is required and not granted,
+    ///   `LibraryExportError.photoKitOperationFailed` if PhotoKit rejects or the user cancels deletion,
+    ///   `LibraryExportError.fileTrashFailed` if Finder Trash rejects moving a local file,
+    ///   or `CancellationError` if cancelled.
+    public func deleteAssets(_ assets: [PhotoAsset]) async throws -> Int {
+        guard !assets.isEmpty else { return 0 }
+        try Task.checkCancellation()
+
+        var photoIDs: [String] = []
+        var seenPhotoIDs = Set<String>()
+        var localFileURLs: [URL] = []
+
+        for asset in assets {
+            switch asset.origin {
+            case let .photoLibrary(localID):
+                if seenPhotoIDs.insert(localID).inserted {
+                    photoIDs.append(localID)
+                }
+            case let .localFile(fileURL):
+                localFileURLs.append(fileURL)
+            }
+        }
+
+        var deletedCount = 0
+
+        if !photoIDs.isEmpty {
+            try await ensurePhotoLibraryAuthorized()
+            let precheck = PHAsset.fetchAssets(withLocalIdentifiers: photoIDs, options: nil)
+            if precheck.count > 0 {
+                let deletedPhotoCountLock = OSAllocatedUnfairLock(initialState: 0)
+                do {
+                    try await PHPhotoLibrary.shared().performChanges {
+                        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: photoIDs, options: nil)
+                        guard fetched.count > 0 else { return }
+                        PHAssetChangeRequest.deleteAssets(fetched)
+                        deletedPhotoCountLock.withLock { $0 = fetched.count }
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw LibraryExportError.photoKitOperationFailed(error.localizedDescription)
+                }
+                deletedCount += deletedPhotoCountLock.withLock { $0 }
+            }
+        }
+
+        if !localFileURLs.isEmpty {
+            for fileURL in localFileURLs {
+                try Task.checkCancellation()
+                guard fileManager.fileExists(atPath: fileURL.path) else { continue }
+                do {
+                    try fileManager.trashItem(at: fileURL, resultingItemURL: nil)
+                } catch {
+                    throw LibraryExportError.fileTrashFailed(fileURL, underlying: error.localizedDescription)
+                }
+                deletedCount += 1
+
+                let sidecarURL = fileURL.deletingPathExtension().appendingPathExtension("xmp")
+                if sidecarURL != fileURL, fileManager.fileExists(atPath: sidecarURL.path) {
+                    do {
+                        try fileManager.trashItem(at: sidecarURL, resultingItemURL: nil)
+                    } catch {
+                        throw LibraryExportError.fileTrashFailed(sidecarURL, underlying: error.localizedDescription)
+                    }
+                }
+            }
+        }
+
+        return deletedCount
+    }
+
     // MARK: - Local Directory Export
 
     private func exportToLocalDirectory(

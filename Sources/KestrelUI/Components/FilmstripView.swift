@@ -22,6 +22,7 @@ struct FilmstripView: View {
                         let isRecommended = (state.selectedGroup?.recommendedAssetID == asset.id) &&
                             ((state.selectedGroup?.count ?? 0) > 1)
                         FilmstripItem(
+                            state: state,
                             asset: asset,
                             frameNumber: index + 1,
                             totalFrames: total,
@@ -61,6 +62,7 @@ struct FilmstripView: View {
 
 /// Individual focusable thumbnail cell inside `FilmstripView` with calm placeholders and VoiceOver support.
 private struct FilmstripItem: View {
+    @Bindable var state: KestrelAppState
     let asset: PhotoAsset
     let frameNumber: Int
     let totalFrames: Int
@@ -110,15 +112,24 @@ private struct FilmstripItem: View {
                 }
                 .padding(4)
 
-                if asset.pickState != .undecided {
+                if asset.pickState != .undecided || asset.isFavorite {
                     VStack {
                         Spacer()
                         HStack {
-                            Image(systemName: asset.pickState == .picked ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(asset.pickState == .picked ? .green : .red)
-                                .background(Circle().fill(.black.opacity(0.68)))
+                            if asset.pickState != .undecided {
+                                Image(systemName: asset.pickState == .picked ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(asset.pickState == .picked ? .green : .red)
+                                    .background(Circle().fill(.black.opacity(0.68)))
+                            }
                             Spacer()
+                            if asset.isFavorite {
+                                Image(systemName: "heart.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.pink)
+                                    .padding(2.5)
+                                    .background(Circle().fill(.black.opacity(0.68)))
+                            }
                         }
                     }
                     .padding(4)
@@ -126,6 +137,32 @@ private struct FilmstripItem: View {
             }
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                state.toggleFavorite(forAssetID: asset.id)
+            } label: {
+                Label(
+                    asset.isFavorite ? "Unfavorite" : "Favorite",
+                    systemImage: asset.isFavorite ? "heart.slash" : "heart"
+                )
+            }
+
+            Button {
+                InspectorSpeciesController.shared(for: state).identifySpecies(for: asset, state: state)
+            } label: {
+                Label("Identify Wildlife", systemImage: "bird")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                Task {
+                    _ = await state.deleteAssets(ids: [asset.id])
+                }
+            } label: {
+                Label("Delete…", systemImage: "trash")
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(asset.filename), frame \(frameNumber) of \(totalFrames)")
         .accessibilityValue(accessibilitySummary)
@@ -138,6 +175,9 @@ private struct FilmstripItem: View {
         case .picked: parts.append("Picked")
         case .rejected: parts.append("Rejected")
         case .undecided: parts.append("Unflagged")
+        }
+        if asset.isFavorite {
+            parts.append("Favorited")
         }
         if asset.metadata.isRAW {
             parts.append("Camera RAW")

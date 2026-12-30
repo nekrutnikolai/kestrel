@@ -22,6 +22,10 @@ public struct SpeciesFusionClassifier: Sendable {
     public static let rollUpConfidenceThreshold: Double = 0.70
     /// Similarity margin (`0.05`) above which a worldwide species beating the local pool triggers `isOutOfRangeOrCaptiveWarning`.
     public static let worldwideSanityMargin: Double = 0.05
+    /// Margin (`0.02`) by which a non-wildlife negative prompt must exceed the best wildlife similarity when Vision signals are neutral.
+    public static let negativePromptGateMargin: Double = 0.02
+    /// Weak wildlife cosine similarity ceiling (`0.24`) below which strong Apple Vision non-wildlife scene signals reject wildlife ID.
+    public static let weakWildlifeSimilarityCeiling: Double = 0.24
     /// Local observation ceiling (`<= 3`) that triggers genus rollback on worldwide disagreement.
     public static let sparseLocalRecordCeiling: Int = 3
     /// Confidence threshold (`>= 0.90`) at which `hasOverconfidenceWarning` is raised.
@@ -111,9 +115,55 @@ public struct SpeciesFusionClassifier: Sendable {
         }
         let worldTopTaxon = taxa[worldBestIdx]
 
-        // 2. Non-wildlife negative prompt / Vision check.
-        if let negSim = maxNegativePromptSimilarity, Double(negSim) > worldMax + 0.02, visionSignals.isLikelyNonWildlife {
-            notes.append("Negative non-wildlife prompts and Apple Vision indicate no wildlife subject in frame.")
+        // 2. Non-wildlife negative prompt / Vision gate.
+        // Returns `isWildlife: false` when negative non-wildlife prompts or strong Vision non-wildlife signals
+        // outweigh biological taxa so batch auto-ID leaves buildings, people, vehicles, documents, and blank scenes untagged.
+        let negativePromptOutweighsWildlife: Bool = {
+            guard let negSim = maxNegativePromptSimilarity else { return false }
+            let neg = Double(negSim)
+            if visionSignals.isLikelyNonWildlife {
+                return neg >= worldMax - 0.01
+            }
+            return neg > worldMax + Self.negativePromptGateMargin
+        }()
+        let visionRejectsWeakWildlife = visionSignals.isLikelyNonWildlife && worldMax < Self.weakWildlifeSimilarityCeiling
+
+        if negativePromptOutweighsWildlife || visionRejectsWeakWildlife {
+            let nonWildlifeConfidence: Double
+            if let negSim = maxNegativePromptSimilarity {
+                let probs = Self.softmax([Self.visualLogitScale * Double(negSim), Self.visualLogitScale * worldMax])
+                nonWildlifeConfidence = min(0.99, max(0.50, probs.first ?? 0.75))
+                notes.append(
+                    String(
+                        format: "Non-wildlife gate triggered (negative prompt similarity %.3f vs best wildlife %.3f).",
+                        Double(negSim),
+                        worldMax
+                    )
+                )
+            } else {
+                let topVisionConf = Double(visionSignals.labels.first?.confidence ?? 0.75)
+                nonWildlifeConfidence = min(0.99, max(0.50, topVisionConf))
+                notes.append("Non-wildlife gate triggered: Apple Vision detected predominantly non-wildlife scene tags with weak biological similarity.")
+            }
+
+            let nonWildlifeCandidate = SpeciesCandidate(
+                commonName: "No Wildlife Detected",
+                scientificName: "",
+                taxonomicGroup: "Non-Wildlife",
+                familyName: nil,
+                rank: .kingdom,
+                confidence: nonWildlifeConfidence,
+                localObservationCount: nil,
+                isWildlife: false
+            )
+            return SpeciesPrediction(
+                primary: nonWildlifeCandidate,
+                alternatives: [],
+                hasOverconfidenceWarning: false,
+                isOutOfRangeOrCaptiveWarning: false,
+                diagnosticNote: notes.joined(separator: " "),
+                isOnlineVerified: false
+            )
         } else if visionSignals.isLikelyNonWildlife {
             notes.append("Apple Vision detected predominantly non-wildlife scene tags; verify subject crop.")
         }
@@ -179,17 +229,21 @@ public struct SpeciesFusionClassifier: Sendable {
                 commonName: "Domestic Dog",
                 scientificName: "Canis lupus familiaris",
                 taxonomicGroup: "Mammals",
+                familyName: "Canidae",
                 rank: .species,
                 confidence: dogConfidence,
-                localObservationCount: nil
+                localObservationCount: nil,
+                isWildlife: true
             )
             let wildAlt = SpeciesCandidate(
                 commonName: topSpecies.commonName,
                 scientificName: topSpecies.scientificName,
                 taxonomicGroup: topSpecies.taxonomicGroup,
+                familyName: topSpecies.family.isEmpty ? nil : topSpecies.family,
                 rank: .species,
                 confidence: max(0.01, 1.0 - dogConfidence),
-                localObservationCount: topLocalObs
+                localObservationCount: topLocalObs,
+                isWildlife: true
             )
             notes.append(
                 String(
@@ -329,12 +383,14 @@ public struct SpeciesFusionClassifier: Sendable {
 
         // Unreachable for non-empty banks, but guarded safely without force unwraps.
         let fallback = SpeciesCandidate(
-            commonName: "Unclassified Organism",
-            scientificName: "Biota",
-            taxonomicGroup: "Other",
+            commonName: "No Wildlife Detected",
+            scientificName: "",
+            taxonomicGroup: "Non-Wildlife",
+            familyName: nil,
             rank: .kingdom,
             confidence: 0.0,
-            localObservationCount: nil
+            localObservationCount: nil,
+            isWildlife: false
         )
         return (fallback, [])
     }
@@ -353,9 +409,11 @@ public struct SpeciesFusionClassifier: Sendable {
                     commonName: t.commonName,
                     scientificName: t.scientificName,
                     taxonomicGroup: t.taxonomicGroup,
+                    familyName: t.family.isEmpty ? nil : t.family,
                     rank: .species,
                     confidence: probabilities[idx],
-                    localObservationCount: localCounts?[idx]
+                    localObservationCount: localCounts?[idx],
+                    isWildlife: true
                 )
             }
         }
@@ -419,13 +477,24 @@ public struct SpeciesFusionClassifier: Sendable {
                 case .species:
                     displayCommon = rep.commonName
                 }
+                let resolvedFamilyName: String?
+                switch rank {
+                case .species, .genus:
+                    resolvedFamilyName = rep.family.isEmpty ? nil : rep.family
+                case .family:
+                    resolvedFamilyName = bucket.scientificName.isEmpty ? nil : bucket.scientificName
+                case .order, .classRank, .kingdom:
+                    resolvedFamilyName = nil
+                }
                 return SpeciesCandidate(
                     commonName: displayCommon,
                     scientificName: bucket.scientificName,
                     taxonomicGroup: rep.taxonomicGroup,
+                    familyName: resolvedFamilyName,
                     rank: rank,
                     confidence: min(1.0, bucket.totalProb),
-                    localObservationCount: bucket.hasLocalObs ? bucket.totalLocalObs : nil
+                    localObservationCount: bucket.hasLocalObs ? bucket.totalLocalObs : nil,
+                    isWildlife: true
                 )
             }
     }

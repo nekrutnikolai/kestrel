@@ -82,7 +82,7 @@ public struct InstalledModelPackDescriptor: Hashable, Codable, Sendable {
     ///
     /// Args:
     ///   version: Installed pack version identifier.
-    ///   directoryPath: Absolute path under `~/Library/Application Support/Kestrel/Models/<version>/`.
+    ///   directoryPath: Absolute path to the active pack folder (either linked in-place or under `~/Library/Application Support/Kestrel/Models/<version>/`).
     ///   aneOpFraction: Measured `MLComputePlan` ANE operation fraction.
     ///   usedGPUFallback: Whether `.cpuAndGPU` fallback was required on this machine.
     ///   installedAt: Installation timestamp.
@@ -182,7 +182,9 @@ public actor SpeciesModelPackManager {
         self.activeDescriptor = nil
     }
 
-    /// Returns the current lifecycle state of the BioCLIP 2.5 model pack, re-validating disk presence if needed.
+    /// Returns the current lifecycle state of the BioCLIP 2.5 model pack, automatically discovering
+    /// user-linked packs, `.app`-bundled `Contents/Resources/ModelPack`, or `.pkg`-installed
+    /// `/Library/Application Support/Kestrel/Models/` packs with zero manual configuration.
     ///
     /// Returns:
     ///   Current `ModelPackStatus` (`.notInstalled`, `.installing`, `.ready`, or `.failed`).
@@ -203,12 +205,79 @@ public actor SpeciesModelPackManager {
             return ready
         }
 
+        if let autoDiscovered = discoverBundledOrPkgInstalledPack() {
+            activeDescriptor = autoDiscovered
+            let ready = ModelPackStatus.ready(
+                version: autoDiscovered.version,
+                aneOpFraction: autoDiscovered.aneOpFraction,
+                storagePath: autoDiscovered.directoryPath
+            )
+            currentStatus = ready
+            return ready
+        }
+
         activeDescriptor = nil
         if case .failed = currentStatus {
             return currentStatus
         }
         currentStatus = .notInstalled
         return .notInstalled
+    }
+
+    /// Probes embedded `Kestrel.app/Contents/Resources/ModelPack` and system/user `.pkg` installation
+    /// directories (`/Library/Application Support/Kestrel/Models/*` and `modelsRootURL/*`).
+    private func discoverBundledOrPkgInstalledPack() -> InstalledModelPackDescriptor? {
+        let fm = FileManager.default
+        var candidateDirs: [URL] = []
+
+        // 1. Embedded inside Kestrel.app/Contents/Resources/ModelPack
+        if let bundledURL = Bundle.main.resourceURL?.appendingPathComponent("ModelPack", isDirectory: true) {
+            candidateDirs.append(bundledURL)
+        }
+
+        // 2. System-wide macOS .pkg installer destination (/Library/Application Support/Kestrel/Models)
+        //    and user-level Models subfolders (only when default modelsRootURL is in use so isolated unit tests stay hermetic).
+        let defaultAppSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let defaultModelsRoot = defaultAppSupport
+            .appendingPathComponent("Kestrel", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+        let isDefaultRoot = modelsRootURL.standardizedFileURL.path == defaultModelsRoot.standardizedFileURL.path
+
+        var searchRoots: [URL] = [modelsRootURL]
+        if isDefaultRoot {
+            searchRoots.append(URL(fileURLWithPath: "/Library/Application Support/Kestrel/Models", isDirectory: true))
+        }
+
+        for root in searchRoots {
+            let rootActive = root.appendingPathComponent(Self.activePackFilename)
+            if let data = try? Data(contentsOf: rootActive) {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                if let desc = try? decoder.decode(InstalledModelPackDescriptor.self, from: data),
+                   Self.directoryHasAllCompiledParts(desc.directoryURL) {
+                    return desc
+                }
+            }
+            if let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) {
+                let sorted = children
+                    .filter { !$0.lastPathComponent.hasPrefix(".") }
+                    .sorted { $0.lastPathComponent > $1.lastPathComponent }
+                candidateDirs.append(contentsOf: sorted)
+            }
+        }
+
+        for dir in candidateDirs where Self.directoryHasAllCompiledParts(dir) {
+            let manifest = try? loadOptionalManifest(in: dir)
+            let version = sanitizeVersionName(manifest?.version ?? dir.lastPathComponent)
+            return InstalledModelPackDescriptor(
+                version: version,
+                directoryPath: dir.standardizedFileURL.path,
+                aneOpFraction: 1.0,
+                usedGPUFallback: false
+            )
+        }
+        return nil
     }
 
     /// Returns the active installed model pack descriptor when a valid pack is installed on disk.
@@ -220,26 +289,38 @@ public actor SpeciesModelPackManager {
         return activeDescriptor
     }
 
-    /// Imports an offline BioCLIP 2.5 model pack from a local folder into
-    /// `~/Library/Application Support/Kestrel/Models/<version>/`.
+    /// Activates an offline BioCLIP 2.5 model pack from a local folder, linking pre-compiled packs
+    /// in-place with zero disk duplication by default or compiling/copying into
+    /// `~/Library/Application Support/Kestrel/Models/<version>/` when needed.
     ///
-    /// Verifies `part0..part3.mlmodelc` (or compiles `part0..part3.mlpackage` on demand via Core ML)
-    /// alongside any species embeddings binary/JSON manifest, cleans up superseded E5 caches when
-    /// switching or upgrading model versions, and verifies ANE placement via `MLComputePlan`.
+    /// When `copyFiles == false` and `part0.mlmodelc` through `part3.mlmodelc` already exist directly
+    /// inside `directoryURL`, links the canonical directory path into `active_pack.json` without copying
+    /// `1.2 GB` of weights. Otherwise compiles any `part0..part3.mlpackage` bundles on demand and copies
+    /// the pack into `modelsRootURL/<version>/`. Cleans up superseded E5 caches on version switches and
+    /// verifies ANE placement via `MLComputePlan`.
     ///
     /// Args:
-    ///   directoryURL: Local directory containing the 4 split BioCLIP parts and species bank files.
+    ///   directoryURL: Local directory containing the 4 split BioCLIP parts and optional species bank files.
+    ///   copyFiles: When `false` (default), links pre-compiled `part0..part3.mlmodelc` folders in-place; when `true`, copies files into `modelsRootURL/<version>/`.
     ///
     /// Returns:
     ///   Updated `ModelPackStatus.ready(version:aneOpFraction:storagePath:)`.
     ///
     /// Throws:
-    ///   `SpeciesIDError` if required parts are missing, compilation fails, or disk copy fails.
-    public func importLocalModelPack(from directoryURL: URL) async throws -> ModelPackStatus {
+    ///   `SpeciesIDError` if required parts are missing, compilation fails, or disk persistence fails.
+    ///
+    /// Note:
+    ///   If no species taxonomy/embeddings bank exists yet in the linked folder, logs an informative notice
+    ///   pointing to `docs/research/species-id/code/build_kestrel_pack.py`.
+    public func importLocalModelPack(
+        from directoryURL: URL,
+        copyFiles: Bool = false
+    ) async throws -> ModelPackStatus {
         let fm = FileManager.default
+        let canonicalSourceURL = directoryURL.standardizedFileURL
         var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: directoryURL.path, isDirectory: &isDir), isDir.boolValue else {
-            let err = SpeciesIDError.invalidModelPack("Selected path is not an existing directory: \(directoryURL.path)")
+        guard fm.fileExists(atPath: canonicalSourceURL.path, isDirectory: &isDir), isDir.boolValue else {
+            let err = SpeciesIDError.invalidModelPack("Selected path is not an existing directory: \(canonicalSourceURL.path)")
             currentStatus = .failed(err.localizedDescription)
             throw err
         }
@@ -247,10 +328,49 @@ public actor SpeciesModelPackManager {
         currentStatus = .installing(stage: "Validating local model pack", progress: 0.1)
 
         do {
-            let manifest = try loadOptionalManifest(in: directoryURL)
-            let version = sanitizeVersionName(manifest?.version ?? directoryURL.lastPathComponent)
+            let manifest = try loadOptionalManifest(in: canonicalSourceURL)
+            let version = sanitizeVersionName(manifest?.version ?? canonicalSourceURL.lastPathComponent)
             try fm.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
+            let previousVersion = activeDescriptor?.version ?? loadPersistedActiveDescriptor()?.version
 
+            // Fast zero-copy in-place link path when all 4 compiled .mlmodelc parts already exist on disk.
+            if !copyFiles && Self.directoryHasAllCompiledParts(canonicalSourceURL) {
+                currentStatus = .installing(stage: "Verifying Apple Neural Engine compute plan", progress: 0.70)
+                let computeSummary = try await BioCLIPNeuralEngineEncoder.inspectComputeSummary(in: canonicalSourceURL)
+
+                if let previousVersion, previousVersion != version {
+                    _ = cleanupSupersededE5Caches()
+                }
+
+                let descriptor = InstalledModelPackDescriptor(
+                    version: version,
+                    directoryPath: canonicalSourceURL.path,
+                    aneOpFraction: computeSummary.overallANEFraction,
+                    usedGPUFallback: computeSummary.usedGPUFallback
+                )
+                try persistActiveDescriptor(descriptor)
+                activeDescriptor = descriptor
+
+                if (try? SpeciesTaxonomyBank.load(from: canonicalSourceURL)) == nil {
+                    Self.logger.notice(
+                        "Linked BioCLIP 2.5 encoder in-place at \(canonicalSourceURL.path, privacy: .public) without a species bank; run `uv run docs/research/species-id/code/build_kestrel_pack.py \"\(canonicalSourceURL.path, privacy: .public)\"` to generate species_taxonomy.json and species_embeddings.fp16."
+                    )
+                }
+
+                let ready = ModelPackStatus.ready(
+                    version: descriptor.version,
+                    aneOpFraction: descriptor.aneOpFraction,
+                    storagePath: descriptor.directoryPath
+                )
+                currentStatus = .ready(
+                    version: descriptor.version,
+                    aneOpFraction: descriptor.aneOpFraction,
+                    storagePath: descriptor.directoryPath
+                )
+                return ready
+            }
+
+            // Fallback compile/copy path into modelsRootURL/<version>/ (used when copyFiles == true or .mlpackage compilation is required).
             let destinationURL = modelsRootURL.appendingPathComponent(version, isDirectory: true)
             let stagingURL = modelsRootURL.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: stagingURL, withIntermediateDirectories: true)
@@ -262,8 +382,8 @@ public actor SpeciesModelPackManager {
                 let progress = 0.15 + Double(partIndex) * 0.15
                 currentStatus = .installing(stage: "Preparing BioCLIP part \(partIndex + 1) of 4", progress: progress)
 
-                let compiledSrc = directoryURL.appendingPathComponent("part\(partIndex).mlmodelc", isDirectory: true)
-                let packageSrc = directoryURL.appendingPathComponent("part\(partIndex).mlpackage", isDirectory: true)
+                let compiledSrc = canonicalSourceURL.appendingPathComponent("part\(partIndex).mlmodelc", isDirectory: true)
+                let packageSrc = canonicalSourceURL.appendingPathComponent("part\(partIndex).mlpackage", isDirectory: true)
                 let compiledDst = stagingURL.appendingPathComponent("part\(partIndex).mlmodelc", isDirectory: true)
 
                 if fm.fileExists(atPath: compiledSrc.path) {
@@ -279,13 +399,14 @@ public actor SpeciesModelPackManager {
 
             // 2. Copy supporting species embeddings, taxonomy JSON, geo-prior, and manifest files.
             currentStatus = .installing(stage: "Copying species embeddings & taxonomy", progress: 0.80)
-            let copiedBankArtifact = try copySupportingPackFiles(from: directoryURL, to: stagingURL, manifest: manifest)
+            let copiedBankArtifact = try copySupportingPackFiles(from: canonicalSourceURL, to: stagingURL, manifest: manifest)
             if !copiedBankArtifact {
-                Self.logger.warning("Imported BioCLIP pack at \(directoryURL.path, privacy: .public) does not contain a species embedding bank; offline classification will need a taxonomy bank file.")
+                Self.logger.notice(
+                    "Imported BioCLIP pack from \(canonicalSourceURL.path, privacy: .public) does not contain a species embedding bank; generate species_taxonomy.json + species_embeddings.fp16 with build_kestrel_pack.py."
+                )
             }
 
             // 3. Atomically swap destination version directory.
-            let previousVersion = activeDescriptor?.version ?? loadPersistedActiveDescriptor()?.version
             if fm.fileExists(atPath: destinationURL.path) {
                 try fm.removeItem(at: destinationURL)
             }
@@ -408,7 +529,7 @@ public actor SpeciesModelPackManager {
             }
 
             onProgress(0.85)
-            let readyStatus = try await importLocalModelPack(from: stagingURL)
+            let readyStatus = try await importLocalModelPack(from: stagingURL, copyFiles: true)
             onProgress(1.0)
             return readyStatus
         } catch {

@@ -457,6 +457,13 @@ public struct SpeciesCropExtractor: Sendable {
                 taxonomicGroup: "Fungi",
                 rank: .kingdom,
                 keywords: ["fungus", "mushroom", "toadstool", "lichen"]
+            ),
+            CoarseBucket(
+                commonName: "Animal / Invertebrate (Coarse Vision Group)",
+                scientificName: "Animalia",
+                taxonomicGroup: "Other",
+                rank: .kingdom,
+                keywords: ["animal", "fauna", "spider", "arachnid", "invertebrate", "marine_invertebrates", "crustacean", "crab", "shellfish", "mollusk", "snail", "coral", "jellyfish", "starfish"]
             )
         ]
 
@@ -483,28 +490,37 @@ public struct SpeciesCropExtractor: Sendable {
                 commonName: top.bucket.commonName,
                 scientificName: top.bucket.scientificName,
                 taxonomicGroup: top.bucket.taxonomicGroup,
+                familyName: nil,
                 rank: top.bucket.rank,
                 confidence: min(0.85, top.score),
-                localObservationCount: nil
+                localObservationCount: nil,
+                isWildlife: true
             )
             alternatives = scored.dropFirst().prefix(2).map { item in
                 SpeciesCandidate(
                     commonName: item.bucket.commonName,
                     scientificName: item.bucket.scientificName,
                     taxonomicGroup: item.bucket.taxonomicGroup,
+                    familyName: nil,
                     rank: item.bucket.rank,
                     confidence: min(0.85, item.score),
-                    localObservationCount: nil
+                    localObservationCount: nil,
+                    isWildlife: true
                 )
             }
         } else {
+            let nonWildlifeConfidence = signals.isLikelyNonWildlife
+                ? min(0.85, max(0.20, Double(signals.labels.first?.confidence ?? 0.20)))
+                : 0.20
             primary = SpeciesCandidate(
-                commonName: signals.isLikelyNonWildlife ? "No Wildlife Detected (Coarse Vision)" : "Unclassified Organism (Coarse Vision)",
-                scientificName: "Biota",
-                taxonomicGroup: "Other",
+                commonName: "No Wildlife Detected (Coarse Vision)",
+                scientificName: "",
+                taxonomicGroup: "Non-Wildlife",
+                familyName: nil,
                 rank: .kingdom,
-                confidence: 0.20,
-                localObservationCount: nil
+                confidence: nonWildlifeConfidence,
+                localObservationCount: nil,
+                isWildlife: false
             )
             alternatives = []
         }

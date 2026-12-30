@@ -25,8 +25,26 @@ final class InspectorSpeciesController {
     var isVerifyingOnline: Bool = false
     var speciesStatusNote: String?
 
-    private var cachedCatalog: SidecarCatalog?
+    private struct AssetSpeciesSnapshot: Sendable {
+        let label: String?
+        let family: String?
+        let scanned: Bool
+        let prediction: SpeciesPrediction?
+    }
+
     private var activeTask: Task<Void, Never>?
+
+    private static func resolvedFamilyName(from candidate: SpeciesCandidate?) -> String? {
+        guard let candidate, candidate.isWildlife else { return nil }
+        if let fam = candidate.familyName, !fam.isEmpty {
+            return fam
+        }
+        if candidate.rank == .family {
+            let fam = candidate.scientificName.isEmpty ? candidate.commonName : candidate.scientificName
+            return fam.isEmpty ? nil : fam
+        }
+        return nil
+    }
 
     private func previewCandidates(for asset: PhotoAsset, state: KestrelAppState) -> (highRes: CGImage?, fallback: CGImage?) {
         var candidates: [CGImage] = []
@@ -96,14 +114,114 @@ final class InspectorSpeciesController {
                 )
                 try Task.checkCancellation()
 
-                self.applySpeciesChange(
-                    toAssetIDs: [asset.id],
-                    label: prediction.primary.commonName,
-                    prediction: prediction,
-                    actionName: "Identify Species",
-                    hudMessage: prediction.primary.commonName,
-                    state: state
+                if prediction.primary.isWildlife {
+                    self.applySpeciesChange(
+                        toAssetIDs: [asset.id],
+                        label: prediction.primary.commonName,
+                        family: Self.resolvedFamilyName(from: prediction.primary),
+                        scanned: true,
+                        prediction: prediction,
+                        actionName: "Identify Species",
+                        hudMessage: prediction.primary.commonName,
+                        state: state
+                    )
+                } else {
+                    self.speciesStatusNote = prediction.diagnosticNote ?? "No wildlife subject detected."
+                    self.applySpeciesChange(
+                        toAssetIDs: [asset.id],
+                        label: nil,
+                        family: nil,
+                        scanned: true,
+                        prediction: nil,
+                        actionName: "Identify Species",
+                        hudMessage: "No Wildlife Detected",
+                        state: state
+                    )
+                }
+                self.isIdentifying = false
+            } catch is CancellationError {
+                self.isIdentifying = false
+            } catch {
+                self.isIdentifying = false
+                self.speciesStatusNote = error.localizedDescription
+            }
+        }
+    }
+
+    /// Runs offline wildlife identification on `keyAsset` and applies the resulting species & family
+    /// across all member frames of `group` with Undo/Redo and `SidecarCatalog` persistence.
+    ///
+    /// Args:
+    ///   group: Target `PhotoGroup` to classify.
+    ///   keyAsset: Primary `PhotoAsset` keyframe representing `group`.
+    ///   state: Shared `KestrelAppState` coordinator.
+    func identifySpeciesForGroup(
+        group: PhotoGroup,
+        keyAsset: PhotoAsset,
+        state: KestrelAppState
+    ) {
+        activeTask?.cancel()
+        isIdentifying = true
+        speciesStatusNote = nil
+
+        let speciesService = state.services.speciesID
+        let photoSource = state.services.photoSource
+        let existingPreviews = previewCandidates(for: keyAsset, state: state)
+        let lookup = state.assetsByIDSnapshot
+        let neighborAssets = group.assetIDs.compactMap { $0 == keyAsset.id ? nil : lookup[$0] }
+        let targetIDs = group.assetIDs
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let preview: CGImage
+                if let highRes = existingPreviews.highRes {
+                    preview = highRes
+                } else {
+                    do {
+                        preview = try await photoSource.loadThumbnail(for: keyAsset, maxPixelSize: 1024, fastFormat: false)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if let fallback = existingPreviews.fallback {
+                            preview = fallback
+                        } else {
+                            throw error
+                        }
+                    }
+                }
+                try Task.checkCancellation()
+
+                let prediction = try await speciesService.identifySpecies(
+                    for: keyAsset,
+                    preview: preview,
+                    neighborAssets: neighborAssets
                 )
+                try Task.checkCancellation()
+
+                if prediction.primary.isWildlife {
+                    self.applySpeciesChange(
+                        toAssetIDs: targetIDs,
+                        label: prediction.primary.commonName,
+                        family: Self.resolvedFamilyName(from: prediction.primary),
+                        scanned: true,
+                        prediction: prediction,
+                        actionName: "Identify Wildlife",
+                        hudMessage: prediction.primary.commonName,
+                        state: state
+                    )
+                } else {
+                    self.applySpeciesChange(
+                        toAssetIDs: targetIDs,
+                        label: nil,
+                        family: nil,
+                        scanned: true,
+                        prediction: nil,
+                        actionName: "Identify Wildlife",
+                        hudMessage: "No Wildlife Detected",
+                        state: state
+                    )
+                }
                 self.isIdentifying = false
             } catch is CancellationError {
                 self.isIdentifying = false
@@ -141,15 +259,17 @@ final class InspectorSpeciesController {
 
         applySpeciesChange(
             toAssetIDs: [asset.id],
-            label: candidate.commonName,
-            prediction: updatedPrediction,
+            label: candidate.isWildlife ? candidate.commonName : nil,
+            family: Self.resolvedFamilyName(from: candidate),
+            scanned: true,
+            prediction: candidate.isWildlife ? updatedPrediction : nil,
             actionName: "Set Species to \(candidate.commonName)",
             hudMessage: candidate.commonName,
             state: state
         )
     }
 
-    /// Propagates the current species label and prediction across every photo in the active burst/group,
+    /// Propagates the current species label, family, and prediction across every photo in the active burst/group,
     /// registering full Undo/Redo and persisting to `SidecarCatalog`.
     ///
     /// Args:
@@ -159,10 +279,13 @@ final class InspectorSpeciesController {
         guard let group = state.selectedGroup, !group.assetIDs.isEmpty else { return }
         let prediction = state.speciesPredictions[asset.id]
         guard let label = prediction?.primary.commonName ?? asset.speciesLabel else { return }
+        let family = Self.resolvedFamilyName(from: prediction?.primary) ?? asset.speciesFamily
 
         applySpeciesChange(
             toAssetIDs: group.assetIDs,
             label: label,
+            family: family,
+            scanned: true,
             prediction: prediction,
             actionName: "Apply Species to Burst",
             hudMessage: "Applied \(label) to \(group.count) Photos",
@@ -229,8 +352,10 @@ final class InspectorSpeciesController {
 
                 self.applySpeciesChange(
                     toAssetIDs: [asset.id],
-                    label: verified.primary.commonName,
-                    prediction: verified,
+                    label: verified.primary.isWildlife ? verified.primary.commonName : nil,
+                    family: Self.resolvedFamilyName(from: verified.primary),
+                    scanned: true,
+                    prediction: verified.primary.isWildlife ? verified : nil,
                     actionName: "Verify Species Online",
                     hudMessage: "Verified: \(verified.primary.commonName)",
                     state: state
@@ -248,34 +373,34 @@ final class InspectorSpeciesController {
     private func applySpeciesChange(
         toAssetIDs assetIDs: [String],
         label: String?,
+        family: String?,
+        scanned: Bool,
         prediction: SpeciesPrediction?,
         actionName: String,
         hudMessage: String,
         state: KestrelAppState
     ) {
-        let previousLabels = Dictionary(
-            uniqueKeysWithValues: assetIDs.map { id in
-                (id, state.asset(forID: id)?.speciesLabel)
-            }
-        )
-        let previousPredictions = Dictionary(
-            uniqueKeysWithValues: assetIDs.map { id in
-                (id, state.speciesPredictions[id])
-            }
-        )
-
-        var newLabels: [String: String?] = [:]
-        var newPredictions: [String: SpeciesPrediction?] = [:]
+        var previousSnapshots: [String: AssetSpeciesSnapshot] = [:]
+        var nextSnapshots: [String: AssetSpeciesSnapshot] = [:]
         for id in assetIDs {
-            newLabels[id] = label
-            newPredictions[id] = prediction
+            let existing = state.asset(forID: id)
+            previousSnapshots[id] = AssetSpeciesSnapshot(
+                label: existing?.speciesLabel,
+                family: existing?.speciesFamily,
+                scanned: existing?.wildlifeScanCompleted ?? false,
+                prediction: state.speciesPredictions[id]
+            )
+            nextSnapshots[id] = AssetSpeciesSnapshot(
+                label: label,
+                family: family,
+                scanned: scanned,
+                prediction: prediction
+            )
         }
 
         commitSpeciesSnapshots(
-            labels: newLabels,
-            predictions: newPredictions,
-            previousLabels: previousLabels,
-            previousPredictions: previousPredictions,
+            next: nextSnapshots,
+            previous: previousSnapshots,
             actionName: actionName,
             hudMessage: hudMessage,
             state: state
@@ -283,26 +408,26 @@ final class InspectorSpeciesController {
     }
 
     private func commitSpeciesSnapshots(
-        labels: [String: String?],
-        predictions: [String: SpeciesPrediction?],
-        previousLabels: [String: String?],
-        previousPredictions: [String: SpeciesPrediction?],
+        next: [String: AssetSpeciesSnapshot],
+        previous: [String: AssetSpeciesSnapshot],
         actionName: String,
         hudMessage: String,
         state: KestrelAppState
     ) {
-        var persistedPayload: [(assetID: String, pickState: PickState, speciesLabel: String?)] = []
+        var persistedPayload: [(assetID: String, pickState: PickState, snapshot: AssetSpeciesSnapshot)] = []
 
         for idx in state.assets.indices {
             let id = state.assets[idx].id
-            if let labelUpdate = labels[id] {
-                state.assets[idx].speciesLabel = labelUpdate
-                persistedPayload.append((id, state.assets[idx].pickState, labelUpdate))
+            if let snap = next[id] {
+                state.assets[idx].speciesLabel = snap.label
+                state.assets[idx].speciesFamily = snap.family
+                state.assets[idx].wildlifeScanCompleted = snap.scanned
+                persistedPayload.append((id, state.assets[idx].pickState, snap))
             }
         }
-        for (id, predUpdate) in predictions {
-            if let predUpdate {
-                state.speciesPredictions[id] = predUpdate
+        for (id, snap) in next {
+            if let pred = snap.prediction {
+                state.speciesPredictions[id] = pred
             } else {
                 state.speciesPredictions.removeValue(forKey: id)
             }
@@ -313,12 +438,10 @@ final class InspectorSpeciesController {
 
         state.undoManager.setActionName(actionName)
         state.undoManager.registerUndo(withTarget: self) { target in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 target.commitSpeciesSnapshots(
-                    labels: previousLabels,
-                    predictions: previousPredictions,
-                    previousLabels: labels,
-                    previousPredictions: predictions,
+                    next: previous,
+                    previous: next,
                     actionName: actionName,
                     hudMessage: "Undid \(actionName)",
                     state: state
@@ -328,29 +451,24 @@ final class InspectorSpeciesController {
     }
 
     private func persistSpeciesUpdates(
-        _ updates: [(assetID: String, pickState: PickState, speciesLabel: String?)],
+        _ updates: [(assetID: String, pickState: PickState, snapshot: AssetSpeciesSnapshot)],
         state: KestrelAppState
     ) {
         guard !updates.isEmpty else { return }
-        let catalogProvider = state.services.catalogProvider
 
         Task { [weak self] in
             guard let self else { return }
             do {
-                let catalog: SidecarCatalog
-                if let existing = self.cachedCatalog {
-                    catalog = existing
-                } else {
-                    let opened = try await catalogProvider()
-                    self.cachedCatalog = opened
-                    catalog = opened
-                }
+                let catalog = try await state.resolveCatalog()
                 for item in updates {
                     try await catalog.saveState(
                         assetID: item.assetID,
                         pickState: item.pickState,
                         sharpnessUpdate: .unchanged,
-                        speciesUpdate: .set(item.speciesLabel)
+                        speciesUpdate: .set(item.snapshot.label),
+                        favoriteUpdate: .unchanged,
+                        familyUpdate: .set(item.snapshot.family),
+                        wildlifeScannedUpdate: .set(item.snapshot.scanned)
                     )
                 }
             } catch {
@@ -450,10 +568,26 @@ public struct InspectorView: View {
                                 }
                             }
 
-                            if let scientific = prediction?.primary.scientificName, !scientific.isEmpty {
+                            let scientific = prediction?.primary.scientificName
+                            let familyName = prediction?.primary.familyName ?? asset.speciesFamily
+                            if let scientific, !scientific.isEmpty, let familyName, !familyName.isEmpty {
+                                HStack(spacing: 4) {
+                                    Text(scientific)
+                                        .italic()
+                                    Text("· Family: \(familyName)")
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            } else if let scientific, !scientific.isEmpty {
                                 Text(scientific)
                                     .font(.caption)
                                     .italic()
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            } else if let familyName, !familyName.isEmpty {
+                                Text("Family: \(familyName)")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
@@ -543,12 +677,30 @@ public struct InspectorView: View {
                     }
                 }
                 if let primary = prediction?.primary {
-                    Text(primary.scientificName)
+                    if let familyName = primary.familyName ?? asset.speciesFamily, !familyName.isEmpty {
+                        HStack(spacing: 4) {
+                            if !primary.scientificName.isEmpty {
+                                Text(primary.scientificName)
+                                    .italic()
+                                Text("· Family: \(familyName)")
+                            } else {
+                                Text("Family: \(familyName)")
+                            }
+                        }
                         .font(.caption)
-                        .italic()
                         .foregroundStyle(.secondary)
+                    } else if !primary.scientificName.isEmpty {
+                        Text(primary.scientificName)
+                            .font(.caption)
+                            .italic()
+                            .foregroundStyle(.secondary)
+                    }
                     Text(speciesCaption(for: primary, verified: prediction?.isOnlineVerified == true))
                         .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                } else if let familyName = asset.speciesFamily, !familyName.isEmpty {
+                    Text("Family: \(familyName)")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }

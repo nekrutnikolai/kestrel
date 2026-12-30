@@ -212,23 +212,28 @@ public enum MockKestrelServices {
             preview: CGImage,
             neighborAssets: [PhotoAsset]
         ) async throws -> SpeciesPrediction {
-            SpeciesPrediction(
+            _ = (asset, preview, neighborAssets)
+            return SpeciesPrediction(
                 primary: SpeciesCandidate(
                     commonName: "American Kestrel",
                     scientificName: "Falco sparverius",
                     taxonomicGroup: "Birds",
+                    familyName: "Falconidae",
                     rank: .species,
                     confidence: 0.94,
-                    localObservationCount: 412
+                    localObservationCount: 412,
+                    isWildlife: true
                 ),
                 alternatives: [
                     SpeciesCandidate(
                         commonName: "Merlin",
                         scientificName: "Falco columbarius",
                         taxonomicGroup: "Birds",
+                        familyName: "Falconidae",
                         rank: .species,
                         confidence: 0.04,
-                        localObservationCount: 95
+                        localObservationCount: 95,
+                        isWildlife: true
                     )
                 ]
             )

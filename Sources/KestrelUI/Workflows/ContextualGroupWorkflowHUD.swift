@@ -367,7 +367,7 @@ public final class ContextualWorkflowController {
 
         state.undoManager.setActionName(actionName)
         state.undoManager.registerUndo(withTarget: self) { target in
-            Task { @MainActor in
+            MainActor.assumeIsolated {
                 target.applyGroupsMutation(
                     replaceWith: previousGroups,
                     selectedGroupID: previousSelectedGroupID,

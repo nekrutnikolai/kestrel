@@ -14,6 +14,7 @@ private final class InsightsInteractionModel {
     var hoveredFocalID: String?
     var hoveredGearID: String?
     var hoveredClusterID: String?
+    var showFamiliesMode: Bool = false
 }
 
 /// Interactive Shoot Insights & Sightings Map view (`⌘3`) scoped to the active shoot and toolbar filter.
@@ -78,7 +79,7 @@ public struct ShootInsightsView: View {
     // MARK: - Top Scope Header
 
     private func headerStrip(snapshot: ShootInsightsSnapshot) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
+        HStack(alignment: .center, spacing: 10) {
             Text(state.groupFilter == .picked ? "Picked Keepers Insights" : "Shoot Insights")
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(.primary)
@@ -86,6 +87,32 @@ public struct ShootInsightsView: View {
             Text("\(snapshot.totalGroups) \(snapshot.totalGroups == 1 ? "Group" : "Groups") · \(snapshot.totalPhotos) \(snapshot.totalPhotos == 1 ? "Photo" : "Photos")")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
+
+            if state.isViewingSubsetOfLibrary {
+                Button {
+                    state.showWholeLibrary()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                        Text("Scope: \(state.activeScopeSummary) · Show Whole Library")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 0.85)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Reset filters and switch to the whole library")
+                .accessibilityLabel("Scope: \(state.activeScopeSummary). Show Whole Library")
+            }
 
             Spacer()
 
@@ -202,26 +229,76 @@ public struct ShootInsightsView: View {
         ]
 
         return LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
-            wildlifeSightingsCard(bins: snapshot.speciesBins)
+            wildlifeSightingsCard(snapshot: snapshot)
             focalLengthReachCard(bins: snapshot.focalLengthBins)
             cameraAndLensCard(bins: snapshot.gearBins)
         }
     }
 
-    // MARK: - Card 1: Wildlife Sightings (Counted by Groups)
+    // MARK: - Card 1: Wildlife Sightings (Species | Families Toggle + Scan Trigger)
 
-    private func wildlifeSightingsCard(bins: [SpeciesDistributionBin]) -> some View {
-        InsightsCardContainer(
-            title: "Wildlife Sightings",
-            subtitle: "1 burst = 1 sighting",
-            systemImage: "bird"
-        ) {
+    private func wildlifeSightingsCard(snapshot: ShootInsightsSnapshot) -> some View {
+        let isFamilies = interaction.showFamiliesMode
+        let bins = isFamilies ? snapshot.familyBins : snapshot.speciesBins
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: isFamilies ? "pawprint" : "bird")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                Text("Wildlife Sightings")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Picker(
+                    "Taxon Level",
+                    selection: Binding(
+                        get: { interaction.showFamiliesMode },
+                        set: { interaction.showFamiliesMode = $0 }
+                    )
+                ) {
+                    Text("Species").tag(false)
+                    Text("Families").tag(true)
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.mini)
+                .frame(width: 128)
+                .accessibilityLabel("Wildlife distribution grouping")
+
+                if state.isScanningWildlife {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Scanning \(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Button("Stop") {
+                            state.cancelWildlifeScan()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                } else if state.unscannedWildlifeGroupCount > 0 {
+                    Button("Identify (\(state.unscannedWildlifeGroupCount))") {
+                        state.scanUnscannedWildlife(automaticBackground: false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Identify wildlife species and families across \(state.unscannedWildlifeGroupCount) unscanned groups")
+                }
+            }
+
             if bins.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("No wildlife species identified yet.")
+                    Text(isFamilies ? "No wildlife families identified yet." : "No wildlife species identified yet.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Text("Run Species ID in Loupe or configure the offline model pack in Settings to group sightings by taxon.")
+                    Text("Click Identify above or run Species ID in Loupe to classify wildlife sightings (1 burst = 1 sighting).")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -234,10 +311,11 @@ public struct ShootInsightsView: View {
                         let ratio = Double(bin.sightingGroupCount) / Double(maxSightings)
                         let tint = taxonTintColor(for: bin.taxonomicGroup)
                         let isHovered = interaction.hoveredSpeciesID == bin.id
+                        let drillTitle = isFamilies ? "Family: \(bin.label)" : bin.label
 
                         Button {
                             state.applyInsightsDrilldown(
-                                title: bin.label,
+                                title: drillTitle,
                                 matchingGroupIDs: bin.matchingGroupIDs
                             )
                         } label: {
@@ -248,7 +326,9 @@ public struct ShootInsightsView: View {
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
 
-                                    if let scientific = bin.scientificName, !scientific.isEmpty {
+                                    if let scientific = bin.scientificName,
+                                       !scientific.isEmpty,
+                                       scientific != bin.label {
                                         Text(scientific)
                                             .font(.caption2.italic())
                                             .foregroundStyle(.tertiary)
@@ -288,6 +368,16 @@ public struct ShootInsightsView: View {
                 }
             }
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 220, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color.white.opacity(0.045))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+        )
     }
 
     // MARK: - Card 2: Focal Length Reach (Native SwiftCharts BarMark)

@@ -39,7 +39,12 @@ struct KestrelVerifyRunner {
             ("MetalFocusStackService multi-slice pyramid fusion & coverage map", testMetalFocusStacking),
             ("MetalPanoramaService multi-frame stitch, gain compensation & auto-crop", testMetalPanoramaStitching),
             ("LiveSpeciesIDService Tier-0 fallback, padded-stride MLMultiArray & EXIF-stripped crop", testSpeciesIDContracts),
-            ("PhotoKitLibraryExportService non-destructive disk export, IPTC & XMP sidecar", testNonDestructiveExport)
+            ("PhotoKitLibraryExportService non-destructive disk export, IPTC & XMP sidecar", testNonDestructiveExport),
+            ("Hosted NSWindow mount & rapid uncached transition stability (no flash or zoom drift)", { try await KestrelUIExperienceChecks.testHostedWindowMountAndRapidTransitionStability() }),
+            ("Gallery -> Loupe -> 2-Up locked Compare -> Triage keyboard user journey", { try await KestrelUIExperienceChecks.testGalleryLoupeCompareTriageJourney() }),
+            ("Contextual Focus Stack & Panorama merges + Burst Species Undo/Redo & SQLite", { try await KestrelUIExperienceChecks.testContextualMergesAndBurstSpeciesUndoRedo() }),
+            ("Insights drill-down -> filtered Gallery -> clear + modal/text keyboard guards", { try await KestrelUIExperienceChecks.testInsightsDrilldownAndKeyboardFocusGuards() }),
+            ("Whole-Library scope, Favorite/Delete, Group-First Family Auto-ID & BioCLIP ANE pack", { try await KestrelUIExperienceChecks.testWholeLibraryFavoriteDeleteAndAutoWildlifePack() })
         ]
 
         for (name, check) in checks {

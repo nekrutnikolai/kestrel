@@ -129,6 +129,7 @@ public struct ShootInsightsSnapshot: Equatable, Sendable {
     public let staleGPSExcludedCount: Int
     public let mapClusters: [SightingMapCluster]
     public let speciesBins: [SpeciesDistributionBin]
+    public let familyBins: [SpeciesDistributionBin]
     public let focalLengthBins: [FocalLengthBin]
     public let gearBins: [GearUsageBin]
 
@@ -142,6 +143,7 @@ public struct ShootInsightsSnapshot: Equatable, Sendable {
         staleGPSExcludedCount: 0,
         mapClusters: [],
         speciesBins: [],
+        familyBins: [],
         focalLengthBins: [],
         gearBins: []
     )
@@ -154,6 +156,7 @@ public struct ShootInsightsSnapshot: Equatable, Sendable {
         staleGPSExcludedCount: Int,
         mapClusters: [SightingMapCluster],
         speciesBins: [SpeciesDistributionBin],
+        familyBins: [SpeciesDistributionBin] = [],
         focalLengthBins: [FocalLengthBin],
         gearBins: [GearUsageBin]
     ) {
@@ -163,6 +166,7 @@ public struct ShootInsightsSnapshot: Equatable, Sendable {
         self.staleGPSExcludedCount = staleGPSExcludedCount
         self.mapClusters = mapClusters
         self.speciesBins = speciesBins
+        self.familyBins = familyBins
         self.focalLengthBins = focalLengthBins
         self.gearBins = gearBins
     }
@@ -221,6 +225,7 @@ public enum ShootInsightsAggregator {
             var frameCount: Int = 0
         }
         var speciesMap: [String: SpeciesAccum] = [:]
+        var familyMap: [String: SpeciesAccum] = [:]
 
         var focalPhotoCounts = [Int](repeating: 0, count: focalBuckets.count)
         var focalGroupSets = [Set<String>](repeating: [], count: focalBuckets.count)
@@ -234,18 +239,30 @@ public enum ShootInsightsAggregator {
             totalPhotos += members.count
             pickedPhotos += members.filter { $0.pickState == .picked }.count
 
-            // 1. Group-level Species Sighting tally (1 burst = 1 wildlife sighting, preventing 30fps burst skew).
+            // 1. Group-level Species & Family Sighting tally (1 burst = 1 wildlife sighting, preventing 30fps burst skew).
             var groupSpeciesLabel: String?
             var groupScientific: String?
             var groupTaxon: String?
+            var groupFamilyLabel: String?
             for member in members {
                 if let pred = predictionsByAssetID[member.id] {
+                    guard pred.primary.isWildlife else { continue }
                     groupSpeciesLabel = pred.primary.commonName
                     groupScientific = pred.primary.scientificName
                     groupTaxon = pred.primary.taxonomicGroup
+                    if let fam = pred.primary.familyName, !fam.isEmpty {
+                        groupFamilyLabel = fam
+                    } else if pred.primary.rank == .family {
+                        groupFamilyLabel = pred.primary.scientificName.isEmpty ? pred.primary.commonName : pred.primary.scientificName
+                    } else if let savedFam = member.speciesFamily, !savedFam.isEmpty {
+                        groupFamilyLabel = savedFam
+                    }
                     break
                 } else if let label = member.speciesLabel, !label.isEmpty {
                     groupSpeciesLabel = label
+                    if let savedFam = member.speciesFamily, !savedFam.isEmpty {
+                        groupFamilyLabel = savedFam
+                    }
                     break
                 }
             }
@@ -256,6 +273,13 @@ public enum ShootInsightsAggregator {
                 if entry.scientificName == nil { entry.scientificName = groupScientific }
                 if entry.taxonGroup == nil { entry.taxonGroup = groupTaxon }
                 speciesMap[speciesLabel] = entry
+            }
+            if let familyLabel = groupFamilyLabel {
+                var fEntry = familyMap[familyLabel] ?? SpeciesAccum(scientificName: familyLabel, taxonGroup: groupTaxon)
+                fEntry.groupIDs.insert(group.id)
+                fEntry.frameCount += members.count
+                if fEntry.taxonGroup == nil { fEntry.taxonGroup = groupTaxon }
+                familyMap[familyLabel] = fEntry
             }
 
             // 2. Group-level Geotag pin (excluding stale >24h GPS fixes and near-(0,0) null-island glitches).
@@ -330,6 +354,24 @@ public enum ShootInsightsAggregator {
                 return $0.label < $1.label
             }
 
+        let familyBins: [SpeciesDistributionBin] = familyMap
+            .map { label, acc in
+                SpeciesDistributionBin(
+                    label: label,
+                    scientificName: acc.scientificName,
+                    taxonomicGroup: acc.taxonGroup,
+                    sightingGroupCount: acc.groupIDs.count,
+                    totalFrameCount: acc.frameCount,
+                    matchingGroupIDs: acc.groupIDs
+                )
+            }
+            .sorted {
+                if $0.sightingGroupCount != $1.sightingGroupCount {
+                    return $0.sightingGroupCount > $1.sightingGroupCount
+                }
+                return $0.label < $1.label
+            }
+
         let focalBins: [FocalLengthBin] = focalBuckets.enumerated().compactMap { idx, spec in
             guard focalPhotoCounts[idx] > 0 else { return nil }
             return FocalLengthBin(
@@ -364,6 +406,7 @@ public enum ShootInsightsAggregator {
             staleGPSExcludedCount: staleGPSCount,
             mapClusters: mapClusters,
             speciesBins: speciesBins,
+            familyBins: familyBins,
             focalLengthBins: focalBins,
             gearBins: gearBins
         )

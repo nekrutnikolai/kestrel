@@ -18,9 +18,9 @@ public struct PhotosAlbum: Identifiable, Hashable, Sendable {
     ///
     /// Args:
     ///   id: `PHAssetCollection.localIdentifier`.
-    ///   title: Localized album display name.
+    ///   title: Localized album display name (explicitly `"All Photos"` for `.smartAlbumUserLibrary`).
     ///   estimatedCount: Fast `O(1)` asset count (or exact image count once hydrated).
-    ///   isSmartAlbum: `true` for system Smart Albums (Recents, RAW, Favorites, Panoramas).
+    ///   isSmartAlbum: `true` for system Smart Albums (All Photos, RAW, Favorites, Panoramas).
     ///   systemImage: SF Symbol name for sidebar presentation.
     public init(id: String, title: String, estimatedCount: Int, isSmartAlbum: Bool, systemImage: String) {
         self.id = id
@@ -157,10 +157,16 @@ public final class PhotosLibraryService: @unchecked Sendable {
         return PhotosAccessState(status)
     }
 
-    /// Fetches curated Smart Albums (Recents, RAW, Favorites, Panoramas) and user albums off the main actor.
+    /// Fetches curated Smart Albums (All Photos, RAW, Favorites, Panoramas) and user albums off the main actor.
     ///
     /// Uses `collection.estimatedAssetCount` (`O(1)`) or a `fetchLimit = 1` non-empty check so
-    /// 50,000+ photo libraries list their albums in milliseconds without freezing the UI.
+    /// 50,000+ photo libraries list their albums in milliseconds without freezing the UI, aligning
+    /// with Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Note:
+    ///   macOS PhotoKit often localizes `.smartAlbumUserLibrary` as `"Recents"`. Kestrel explicitly
+    ///   presents `.smartAlbumUserLibrary` as `"All Photos"` so users can immediately locate their
+    ///   complete library in the sidebar, while preserving `collection.localizedTitle` for all other albums.
     ///
     /// Returns:
     ///   An ordered list of `PhotosAlbum` entries.
@@ -177,7 +183,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
             var albums: [PhotosAlbum] = []
 
             let smartSubtypes: [(PHAssetCollectionSubtype, String, String)] = [
-                (.smartAlbumUserLibrary, "Recents", "clock"),
+                (.smartAlbumUserLibrary, "All Photos", "photo.on.rectangle.angled"),
                 (.smartAlbumRAW, "RAW", "camera.aperture"),
                 (.smartAlbumFavorites, "Favorites", "heart"),
                 (.smartAlbumPanoramas, "Panoramas", "pano")
@@ -202,10 +208,13 @@ public final class PhotosLibraryService: @unchecked Sendable {
                         count = PHAsset.fetchAssets(in: collection, options: fullOpts).count
                     }
                     if count > 0 || subtype == .smartAlbumUserLibrary {
+                        let resolvedTitle = (subtype == .smartAlbumUserLibrary)
+                            ? "All Photos"
+                            : (collection.localizedTitle ?? fallbackTitle)
                         albums.append(
                             PhotosAlbum(
                                 id: collection.localIdentifier,
-                                title: collection.localizedTitle ?? fallbackTitle,
+                                title: resolvedTitle,
                                 estimatedCount: count,
                                 isSmartAlbum: true,
                                 systemImage: icon
@@ -314,7 +323,8 @@ public final class PhotosLibraryService: @unchecked Sendable {
                         id: "ph-\(localID)",
                         filename: displayName,
                         origin: .photoLibrary(localIdentifier: localID),
-                        metadata: meta
+                        metadata: meta,
+                        isFavorite: phAsset.isFavorite
                     )
                 )
             }

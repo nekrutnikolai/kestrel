@@ -14,6 +14,9 @@ public struct PersistedAssetState: Equatable, Sendable {
     public let pickState: PickState
     public let sharpnessScore: Double?
     public let speciesLabel: String?
+    public let isFavorite: Bool?
+    public let speciesFamily: String?
+    public let wildlifeScanCompleted: Bool
 
     /// Creates a persisted asset state record.
     ///
@@ -21,15 +24,28 @@ public struct PersistedAssetState: Equatable, Sendable {
     ///   pickState: Saved pick/reject/undecided flag.
     ///   sharpnessScore: Optional saved subject sharpness score.
     ///   speciesLabel: Optional saved wildlife species label.
-    public init(pickState: PickState, sharpnessScore: Double?, speciesLabel: String?) {
+    ///   isFavorite: Optional persisted favorite override (`nil` when never explicitly modified in catalog).
+    ///   speciesFamily: Optional persisted taxonomic family name (e.g., `"Falconidae"`).
+    ///   wildlifeScanCompleted: Whether wildlife auto-ID has already evaluated this asset.
+    public init(
+        pickState: PickState,
+        sharpnessScore: Double?,
+        speciesLabel: String?,
+        isFavorite: Bool? = nil,
+        speciesFamily: String? = nil,
+        wildlifeScanCompleted: Bool = false
+    ) {
         self.pickState = pickState
         self.sharpnessScore = sharpnessScore
         self.speciesLabel = speciesLabel
+        self.isFavorite = isFavorite
+        self.speciesFamily = speciesFamily
+        self.wildlifeScanCompleted = wildlifeScanCompleted
     }
 }
 
 /// Non-destructive local SQLite catalog (ADR-006) storing pick/reject flags,
-/// sharpness scores, and species labels without ever mutating original RAW files.
+/// sharpness scores, favorites, and wildlife species/family labels without ever mutating original RAW files.
 public actor SidecarCatalog {
     /// Errors thrown by `SidecarCatalog` when SQLite opening or queries fail.
     public enum CatalogError: Error, LocalizedError, Sendable {
@@ -89,6 +105,9 @@ public actor SidecarCatalog {
             pick_state TEXT NOT NULL DEFAULT 'undecided',
             sharpness_score REAL,
             species_label TEXT,
+            is_favorite INTEGER,
+            species_family TEXT,
+            wildlife_scanned INTEGER NOT NULL DEFAULT 0,
             updated_at REAL NOT NULL
         );
         """
@@ -99,18 +118,54 @@ public actor SidecarCatalog {
             sqlite3_free(errMsg)
             throw CatalogError.statementFailed(msg)
         }
+
+        // Idempotent column migration for existing Phase 0/1 catalog.sqlite files.
+        let existingColumns = try readExistingColumns(db: db, table: "asset_state")
+        let migrations: [(column: String, ddl: String)] = [
+            ("is_favorite", "ALTER TABLE asset_state ADD COLUMN is_favorite INTEGER;"),
+            ("species_family", "ALTER TABLE asset_state ADD COLUMN species_family TEXT;"),
+            ("wildlife_scanned", "ALTER TABLE asset_state ADD COLUMN wildlife_scanned INTEGER NOT NULL DEFAULT 0;")
+        ]
+        for migration in migrations where !existingColumns.contains(migration.column) {
+            var migErr: UnsafeMutablePointer<CChar>?
+            let mrc = sqlite3_exec(db, migration.ddl, nil, nil, &migErr)
+            if mrc != SQLITE_OK {
+                let msg = migErr.map { String(cString: $0) } ?? "code \(mrc)"
+                sqlite3_free(migErr)
+                throw CatalogError.statementFailed(msg)
+            }
+        }
+    }
+
+    private static func readExistingColumns(db: OpaquePointer, table: String) throws -> Set<String> {
+        var stmt: OpaquePointer?
+        let sql = "PRAGMA table_info(\(table));"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var cols = Set<String>()
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let namePtr = sqlite3_column_text(stmt, 1) {
+                cols.insert(String(cString: namePtr))
+            }
+        }
+        return cols
     }
 
     /// Persists triage flags, sharpness score, and species label for an asset.
     ///
-    /// Convenience overload preserving existing `sharpnessScore` or `speciesLabel` when `nil` is passed.
-    /// Use `saveState(assetID:pickState:sharpnessUpdate:speciesUpdate:)` to explicitly clear nullable fields.
+    /// Convenience overload preserving existing nullable fields when `nil` is passed.
     ///
     /// Args:
     ///   assetID: Stable asset identifier (`PhotoAsset.id`).
     ///   pickState: Updated pick/reject/undecided flag.
     ///   sharpnessScore: Optional subject sharpness score to set (or leave unchanged if `nil`).
     ///   speciesLabel: Optional species label to set (or leave unchanged if `nil`).
+    ///   isFavorite: Optional favorite flag to set (or leave unchanged if `nil`).
+    ///   speciesFamily: Optional taxonomic family name to set (or leave unchanged if `nil`).
+    ///   wildlifeScanCompleted: Optional scan-completion flag to set (or leave unchanged if `nil`).
     ///
     /// Throws:
     ///   `CatalogError.statementFailed` if the SQLite upsert fails.
@@ -118,13 +173,19 @@ public actor SidecarCatalog {
         assetID: String,
         pickState: PickState,
         sharpnessScore: Double? = nil,
-        speciesLabel: String? = nil
+        speciesLabel: String? = nil,
+        isFavorite: Bool? = nil,
+        speciesFamily: String? = nil,
+        wildlifeScanCompleted: Bool? = nil
     ) throws {
         try saveState(
             assetID: assetID,
             pickState: pickState,
             sharpnessUpdate: sharpnessScore.map { .set($0) } ?? .unchanged,
-            speciesUpdate: speciesLabel.map { .set($0) } ?? .unchanged
+            speciesUpdate: speciesLabel.map { .set($0) } ?? .unchanged,
+            favoriteUpdate: isFavorite.map { .set($0) } ?? .unchanged,
+            familyUpdate: speciesFamily.map { .set($0) } ?? .unchanged,
+            wildlifeScannedUpdate: wildlifeScanCompleted.map { .set($0) } ?? .unchanged
         )
     }
 
@@ -135,6 +196,9 @@ public actor SidecarCatalog {
     ///   pickState: Updated pick/reject/undecided flag.
     ///   sharpnessUpdate: Whether to preserve or overwrite/clear `sharpness_score`.
     ///   speciesUpdate: Whether to preserve or overwrite/clear `species_label`.
+    ///   favoriteUpdate: Whether to preserve or overwrite/clear `is_favorite`.
+    ///   familyUpdate: Whether to preserve or overwrite/clear `species_family`.
+    ///   wildlifeScannedUpdate: Whether to preserve or overwrite `wildlife_scanned`.
     ///
     /// Throws:
     ///   `CatalogError.statementFailed` if the SQLite upsert fails.
@@ -142,16 +206,24 @@ public actor SidecarCatalog {
         assetID: String,
         pickState: PickState,
         sharpnessUpdate: CatalogFieldUpdate<Double>,
-        speciesUpdate: CatalogFieldUpdate<String>
+        speciesUpdate: CatalogFieldUpdate<String>,
+        favoriteUpdate: CatalogFieldUpdate<Bool> = .unchanged,
+        familyUpdate: CatalogFieldUpdate<String> = .unchanged,
+        wildlifeScannedUpdate: CatalogFieldUpdate<Bool> = .unchanged
     ) throws {
         guard let db else { throw CatalogError.openFailed("Database handle is closed") }
         let sql = """
-        INSERT INTO asset_state (asset_id, pick_state, sharpness_score, species_label, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5)
+        INSERT INTO asset_state (
+            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, updated_at
+        )
+        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?5)
         ON CONFLICT(asset_id) DO UPDATE SET
             pick_state = excluded.pick_state,
             sharpness_score = CASE WHEN ?6 != 0 THEN excluded.sharpness_score ELSE asset_state.sharpness_score END,
             species_label = CASE WHEN ?7 != 0 THEN excluded.species_label ELSE asset_state.species_label END,
+            is_favorite = CASE WHEN ?9 != 0 THEN excluded.is_favorite ELSE asset_state.is_favorite END,
+            species_family = CASE WHEN ?11 != 0 THEN excluded.species_family ELSE asset_state.species_family END,
+            wildlife_scanned = CASE WHEN ?13 != 0 THEN COALESCE(?12, 0) ELSE asset_state.wildlife_scanned END,
             updated_at = excluded.updated_at;
         """
         var stmt: OpaquePointer?
@@ -190,11 +262,84 @@ public actor SidecarCatalog {
             sqlite3_bind_int(stmt, 7, 1)
         }
 
+        switch favoriteUpdate {
+        case .unchanged:
+            sqlite3_bind_null(stmt, 8)
+            sqlite3_bind_int(stmt, 9, 0)
+        case let .set(value):
+            if let value {
+                sqlite3_bind_int(stmt, 8, value ? 1 : 0)
+            } else {
+                sqlite3_bind_null(stmt, 8)
+            }
+            sqlite3_bind_int(stmt, 9, 1)
+        }
+
+        switch familyUpdate {
+        case .unchanged:
+            sqlite3_bind_null(stmt, 10)
+            sqlite3_bind_int(stmt, 11, 0)
+        case let .set(value):
+            if let value {
+                sqlite3_bind_text(stmt, 10, value, -1, transient)
+            } else {
+                sqlite3_bind_null(stmt, 10)
+            }
+            sqlite3_bind_int(stmt, 11, 1)
+        }
+
+        switch wildlifeScannedUpdate {
+        case .unchanged:
+            sqlite3_bind_null(stmt, 12)
+            sqlite3_bind_int(stmt, 13, 0)
+        case let .set(value):
+            if let value {
+                sqlite3_bind_int(stmt, 12, value ? 1 : 0)
+            } else {
+                sqlite3_bind_int(stmt, 12, 0)
+            }
+            sqlite3_bind_int(stmt, 13, 1)
+        }
+
         sqlite3_bind_double(stmt, 5, Date().timeIntervalSince1970)
 
         let stepRC = sqlite3_step(stmt)
         guard stepRC == SQLITE_DONE else {
             throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Removes persisted catalog state rows for deleted assets.
+    ///
+    /// Args:
+    ///   assetIDs: Asset identifiers that were deleted from the library/folder.
+    public func removeStates(for assetIDs: [String]) throws {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        guard !assetIDs.isEmpty else { return }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let chunkSize = 400
+        var start = 0
+        while start < assetIDs.count {
+            let end = min(start + chunkSize, assetIDs.count)
+            let slice = assetIDs[start..<end]
+            let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            let sql = "DELETE FROM asset_state WHERE asset_id IN (\(placeholders));"
+
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for (offset, id) in slice.enumerated() {
+                sqlite3_bind_text(stmt, Int32(offset + 1), id, -1, transient)
+            }
+            let rc = sqlite3_step(stmt)
+            guard rc == SQLITE_DONE else {
+                throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            start = end
         }
     }
 
@@ -221,7 +366,7 @@ public actor SidecarCatalog {
             let end = min(start + chunkSize, assetIDs.count)
             let slice = assetIDs[start..<end]
             let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label FROM asset_state WHERE asset_id IN (\(placeholders));"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned FROM asset_state WHERE asset_id IN (\(placeholders));"
 
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -248,7 +393,7 @@ public actor SidecarCatalog {
     ///   `CatalogError.statementFailed` if the query fails or terminates before `SQLITE_DONE`.
     public func loadAllStates() throws -> [String: PersistedAssetState] {
         guard let db else { throw CatalogError.openFailed("Database handle is closed") }
-        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label FROM asset_state;"
+        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned FROM asset_state;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -274,10 +419,16 @@ public actor SidecarCatalog {
                 let pick = PickState(rawValue: String(cString: pickPtr)) ?? .undecided
                 let sharpness: Double? = sqlite3_column_type(stmt, 2) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 2)
                 let species: String? = sqlite3_column_text(stmt, 3).map { String(cString: $0) }
+                let favorite: Bool? = sqlite3_column_type(stmt, 4) == SQLITE_NULL ? nil : (sqlite3_column_int(stmt, 4) != 0)
+                let family: String? = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
+                let scanned: Bool = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? false : (sqlite3_column_int(stmt, 6) != 0)
                 result[id] = PersistedAssetState(
                     pickState: pick,
                     sharpnessScore: sharpness,
-                    speciesLabel: species
+                    speciesLabel: species,
+                    isFavorite: favorite,
+                    speciesFamily: family,
+                    wildlifeScanCompleted: scanned
                 )
             } else if rc == SQLITE_DONE {
                 break

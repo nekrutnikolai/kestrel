@@ -139,8 +139,11 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     public let origin: AssetOrigin
     public var metadata: EXIFMetadata
     public var pickState: PickState
+    public var isFavorite: Bool
     public var sharpnessScore: Double?
     public var speciesLabel: String?
+    public var speciesFamily: String?
+    public var wildlifeScanCompleted: Bool
 
     /// Creates a tracked photographic asset.
     ///
@@ -150,24 +153,33 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     ///   origin: Underlying local URL or Apple Photos `localIdentifier`.
     ///   metadata: Extracted EXIF and optical properties.
     ///   pickState: User culling flag (`.undecided`, `.picked`, or `.rejected`).
+    ///   isFavorite: Bi-directional favorite heart flag synced with Apple Photos or `SidecarCatalog`.
     ///   sharpnessScore: Optional computed subject sharpness metric.
     ///   speciesLabel: Optional wildlife species label.
+    ///   speciesFamily: Optional taxonomic family name (e.g., `"Falconidae"`).
+    ///   wildlifeScanCompleted: Whether automatic/manual wildlife detection has already evaluated this asset.
     public init(
         id: String,
         filename: String,
         origin: AssetOrigin,
         metadata: EXIFMetadata = EXIFMetadata(),
         pickState: PickState = .undecided,
+        isFavorite: Bool = false,
         sharpnessScore: Double? = nil,
-        speciesLabel: String? = nil
+        speciesLabel: String? = nil,
+        speciesFamily: String? = nil,
+        wildlifeScanCompleted: Bool = false
     ) {
         self.id = id
         self.filename = filename
         self.origin = origin
         self.metadata = metadata
         self.pickState = pickState
+        self.isFavorite = isFavorite
         self.sharpnessScore = sharpnessScore
         self.speciesLabel = speciesLabel
+        self.speciesFamily = speciesFamily
+        self.wildlifeScanCompleted = wildlifeScanCompleted
     }
 
     /// Local filesystem URL when `origin` is `.localFile`; otherwise `nil`.

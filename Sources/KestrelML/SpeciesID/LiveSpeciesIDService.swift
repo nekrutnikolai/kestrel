@@ -106,8 +106,11 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         await packManager.status()
     }
 
-    /// Imports an offline BioCLIP 2.5 model pack from a local directory, compiles `.mlpackage` parts if needed,
-    /// verifies `MLComputePlan` ANE placement, cleans up superseded E5 caches, and activates the pack.
+    /// Links or imports an offline BioCLIP 2.5 model pack from a local directory, compiling `.mlpackage`
+    /// parts only if needed, verifying `MLComputePlan` ANE placement, cleaning up superseded E5 caches, and activating the pack.
+    ///
+    /// Note:
+    ///   Pre-compiled `part0..part3.mlmodelc` folders are linked in-place with zero disk copy (`copyFiles == false`).
     ///
     /// Args:
     ///   directoryURL: Local directory containing `part0..part3.mlmodelc` (or `.mlpackage`) and species bank files.
@@ -195,7 +198,7 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
                 alternatives: fallback.alternatives,
                 hasOverconfidenceWarning: false,
                 isOutOfRangeOrCaptiveWarning: false,
-                diagnosticNote: "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but no species taxonomy/embeddings bank file (`species_bank.json` or `species_taxonomy.json` + `species_embeddings.fp16`) was found in \(installedPack.directoryPath). Showing Tier-0 Apple Vision coarse group.",
+                diagnosticNote: "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but no species taxonomy/embeddings bank file (`species_bank.json` or `species_taxonomy.json` + `species_embeddings.fp16`) was found in \(installedPack.directoryPath). Run `uv run docs/research/species-id/code/build_kestrel_pack.py \"\(installedPack.directoryPath)\"` to generate the offline species bank. Showing Tier-0 Apple Vision coarse group.",
                 isOnlineVerified: false
             )
             return fallback
