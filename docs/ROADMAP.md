@@ -1,121 +1,164 @@
-# Kestrel — Execution Roadmap
+# Kestrel — Execution Roadmap & Parallel Implementation Plan
 
-This roadmap breaks Kestrel into six incremental, testable phases. Each phase produces a runnable native macOS app adhering to [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines) with clear acceptance criteria so work can proceed cleanly across future sessions.
-
----
-
-## Phase 0 — Foundation & RAW Metal Harness (`✅ Completed`)
-**Goal:** Stand up the native SwiftUI + Metal macOS app shell and validate fast RAW previewing + 16-bit GPU decoding on real camera files.
-
-- **Deliverables:**
-  - [x] Modular Swift 6 Package setup (`KestrelCore`, `KestrelCompute`, `KestrelML`, `KestrelPhotos`, `KestrelUI`, `KestrelApp`, `KestrelVerify`) + `-O` release bundler (`scripts/bundle-app.sh`).
-  - [x] Non-blocking `< 50 ms` `NavigationSplitView` + `.inspector` workspace with folder & Dock drag-and-drop and Apple Photos (`PhotoKit`) read-only album browsing.
-  - [x] `RAWDecoder` protocol + `CIRAWFilter` scale-aware 16-bit GPU decoder (9-level mipmaps, Display P3) and `CGImageSource` Tier 1 embedded preview + orientation/timezone/subsec/GPS EXIF extractor.
-  - [x] `MTKView` color-managed (Display P3) 120Hz viewport with exponential zoom, aspect-clamped pan, true 1:1 `100%` loupe, and mip-aware Metal Sobel focus peaking (`F`).
-  - [x] Non-destructive WAL SQLite sidecar catalog (`SidecarCatalog`), baseline temporal burst grouper, and ANE foreground-mask + Accelerate `vDSP` burst sharpness scorer.
-  - [x] Orthogonal Apple M2 GPU & subsystem verification harness (`KestrelVerify`).
-- **Acceptance Criteria:**
-  - [x] Non-blocking startup (`0.17 ms` sync main-thread init) and $O(1)$ `PhotoKit` album listing.
-  - [x] Mipmapped Display P3 GPU decode + bounded `TextureCache` LRU & memory-pressure eviction verified on Apple M2.
+This roadmap defines Kestrel's six phases, the **strictly decoupled Frontend/Backend contract boundary**, and the **3-Wave Parallel Multi-Agent Execution Plan**. Every deliverable produces native macOS software adhering to [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines) and Google-style Swift docstrings.
 
 ---
 
-## Phase 1 — MVP: Smart Grouping, Burst Culling & Apple Photos Ingest (`🚧 Partially Pulled Into Phase 0`)
-**Goal:** Ship a genuinely useful daily-driver RAW culling tool that beats traditional grid sorting and syncs picks into Apple Photos.
+## 1. Frontend / Backend Decoupling Contract (`KestrelCore/Contracts`)
 
-- **Deliverables:**
-  - [x] Local WAL SQLite sidecar catalog (`KestrelCore`) storing pick/reject flags, sharpness scores, and species labels.
-  - [x] Baseline keyboard-first triage (`←`/`→` continuous cross-group, `↑`/`↓` group step, `P`, `X`, `U`, `Space`/`Z` 1:1 loupe, `F` focus peaking, `I` inspector).
-  - [x] Baseline subject-aware burst sharpness ranker (`VNGenerateForegroundInstanceMaskRequest` + Accelerate `vDSP` luminance-normalized gradient energy → verified crown badge).
-  - [ ] Decoupled service protocol layer (`KestrelCore/Contracts`) separating `KestrelUI` from all compute, ML, and `PhotoKit` backends.
-  - [ ] Multi-signal ANE auto-grouper: EXIF timestamps + `VNGenerateImageFeaturePrintRequest` + `VNTranslationalImageRegistrationRequest` + tile focus-shift check → classifies **Bursts**, **Focus Bracket Candidates**, **Panorama Candidates**, and **Singles** (plusVision aesthetics composite scoring).
-  - [ ] Manual group overrides (Split, Merge, Reclassify) and `Return` (Commit Group & advance).
-  - [ ] **Group-First Gallery Grid (`G` / `⌘1`):** Zoomed-out Apple Photos–style grid rendering **one tile per group** with subtle stacked-card edges and a single top-left `[icon count]` pill on Bursts, Focus Stacks, and Panoramas (zero badge clutter on Singles), hover-skimming across bursts, and pinch/slider tile sizing.
-  - [ ] **Insights & Sightings Map (`⌘3` — Optics & Map Foundation):** Native `MapKit` clustered thumbnail map (auto-collapsing when a shoot has no GPS and filtering stale `>24h` GPS fixes) + `SwiftCharts` **Focal Length** and **Camera & Lens** cards where clicking any pin/bar filters the Gallery Grid.
-  - [ ] **2-Up Synced 100% Compare (`C` key):** Side-by-side locked-pan/locked-zoom Metal viewports auto-centered on the detected subject.
-  - [ ] **Stage & Ingest to Apple Photos (`⌘⇧E`):** `PhotoKit` `PHAssetCreationRequest` & disk export pipeline sending picked RAWs/exports into Apple Photos with album creation and IPTC metadata.
-- **Acceptance Criteria:**
-  - [ ] Correctly classifies bursts, focus brackets, and panorama sweeps with `> 90%` accuracy on real shoots without manual tagging.
-  - [ ] Auto-ranked "Best Shot" places the sharpest-on-subject frame in the top 1–2 slots on real wildlife bursts.
-  - [ ] Picks import cleanly into Apple Photos preserving full RAW, EXIF, GPS, and keywords.
+`KestrelUI` is strictly decoupled from all compute, ML, SQLite, and `PhotoKit` implementations so the entire UI can be redesigned, previewed, or tested against instant mocks without touching backend engines:
 
----
+```mermaid
+flowchart TD
+    APP["KestrelApp (Composition Root)\nAssembles KestrelServices.live"]
+    UI["KestrelUI (Pure Frontend: SwiftUI + MapKit + SwiftCharts)\nZero imports of KestrelCompute, KestrelML, or KestrelPhotos"]
+    CORE["KestrelCore/Contracts (Frozen Protocol & DTO Boundary)\nPhotoSourceService · ImageRenderService · GroupingService\nFocusStackService · PanoramaService · SpeciesIDService\nLibraryExportService · ShootInsightsAggregator · MockKestrelServices"]
 
-## Phase 2 — Metal Focus Stacking Engine (`⏳ Pending`)
-**Goal:** Deliver 1-click, halo-free 16-bit GPU focus stacking directly from detected focus brackets.
+    COMP["KestrelCompute\nAppleRAWDecoder · MetalViewportSurface\nFocusStacker · PanoramaStitcher"]
+    ML["KestrelML\nMultiSignalGrouper · BioCLIP 2.5 ANE\nGeoPrior · OnlineSpeciesVerifiers"]
+    PH["KestrelPhotos\nPhotosLibraryService · PhotoKitExporter"]
 
-- **Deliverables:**
-  - [ ] Metal compute alignment pipeline (multi-scale affine/homography pyramid correcting handheld drift & focus breathing).
-  - [ ] Streaming multi-scale Laplacian pyramid fusion in MSL (keeps peak memory bounded on 16 GB Macs).
-  - [ ] Per-slice include/exclude toggles + Focus Coverage Map + before/after split preview via contextual canvas pill.
-  - [ ] 16-bit TIFF / 10-bit HEIF / JPEG master export with inherited EXIF/GPS and direct Apple Photos import.
-- **Acceptance Criteria:**
-  - [ ] Merges a 15-frame 24–45 MP RAW focus stack in `< 4 s` on M-series Apple Silicon with `< 2.5 GB` peak RAM.
-  - [ ] No visible seam halos or brightness flicker compared against Creative Commons reference focus brackets.
+    APP --> UI
+    APP --> COMP
+    APP --> ML
+    APP --> PH
+    UI --> CORE
+    COMP -. implements .-> CORE
+    ML -. implements .-> CORE
+    PH -. implements .-> CORE
+```
 
----
-
-## Phase 3 — Metal Panorama Stitching Engine (`⏳ Pending`)
-**Goal:** Deliver 1-click, seamless 16-bit GPU panorama stitching from detected panorama sweeps.
-
-- **Deliverables:**
-  - [ ] GPU keypoint extraction + RANSAC homography matching + global rotation bundle adjustment (`Accelerate`).
-  - [ ] Planar, Cylindrical, and Spherical projections with automatic FOV-based selection.
-  - [ ] Exposure/white-balance gain equalization across overlap zones.
-  - [ ] Optimal seam finding + Burt–Adelson multi-band Laplacian pyramid blending in Metal + tiled output for giant (`>16k px`) panoramas.
-  - [ ] Contextual floating horizon-leveling dial & auto-crop UI.
-- **Acceptance Criteria:**
-  - [ ] Stitches a 5-frame 45 MP horizontal sweep in `< 6 s` with seamless sky gradients and zero visible exposure steps.
+### Frozen Service Protocols (`Sources/KestrelCore/Contracts/`)
+1. **`PhotoSourceService`** — Lists albums/folders, streams fast `PhotoAsset` headers, and loads Tier 1 preview `CGImage`s with cancellation.
+2. **`ImageRenderService`** — Decodes Tier 1/Tier 2 frames into an opaque `Sendable` `RenderedFrame` handle and vends a native `NSView` / SwiftUI viewport surface (keeping `Metal` / `CIRAWFilter` out of `KestrelUI`).
+3. **`GroupingService`** — Runs multi-signal grouping (`Burst`, `Focus Bracket`, `Panorama`, `Single`), subject-masked sharpness + aesthetics ranking, and manual `split` / `merge` / `reclassify` commands.
+4. **`FocusStackService`** — Aligns focus brackets and runs streaming pyramid fusion with progress, cancellation, slice exclusion masks, and Focus Coverage Map output.
+5. **`PanoramaService`** — Matches, bundle-adjusts, warps, exposure-equalizes, and multi-band blends panorama sweeps with horizon/projection/auto-crop parameters.
+6. **`SpeciesIDService`** — Manages local/downloaded BioCLIP 2.5 Core ML model packs (including E5 cache cleanup), runs offline multi-crop ANE + geo-prior + `70%` roll-up inference, and executes opt-in online verification.
+7. **`LibraryExportService`** — Exports picked RAWs and merged masters (`10-bit HEIF`, `16-bit TIFF`, `Full-Quality JPEG`) to Apple Photos (`PHAssetCreationRequest`) or disk with IPTC/XMP tags, and writes Favorites back to existing Photos assets.
+8. **`ShootInsightsAggregator`** *(pure value-type analytics in `KestrelCore`)* — Computes geotagged map clusters (excluding `>24h` stale GPS fixes), sighting-counted species distribution, focal-length bins, and camera/lens usage in `< 5 ms`.
 
 ---
 
-## Phase 4 — Wildlife Species ID (Offline ANE + Optional Online Lookup) (`⏳ Pending`)
-**Goal:** Automatic offline species-level identification with geo-prior re-ranking and opt-in online verification.
+## 2. Three-Wave Parallel Multi-Agent Execution Plan
 
-- **Deliverables:**
-  - [ ] Two-stage ANE pipeline: multi-crop subject extractor (`Vision` foreground mask/saliency + `VNClassifyImageRequest` domestic-dog/scene gate + optional MegaDetector once benchmarked) → **BioCLIP 2.5 Huge FP16 (4-part ANE split)** with `MLComputePlan` verification and padded `MLMultiArray` stride handling.
-  - [ ] On-demand model pack manager in Settings (download, SHA-256 verify, versioned storage in Application Support, and `com.apple.e5rt.e5bundlecache` cleanup for superseded versions).
-  - [ ] Offline spatiotemporal geo-prior (EXIF GPS + `50 → 400 km` adaptive radius + `≤ 3` sparse-record genus fallback + worldwide sanity check + `70%` taxonomic roll-up + custom reptile/fish embeddings).
-  - [ ] Quiet Species header in Info Inspector (`I`) with Top-3 popover, 1-click *"Apply to whole burst"*, overconfidence caveat, sidebar **By Species** filter, **Sighting-counted Species Distribution card + taxonomic map pins in `Insights` (`⌘3`)**, and IPTC/XMP species tags on export.
-  - [ ] Optional opt-in online verification (`OnlineSpeciesProvider`: candidate-grounded BYO Vision-LLM with Keychain API key + optional BYO Pl@ntNet API for flora; read-only iNaturalist `/v1/taxa` reference links).
-- **Acceptance Criteria:**
-  - [ ] Offline species ID runs at **~68 ms per crop (~200 ms ANE model time per 3-crop photo)** on M2 ANE with zero network traffic by default.
-  - [ ] Online verification works cleanly when explicitly triggered and caches results locally by crop hash.
+```mermaid
+flowchart LR
+    W0["Wave 0: Contract Freeze\n(Coordinator)\nKestrelCore/Contracts +\nDecouple KestrelUI"] --> A1["Agent 1: Smart Grouping\nSources/KestrelML/Grouping/"]
+    W0 --> A2["Agent 2: Focus Stacker\nSources/KestrelCompute/FocusStack/"]
+    W0 --> A3["Agent 3: Panorama Stitcher\nSources/KestrelCompute/Panorama/"]
+    W0 --> A4["Agent 4: Wildlife Species ID\nSources/KestrelML/SpeciesID/"]
+    W0 --> A5["Agent 5: PhotoKit Export\nSources/KestrelPhotos/Export/"]
+    W0 --> A6["Agent 6: Gallery & Insights UI\nSources/KestrelUI/Gallery & Insights/"]
+    W0 --> A7["Agent 7: Loupe Workflows UI\nSources/KestrelUI/Workflows/"]
+
+    A1 --> W2["Wave 2: Merge + Live Wiring\nM2 GPU/ANE Verification +\nCarbon (High) Audit + Release .app"]
+    A2 --> W2
+    A3 --> W2
+    A4 --> W2
+    A5 --> W2
+    A6 --> W2
+    A7 --> W2
+```
+
+### Wave 0 — Contract Freeze & Frontend Decoupling *(Coordinator)*
+- Define all protocols, DTOs, `ShootInsightsAggregator`, and `MockKestrelServices` in `Sources/KestrelCore/Contracts/` & `Analytics/`.
+- Refactor `Package.swift` and `KestrelUI` so `KestrelUI` depends **only** on `KestrelCore` (+ system `SwiftUI`, `AppKit`, `MapKit`, `Charts`), injecting live backends solely inside `Sources/KestrelApp/`.
+- Gate: `KestrelVerify` passes 9/9 checks with zero compiler warnings before branching Wave 1.
+
+### Wave 1 — 7 Parallel Isolated Subagents *(`Workspace: "branch"`, Zero File Overlap)*
+
+| Agent | Exclusive Directory Ownership | Phases Covered | Concrete Deliverables |
+| --- | --- | --- | --- |
+| **1. Smart Grouping Agent** | `Sources/KestrelML/Grouping/` | Phase 1 | ANE `VNGenerateImageFeaturePrintRequest` + `VNTranslationalImageRegistrationRequest` + $16\times 16$ tile focus-shift classifier (**Bursts**, **Focus Brackets**, **Panoramas**, **Singles**), Vision Aesthetics composite score, and manual Split/Merge/Reclassify logic. |
+| **2. Focus Stack Agent** | `Sources/KestrelCompute/FocusStack/` | Phase 2 | Multi-scale Metal affine/homography alignment (handheld drift + focus breathing) + streaming 5–7 level Laplacian pyramid fusion (`< 2.5 GB` peak RAM) + Focus Coverage Map + 1 Creative Commons focus-bracket verification fixture. |
+| **3. Panorama Agent** | `Sources/KestrelCompute/Panorama/` | Phase 3 | GPU keypoints + RANSAC homography + `Accelerate` rotation bundle adjustment + Planar/Cylindrical/Spherical projection + gain equalization + minimum-energy seam + Burt–Adelson multi-band pyramid blending + tiled `>16k px` output + 1 CC panorama fixture. |
+| **4. Species ID Agent** | `Sources/KestrelML/SpeciesID/` | Phase 4 | 4-part split **BioCLIP 2.5 Huge** Core ML loader (`MLComputePlan` ≥95% ANE check + padded `MLMultiArray` stride handling + E5 cache cleanup), local-folder import + SHA-256 download manager, multi-crop ANE pipeline + dog/scene gate, offline geo-prior (`50 → 400 km` radius, `≤ 3` sparse-record genus fallback, worldwide sanity check, `70%` roll-up, reptile/fish embeddings), and opt-in BYO Vision-LLM / Pl@ntNet verifier. |
+| **5. PhotoKit Export Agent** | `Sources/KestrelPhotos/Export/` | Phases 1 & 5 | `Send Picks to Apple Photos` (`PHAssetCreationRequest` preserving RAW + IPTC/XMP species/stack tags + album creation), disk exporter (`10-bit HEIF`, `16-bit TIFF`, `Full-Quality JPEG`), and bi-directional Photos Favorite & merged-master write-back. |
+| **6. Gallery & Insights UI Agent** | `Sources/KestrelUI/Gallery/`, `Sources/KestrelUI/Insights/` | Phases 1 & 4 | Centered `Gallery (⌘1 / G) | Loupe (⌘2) | Insights (⌘3)` switcher; **Group-First Gallery Grid** (1 tile/group, stacked-card edge + single top-left `[icon count]` pill on multi-frame groups only, hover-skimming, pinch sizing); **`MapKit` Sightings Map + 3 clickable `SwiftCharts` filter cards** (Sighting-counted Species, Focal Length bins, Camera & Lens; auto-collapsing map when no GPS). Built purely against `MockKestrelServices`. |
+| **7. Loupe Workflows UI Agent** | `Sources/KestrelUI/Workflows/`, `InspectorView.swift` | Phases 1–5 | **2-Up Locked Compare (`C` + `Return` commit)**; contextual floating **`[Merge Stack]`** (slice toggles, Result/Split/Source Map) and **`[Stitch]`** (horizon dial, projection, auto-crop) pills; quiet **Info Inspector Species header** + 1-click *"Apply to burst"* popover; **`Send to Photos…` (`⌘⇧E`)** popover; Settings Model Pack Manager; **`UndoManager` (`⌘Z`/`⌘⇧Z`)**. Built purely against `MockKestrelServices`. |
+
+### Wave 2 — Integration, Orthogonal Hardware Verification & Audit *(Coordinator + Auditor)*
+1. Merge the 7 disjoint branches cleanly into `main` and wire `KestrelServices.live` in `Sources/KestrelApp/KestrelApp.swift`.
+2. Add **strictly one orthogonal verification check per new engine** in `KestrelVerify` (no redundant/overlapping tests) and run the full suite on **Apple M2 Metal GPU + Neural Engine** (plus live Apple Photos library latency check).
+3. Run an independent **Gemini Carbon (High)** adversarial audit across concurrency, memory bounds, HIG minimalism, and docstrings; fix all findings; bundle the `-O` release `dist/Kestrel.app`; and push to `main`.
 
 ---
 
-## Phase 5 — Apple Photos Bi-Directional Write-Back & Production Polish (`⏳ Pending`)
-**Goal:** Seamless bi-directional write-back to existing Apple Photos libraries and release-grade macOS polish.
+## 3. Phase-by-Phase Deliverables Checklist
 
-- **Deliverables:**
-  - [x] Read-only Apple Photos album browser (`PhotoKit`) with progressive iCloud download percentage and task cancellation.
-  - [ ] Bi-directional Apple Photos write-back (syncing Picks → Photos Favorites, saving merged stacks/panos & species captions back to source albums).
-  - [ ] Full `⌘Z` / `⌘⇧Z` Undo/Redo stack across triage flags, group edits, and species tags.
-  - [ ] VoiceOver audit, Reduced Motion support, and thermal throttling tuning on fanless MacBook Air.
-  - [ ] Developer ID code signing, Hardened Runtime, notarization, and release `.dmg` packaging.
-- **Acceptance Criteria:**
-  - [ ] Zero crashes or runaway memory across a 1,000-photo shoot and an iCloud-backed Apple Photos album.
-  - [ ] Clean notarization with strict sandbox/privacy entitlements (`NSPhotoLibraryUsageDescription`).
+### Phase 0 — Foundation & RAW Metal Harness (`✅ Completed`)
+- [x] Modular Swift 6 Package (`KestrelCore`, `KestrelCompute`, `KestrelML`, `KestrelPhotos`, `KestrelUI`, `KestrelApp`, `KestrelVerify`) + `-O` release bundler (`scripts/bundle-app.sh`).
+- [x] Non-blocking `< 50 ms` (`0.17 ms` sync init) `NavigationSplitView` + `.inspector` workspace with folder & Dock drag-and-drop and `PhotoKit` read-only album browsing.
+- [x] Two-Tier `AppleRAWDecoder` (`CGImageSource` preview + scale-aware 16-bit Display P3 `CIRAWFilter` with 9-level GPU mipmaps) + orientation/timezone/subsec/stale-GPS EXIF extractor.
+- [x] 120 Hz Display P3 `MTKView` with exponential zoom, aspect-clamped pan, true 1:1 `100%` loupe, and mip-aware Metal Sobel focus peaking (`F`).
+- [x] Non-destructive WAL SQLite `SidecarCatalog`, baseline temporal burst grouper, ANE foreground-mask + `vDSP` burst sharpness scorer, and Apple M2 GPU verification suite.
+
+### Phase 1 — MVP: Smart Grouping, Gallery, Compare, Insights & Apple Photos Ingest (`🚧 Ready for Wave 0/1`)
+- [x] WAL SQLite catalog, continuous cross-group keyboard triage, and foreground-masked `vDSP` burst sharpness scorer.
+- [ ] **Wave 0:** Decoupled `KestrelCore/Contracts` protocol boundary + `ShootInsightsAggregator` + `MockKestrelServices`.
+- [ ] **Agent 1:** Multi-signal ANE auto-grouper (**Bursts**, **Focus Brackets**, **Panoramas**, **Singles**) + manual Split/Merge/Reclassify.
+- [ ] **Agent 6:** **Group-First Gallery Grid (`G` / `⌘1`)** with stacked-card edges, multi-frame `[icon count]` pills, hover-skimming, and pinch sizing.
+- [ ] **Agent 6:** **Insights & Sightings Map (`⌘3`)** (`MapKit` clustered thumbnail pins + clickable `SwiftCharts` Focal Length and Camera & Lens filter cards; vanity shutter/ISO/aperture charts excluded).
+- [ ] **Agent 7:** **2-Up Synced 100% Compare (`C` + `Return` commit)** auto-centered on detected subject.
+- [ ] **Agent 5 & 7:** **Send Picks to Apple Photos / Disk (`⌘⇧E`)** preserving full RAW, EXIF, GPS, and IPTC tags.
+
+### Phase 2 — Metal Focus Stacking Engine (`⏳ Wave 1 — Agent 2 & Agent 7`)
+- [ ] **Agent 2:** Multi-scale GPU affine/homography slice alignment (handheld drift + focus breathing).
+- [ ] **Agent 2:** Streaming multi-scale Laplacian pyramid fusion in MSL (`< 2.5 GB` peak RAM on 15× 45 MP stacks, `< 4 s`) + Focus Coverage Map.
+- [ ] **Agent 7:** Contextual floating `[Merge Stack]` pill, slice exclude toggles, and Result / Split / Coverage preview + master export.
+
+### Phase 3 — Metal Panorama Stitching Engine (`⏳ Wave 1 — Agent 3 & Agent 7`)
+- [ ] **Agent 3:** GPU keypoints + RANSAC homography + `Accelerate` rotation bundle adjustment + Planar/Cylindrical/Spherical projection.
+- [ ] **Agent 3:** Overlap exposure/WB gain compensation + minimum-energy seam + Burt–Adelson multi-band pyramid blending + tiled `>16k px` output (`< 6 s` for 5× 45 MP sweep).
+- [ ] **Agent 7:** Contextual floating `[Stitch]` pill, horizon-leveling dial, projection picker, and auto-crop.
+
+### Phase 4 — Wildlife Species ID (`⏳ Wave 1 — Agent 4, Agent 6 & Agent 7`)
+- [ ] **Agent 4:** 4-part split **BioCLIP 2.5 Huge FP16** Core ML loader (`MLComputePlan` ≥95% ANE guard, ~68 ms/crop, padded `MLMultiArray` stride handling, E5 cache cleanup) + local-folder import & SHA-256 download manager.
+- [ ] **Agent 4:** Multi-crop ANE pipeline + `VNClassifyImageRequest` dog/scene gate + offline geo-prior (`50 → 400 km` radius, `≤ 3` sparse-record genus fallback, worldwide sanity check, `70%` roll-up, custom reptile/fish embeddings).
+- [ ] **Agent 4:** Opt-in `OnlineSpeciesProvider` (candidate-grounded BYO Vision-LLM with Keychain API key + optional BYO Pl@ntNet API for flora; read-only iNaturalist `/v1/taxa` links).
+- [ ] **Agent 6 & 7:** Quiet Species header in Info Inspector (`I`) with Top-3 popover & *"Apply to burst"*, sidebar *By Species* filter, **Sighting-counted Species Distribution card + taxonomic map pins in `Insights` (`⌘3`)**, and IPTC/XMP species export tags.
+
+### Phase 5 — Bi-Directional Apple Photos Write-Back & Production Polish (`⏳ Wave 1 & Wave 2`)
+- [x] Read-only `PhotoKit` album browser with progressive iCloud download percentage and task cancellation.
+- [ ] **Agent 5:** Bi-directional Apple Photos write-back (Picks → Photos Favorites, merged masters & species captions back to source albums).
+- [ ] **Agent 7:** Full `⌘Z` / `⌘⇧Z` Undo/Redo stack across triage flags, group overrides, and species tags.
+- [ ] **Wave 2:** VoiceOver & Reduced Motion audit, fanless thermal-throttling check, Carbon (High) audit, and Hardened Runtime / release `.dmg` packaging script.
 
 ---
 
-## Module Layout (Swift Package Architecture)
+## 4. Target Directory Layout
 
 ```text
 Kestrel/
-├── Package.swift            # SwiftPM package manifest
+├── Package.swift
 ├── Sources/
-│   ├── KestrelCore/         # Domain models, service contracts (protocols), SQLite catalog, EXIF/IPTC
-│   ├── KestrelCompute/      # CIRAWFilter bridge, Metal shaders, focus stacker, panorama stitcher
-│   ├── KestrelML/           # Vision wrappers, multi-signal grouper, BioCLIP 2.5 ANE pipeline, online verifiers
-│   ├── KestrelPhotos/       # PhotoKit album browser, RAW streamer, staging ingest & write-back
-│   ├── KestrelUI/           # Decoupled SwiftUI HIG views, MTKView viewport, compare loupe, inspector
-│   ├── KestrelApp/          # Composition root wiring live backends into KestrelUI
-│   └── KestrelVerify/       # Orthogonal CLI & Apple Silicon Metal/ANE verification harness
-├── Tests/
-│   └── KestrelTests/        # Unit, Metal, and grouping benchmark tests
-├── scripts/
-│   └── bundle-app.sh        # Release (-O) .app bundle packaging & signing script
-├── assets/                  # Light & Frosted Dark Windhover app icons
-└── docs/                    # Architecture, HIG UX, Roadmap, ADRs, species-id benchmarks
+│   ├── KestrelCore/
+│   │   ├── Contracts/       # Frozen protocols, DTOs & MockKestrelServices (Wave 0)
+│   │   ├── Analytics/       # ShootInsightsAggregator (Wave 0)
+│   │   ├── Models/          # PhotoAsset, PhotoGroup, EXIFMetadata
+│   │   ├── Indexing/        # EXIFExtractor, FolderScanner, SidecarCatalog
+│   │   └── Grouping/        # Baseline TemporalGrouper
+│   ├── KestrelCompute/
+│   │   ├── FocusStack/      # Agent 2: Metal alignment & streaming Laplacian fusion
+│   │   ├── Panorama/        # Agent 3: Metal homography, warp & multi-band blending
+│   │   └── ...              # AppleRAWDecoder, MetalContext, TextureCache, ViewportSurface
+│   ├── KestrelML/
+│   │   ├── Grouping/        # Agent 1: Multi-signal ANE FeaturePrint + registration grouper
+│   │   ├── SpeciesID/       # Agent 4: 4-part BioCLIP 2.5 ANE, geo-prior & online verifiers
+│   │   └── VisionAnalyzer.swift
+│   ├── KestrelPhotos/
+│   │   ├── Export/          # Agent 5: PhotoKit ingest, master export & Favorite write-back
+│   │   └── PhotosLibraryService.swift
+│   ├── KestrelUI/           # Depends ONLY on KestrelCore (+ SwiftUI/AppKit/MapKit/Charts)
+│   │   ├── Gallery/         # Agent 6: Group-First Gallery Grid (G / ⌘1)
+│   │   ├── Insights/        # Agent 6: MapKit Sightings Map & SwiftCharts filter cards (⌘3)
+│   │   ├── Workflows/       # Agent 7: 2-Up Compare, Stack/Pano HUDs, Export & Undo
+│   │   └── ...              # AppState, KestrelRootView, FilmstripView, InspectorView
+│   ├── KestrelApp/          # Composition root wiring KestrelServices.live
+│   └── KestrelVerify/       # Orthogonal CLI & Apple Silicon M2 GPU/ANE verification suite
+├── Tests/KestrelTests/
+├── scripts/bundle-app.sh
+├── assets/
+└── docs/
 ```
