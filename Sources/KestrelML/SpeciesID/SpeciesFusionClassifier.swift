@@ -1,3 +1,4 @@
+import Accelerate
 import Foundation
 import KestrelCore
 
@@ -46,6 +47,8 @@ public struct SpeciesFusionClassifier: Sendable {
     ///   location: Resolved effective GPS location (direct, neighbor-recovered, or unavailable).
     ///   visionSignals: Apple Vision coarse scene and domestic-dog gate signals.
     ///   encoderDiagnostic: Optional diagnostic note from `BioCLIPNeuralEngineEncoder` (e.g., `.cpuAndGPU` fallback).
+    ///   extractedCrops: Optional extracted crops aligned with `cropEmbeddings` so positive wildlife predictions
+    ///     attach the `tightSubjectBox` of the crop most strongly matching the winning species.
     ///
     /// Returns:
     ///   Calibrated `SpeciesPrediction` with primary taxon, up to 3 alternatives, and empirical safeguard flags.
@@ -57,7 +60,8 @@ public struct SpeciesFusionClassifier: Sendable {
         bank: SpeciesTaxonomyBank,
         location: ResolvedSpeciesLocation,
         visionSignals: VisionWildlifeSignals,
-        encoderDiagnostic: String? = nil
+        encoderDiagnostic: String? = nil,
+        extractedCrops: [ExtractedSpeciesCrop] = []
     ) throws -> SpeciesPrediction {
         let similarities = try bank.aggregateMultiCropSimilarities(for: cropEmbeddings)
         let negativeSim = bank.maxNegativePromptSimilarity(for: cropEmbeddings)
@@ -67,7 +71,9 @@ public struct SpeciesFusionClassifier: Sendable {
             bank: bank,
             location: location,
             visionSignals: visionSignals,
-            encoderDiagnostic: encoderDiagnostic
+            encoderDiagnostic: encoderDiagnostic,
+            cropEmbeddings: cropEmbeddings,
+            extractedCrops: extractedCrops
         )
     }
 
@@ -82,6 +88,8 @@ public struct SpeciesFusionClassifier: Sendable {
     ///   location: Effective GPS location context.
     ///   visionSignals: Apple Vision domestic-dog and scene signals.
     ///   encoderDiagnostic: Optional diagnostic message from the Core ML encoder.
+    ///   cropEmbeddings: Optional per-crop unit embeddings used to rank candidate subject crops against the winning taxon.
+    ///   extractedCrops: Optional extracted crops supplying `tightSubjectBox` for positive wildlife detections.
     ///
     /// Returns:
     ///   Calibrated `SpeciesPrediction`.
@@ -91,7 +99,9 @@ public struct SpeciesFusionClassifier: Sendable {
         bank: SpeciesTaxonomyBank,
         location: ResolvedSpeciesLocation,
         visionSignals: VisionWildlifeSignals,
-        encoderDiagnostic: String? = nil
+        encoderDiagnostic: String? = nil,
+        cropEmbeddings: [[Float]] = [],
+        extractedCrops: [ExtractedSpeciesCrop] = []
     ) -> SpeciesPrediction {
         let taxa = bank.taxa
         precondition(aggregatedSimilarities.count == taxa.count, "Similarities must align 1:1 with taxonomy bank.")
@@ -106,16 +116,12 @@ public struct SpeciesFusionClassifier: Sendable {
             notes.append("Recovered GPS from neighbor photo captured \(Int((delta / 60.0).rounded())) min away.")
         }
 
-        // 1. Worldwide visual ranking (un-prioritized).
-        var worldBestIdx = 0
-        var worldMax: Double = -.greatestFiniteMagnitude
-        for i in 0..<taxa.count {
-            let s = Double(aggregatedSimilarities[i])
-            if s > worldMax {
-                worldMax = s
-                worldBestIdx = i
-            }
-        }
+        // 1. Worldwide visual ranking (un-prioritized) via vectorized vDSP max-index.
+        var worldMaxFloat: Float = -.greatestFiniteMagnitude
+        var worldBestIdxRaw: vDSP_Length = 0
+        vDSP_maxvi(aggregatedSimilarities, 1, &worldMaxFloat, &worldBestIdxRaw, vDSP_Length(taxa.count))
+        let worldBestIdx = Int(worldBestIdxRaw)
+        let worldMax = Double(worldMaxFloat)
         let worldTopTaxon = taxa[worldBestIdx]
 
         // 2. Non-wildlife negative prompt / Vision gate (`classify.py:56-68`).
@@ -176,13 +182,15 @@ public struct SpeciesFusionClassifier: Sendable {
                 hasOverconfidenceWarning: false,
                 isOutOfRangeOrCaptiveWarning: false,
                 diagnosticNote: notes.joined(separator: " "),
-                isOnlineVerified: false
+                isOnlineVerified: false,
+                subjectBoundingBox: nil
             )
         } else if visionSignals.isLikelyNonWildlife {
             notes.append("Apple Vision detected predominantly non-wildlife scene tags; verify subject crop.")
         }
 
-        // 3. Resolve local observation counts using Latin-normalized canonical keys.
+        // 3. Resolve local observation counts using precomputed Latin-normalized canonical keys.
+        let canonicalKeys = bank.canonicalKeys
         var localCountsByIndex = [Int](repeating: 0, count: taxa.count)
         var hasLocalPool = false
         var localMax: Double = -.greatestFiniteMagnitude
@@ -192,7 +200,7 @@ public struct SpeciesFusionClassifier: Sendable {
             if !localQuery.countsByCanonicalKey.isEmpty {
                 hasLocalPool = true
                 for i in 0..<taxa.count {
-                    let count = localQuery.countsByCanonicalKey[taxa[i].canonicalKey] ?? 0
+                    let count = localQuery.countsByCanonicalKey[canonicalKeys[i]] ?? 0
                     localCountsByIndex[i] = count
                     if count > 0 {
                         localMax = max(localMax, Double(aggregatedSimilarities[i]))
@@ -215,38 +223,52 @@ public struct SpeciesFusionClassifier: Sendable {
 
         // 5. Compute calibrated logits: logit_i = 50.0 * s_i + 0.3 * ln(1.0 + obs_i) (`classify.py:113,142`).
         // When local H3 cells exist (and worldwide sanity didn't trip), weight by local observations;
-        // otherwise weight by national / global iNaturalist observation counts so obscure 2-record worldwide
-        // taxa don't artificially dilute common wildlife confidence below the 70% roll-up threshold.
-        var logits = [Double](repeating: 0, count: taxa.count)
+        // otherwise reuse `bank.defaultPriorBoosts` precomputed once at bank load time, avoiding
+        // 36,059 scalar `log()` evaluations on every non-GPS / out-of-range photo.
         let applyLocalBoost = hasLocalPool && !isOutOfRangeOrCaptive
-        let nationalMap = bank.geoPrior.nationalCountsByCanonicalKey
-        let hasNationalCounts = !nationalMap.isEmpty
-        for i in 0..<taxa.count {
-            let s = Double(aggregatedSimilarities[i])
-            let obsBoost: Double
-            if applyLocalBoost {
-                obsBoost = Self.localPriorWeight * log(1.0 + Double(localCountsByIndex[i]))
-            } else if hasNationalCounts, let natObs = nationalMap[taxa[i].canonicalKey], natObs > 0 {
-                obsBoost = Self.localPriorWeight * log(1.0 + Double(natObs))
-            } else if taxa[i].globalObservationCount > 0 {
-                obsBoost = Self.localPriorWeight * log(1.0 + Double(taxa[i].globalObservationCount))
-            } else {
-                obsBoost = 0.0
+        var logits = [Float](repeating: 0, count: taxa.count)
+        var visualScale = Float(Self.visualLogitScale)
+        if applyLocalBoost {
+            var localBoosts = [Float](repeating: 0, count: taxa.count)
+            for i in 0..<taxa.count {
+                let count = localCountsByIndex[i]
+                if count > 0 {
+                    localBoosts[i] = Float(Self.localPriorWeight * log(1.0 + Double(count)))
+                }
             }
-            logits[i] = Self.visualLogitScale * s + obsBoost
+            vDSP_vsma(
+                aggregatedSimilarities, 1,
+                &visualScale,
+                localBoosts, 1,
+                &logits, 1,
+                vDSP_Length(taxa.count)
+            )
+        } else {
+            vDSP_vsma(
+                aggregatedSimilarities, 1,
+                &visualScale,
+                bank.defaultPriorBoosts, 1,
+                &logits, 1,
+                vDSP_Length(taxa.count)
+            )
         }
 
         let probabilities = Self.softmax(logits)
 
-        // Find top-scoring species under calibrated posterior.
-        var topSpeciesIdx = 0
-        var topSpeciesProb = probabilities[0]
-        for i in 1..<probabilities.count where probabilities[i] > topSpeciesProb {
-            topSpeciesProb = probabilities[i]
-            topSpeciesIdx = i
-        }
+        // Find top-scoring species under calibrated posterior via vectorized vDSP max-index.
+        var topSpeciesProbFloat: Float = 0
+        var topSpeciesIdxRaw: vDSP_Length = 0
+        vDSP_maxvi(probabilities, 1, &topSpeciesProbFloat, &topSpeciesIdxRaw, vDSP_Length(probabilities.count))
+        let topSpeciesIdx = Int(topSpeciesIdxRaw)
+        let topSpeciesProb = Double(topSpeciesProbFloat)
         let topSpecies = taxa[topSpeciesIdx]
         let topLocalObs: Int? = hasLocalPool ? localCountsByIndex[topSpeciesIdx] : nil
+        let resolvedSubjectBox = Self.resolveSubjectBoundingBox(
+            forTaxonIndex: topSpeciesIdx,
+            bank: bank,
+            cropEmbeddings: cropEmbeddings,
+            extractedCrops: extractedCrops
+        )
 
         // 6. Domestic-dog gate against wild wolf / wild canid mislabeling (`README.md:94`).
         if visionSignals.isLikelyDomesticDog && Self.isWildCanid(topSpecies) {
@@ -288,7 +310,8 @@ public struct SpeciesFusionClassifier: Sendable {
                 hasOverconfidenceWarning: overconfident,
                 isOutOfRangeOrCaptiveWarning: isOutOfRangeOrCaptive,
                 diagnosticNote: notes.joined(separator: " "),
-                isOnlineVerified: false
+                isOnlineVerified: false,
+                subjectBoundingBox: resolvedSubjectBox
             )
         }
 
@@ -316,6 +339,7 @@ public struct SpeciesFusionClassifier: Sendable {
             let nationalAgreementRank = Self.nationalVsWorldwideAgreementRank(
                 similarities: aggregatedSimilarities,
                 taxa: taxa,
+                canonicalKeys: canonicalKeys,
                 nationalCounts: bank.geoPrior.nationalCountsByCanonicalKey,
                 worldTop: worldTopTaxon
             )
@@ -353,7 +377,8 @@ public struct SpeciesFusionClassifier: Sendable {
                 hasOverconfidenceWarning: false,
                 isOutOfRangeOrCaptiveWarning: false,
                 diagnosticNote: notes.joined(separator: " "),
-                isOnlineVerified: false
+                isOnlineVerified: false,
+                subjectBoundingBox: nil
             )
         }
         let primary = rolledPrimary
@@ -370,39 +395,117 @@ public struct SpeciesFusionClassifier: Sendable {
             hasOverconfidenceWarning: hasOverconfidenceWarning,
             isOutOfRangeOrCaptiveWarning: isOutOfRangeOrCaptive,
             diagnosticNote: notes.isEmpty ? nil : notes.joined(separator: " "),
-            isOnlineVerified: false
+            isOnlineVerified: false,
+            subjectBoundingBox: primary.isWildlife ? resolvedSubjectBox : nil
         )
     }
 
     // MARK: - Taxonomic Roll-Up & Softmax Helpers
 
-    /// Numerically stable softmax transforming log-space logits into probabilities summing to `1.0`.
+    /// Vectorized, numerically stable single-precision softmax using `Accelerate` (`vDSP` max-shift,
+    /// `vvexpf`, `vDSP_sve`, and `vDSP_vsdiv`) over `36,059+` species logits.
     ///
     /// Args:
-    ///   logits: Unnormalized logit scores.
+    ///   logits: Unnormalized single-precision logit scores.
+    ///
+    /// Returns:
+    ///   Probability distribution of identical length summing to `1.0`.
+    public static func softmax(_ logits: [Float]) -> [Float] {
+        let count = logits.count
+        guard count > 0 else { return [] }
+
+        var maxLogit: Float = 0
+        vDSP_maxv(logits, 1, &maxLogit, vDSP_Length(count))
+        guard maxLogit.isFinite else {
+            let uniform = 1.0 / Float(count)
+            return [Float](repeating: uniform, count: count)
+        }
+
+        var shifted = [Float](repeating: 0, count: count)
+        var negMax = -maxLogit
+        vDSP_vsadd(logits, 1, &negMax, &shifted, 1, vDSP_Length(count))
+
+        var exps = [Float](repeating: 0, count: count)
+        var n = Int32(count)
+        vvexpf(&exps, shifted, &n)
+
+        var sumExp: Float = 0
+        vDSP_sve(exps, 1, &sumExp, vDSP_Length(count))
+        guard sumExp > 0, sumExp.isFinite else {
+            let uniform = 1.0 / Float(count)
+            return [Float](repeating: uniform, count: count)
+        }
+
+        var probs = [Float](repeating: 0, count: count)
+        vDSP_vsdiv(exps, 1, &sumExp, &probs, 1, vDSP_Length(count))
+        return probs
+    }
+
+    /// Vectorized, numerically stable double-precision softmax using `Accelerate` (`vDSP` + `vvexp`).
+    ///
+    /// Args:
+    ///   logits: Unnormalized double-precision logit scores.
     ///
     /// Returns:
     ///   Probability distribution of identical length summing to `1.0`.
     public static func softmax(_ logits: [Double]) -> [Double] {
-        guard !logits.isEmpty else { return [] }
-        let maxLogit = logits.max() ?? 0
-        var exps = [Double](repeating: 0, count: logits.count)
+        let count = logits.count
+        guard count > 0 else { return [] }
+
+        var maxLogit: Double = 0
+        vDSP_maxvD(logits, 1, &maxLogit, vDSP_Length(count))
+        guard maxLogit.isFinite else {
+            let uniform = 1.0 / Double(count)
+            return [Double](repeating: uniform, count: count)
+        }
+
+        var shifted = [Double](repeating: 0, count: count)
+        var negMax = -maxLogit
+        vDSP_vsaddD(logits, 1, &negMax, &shifted, 1, vDSP_Length(count))
+
+        var exps = [Double](repeating: 0, count: count)
+        var n = Int32(count)
+        vvexp(&exps, shifted, &n)
+
         var sumExp: Double = 0
-        for i in 0..<logits.count {
-            let e = exp(logits[i] - maxLogit)
-            exps[i] = e
-            sumExp += e
-        }
+        vDSP_sveD(exps, 1, &sumExp, vDSP_Length(count))
         guard sumExp > 0, sumExp.isFinite else {
-            let uniform = 1.0 / Double(logits.count)
-            return [Double](repeating: uniform, count: logits.count)
+            let uniform = 1.0 / Double(count)
+            return [Double](repeating: uniform, count: count)
         }
-        return exps.map { $0 / sumExp }
+
+        var probs = [Double](repeating: 0, count: count)
+        vDSP_vsdivD(exps, 1, &sumExp, &probs, 1, vDSP_Length(count))
+        return probs
+    }
+
+    private static func resolveSubjectBoundingBox(
+        forTaxonIndex taxonIndex: Int,
+        bank: SpeciesTaxonomyBank,
+        cropEmbeddings: [[Float]],
+        extractedCrops: [ExtractedSpeciesCrop]
+    ) -> NormalizedBoundingBox? {
+        guard !extractedCrops.isEmpty else { return nil }
+        let subjectIndices = extractedCrops.indices.filter { idx in
+            let crop = extractedCrops[idx]
+            return (crop.source == "foreground" || crop.source == "saliency") && crop.tightSubjectBox != nil
+        }
+        if !subjectIndices.isEmpty,
+           !cropEmbeddings.isEmpty,
+           let winningIdx = bank.bestSubjectCropIndex(
+               forTaxonIndex: taxonIndex,
+               cropEmbeddings: cropEmbeddings,
+               subjectCropIndices: subjectIndices
+           ),
+           let winningBox = extractedCrops[winningIdx].tightSubjectBox {
+            return winningBox
+        }
+        return extractedCrops.compactMap(\.tightSubjectBox).first
     }
 
     private static func rollUpTaxonomy(
         taxa: [SpeciesTaxonRecord],
-        probabilities: [Double],
+        probabilities: [Float],
         localCounts: [Int]?,
         minimumRank: TaxonomicRank,
         threshold: Double
@@ -448,7 +551,7 @@ public struct SpeciesFusionClassifier: Sendable {
     private static func aggregateCandidates(
         at rank: TaxonomicRank,
         taxa: [SpeciesTaxonRecord],
-        probabilities: [Double],
+        probabilities: [Float],
         localCounts: [Int]?
     ) -> [SpeciesCandidate] {
         if rank == .species {
@@ -473,7 +576,7 @@ public struct SpeciesFusionClassifier: Sendable {
                     taxonomicGroup: t.taxonomicGroup,
                     familyName: t.family.isEmpty ? nil : t.family,
                     rank: .species,
-                    confidence: probabilities[idx],
+                    confidence: Double(probabilities[idx]),
                     localObservationCount: localCounts?[idx],
                     isWildlife: true
                 )
@@ -494,7 +597,7 @@ public struct SpeciesFusionClassifier: Sendable {
             let name = rankName(for: taxa[i], rank: rank)
             guard !name.isEmpty else { continue }
             let key = name.lowercased()
-            let prob = probabilities[i]
+            let prob = Double(probabilities[i])
             let obs = localCounts?[i] ?? 0
             if var existing = buckets[key] {
                 existing.totalProb += prob
@@ -564,13 +667,14 @@ public struct SpeciesFusionClassifier: Sendable {
     private static func nationalVsWorldwideAgreementRank(
         similarities: [Float],
         taxa: [SpeciesTaxonRecord],
+        canonicalKeys: [String],
         nationalCounts: [String: Int],
         worldTop: SpeciesTaxonRecord
     ) -> TaxonomicRank {
         var bestNationalIdx: Int?
         var bestNationalLogit: Double = -.greatestFiniteMagnitude
         for i in 0..<taxa.count {
-            guard let count = nationalCounts[taxa[i].canonicalKey], count > 0 else { continue }
+            guard let count = nationalCounts[canonicalKeys[i]], count > 0 else { continue }
             let logit = visualLogitScale * Double(similarities[i]) + localPriorWeight * log(1.0 + Double(count))
             if logit > bestNationalLogit {
                 bestNationalLogit = logit

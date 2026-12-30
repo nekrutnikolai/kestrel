@@ -195,16 +195,31 @@ public final class PhotosLibraryService: @unchecked Sendable {
         return asset
     }
 
-    /// Clears any active `PHCachingImageManager` preheat window before switching albums.
+    /// Clears any active `PHCachingImageManager` preheat window before switching albums without calling
+    /// `stopCachingImagesForAllAssets()` (which can spuriously cancel unrelated in-flight `requestImage` calls).
     private func resetPreheatWindow() {
         let existingManager = managerLock.withLock { $0 }
-        preheatLock.withLock { state in
-            if !state.cachedIDs.isEmpty {
-                existingManager?.stopCachingImagesForAllAssets()
-            }
+        let (oldIDs, oldPixelSize) = preheatLock.withLock { state -> (Set<String>, Int) in
+            let previous = (state.cachedIDs, state.targetPixelSize)
             state.cachedIDs.removeAll()
             state.targetPixelSize = 0
+            return previous
         }
+        guard let existingManager, !oldIDs.isEmpty, oldPixelSize > 0 else { return }
+        let oldAssets = assetCache.withLock { cache -> [PHAsset] in
+            oldIDs.compactMap { cache[$0] }
+        }
+        guard !oldAssets.isEmpty else { return }
+        let preheatOpts = PHImageRequestOptions()
+        preheatOpts.deliveryMode = .highQualityFormat
+        preheatOpts.resizeMode = .fast
+        preheatOpts.isNetworkAccessAllowed = false
+        existingManager.stopCachingImages(
+            for: oldAssets,
+            targetSize: CGSize(width: oldPixelSize, height: oldPixelSize),
+            contentMode: .aspectFit,
+            options: preheatOpts
+        )
     }
 
     /// Releases in-memory `PHAsset` proxies, adjustment state, active `PHCachingImageManager` preheat
@@ -248,18 +263,18 @@ public final class PhotosLibraryService: @unchecked Sendable {
         let bounded = Set(localIdentifiers.prefix(Self.maxPreheatWindowCount))
         let manager = cachingManager()
 
-        let (added, removed) = preheatLock.withLock { state -> (Set<String>, Set<String>) in
+        let (added, removed, removedPixelSize) = preheatLock.withLock { state -> (Set<String>, Set<String>, Int) in
             if targetPixelSize != state.targetPixelSize {
-                if !state.cachedIDs.isEmpty {
-                    manager.stopCachingImagesForAllAssets()
-                }
-                state.cachedIDs = []
+                let previousIDs = state.cachedIDs
+                let previousSize = state.targetPixelSize
+                state.cachedIDs = bounded
                 state.targetPixelSize = targetPixelSize
+                return (bounded, previousIDs, previousSize)
             }
             let addedIDs = bounded.subtracting(state.cachedIDs)
             let removedIDs = state.cachedIDs.subtracting(bounded)
             state.cachedIDs = bounded
-            return (addedIDs, removedIDs)
+            return (addedIDs, removedIDs, targetPixelSize)
         }
 
         guard !added.isEmpty || !removed.isEmpty else { return }
@@ -290,10 +305,11 @@ public final class PhotosLibraryService: @unchecked Sendable {
         preheatOpts.resizeMode = .fast
         preheatOpts.isNetworkAccessAllowed = false
 
-        if !removedAssets.isEmpty {
+        if !removedAssets.isEmpty && removedPixelSize > 0 {
+            let oldTargetSize = CGSize(width: removedPixelSize, height: removedPixelSize)
             manager.stopCachingImages(
                 for: removedAssets,
-                targetSize: targetSize,
+                targetSize: oldTargetSize,
                 contentMode: .aspectFit,
                 options: preheatOpts
             )
@@ -600,14 +616,14 @@ public final class PhotosLibraryService: @unchecked Sendable {
                         }
                     }
 
-                    let claim = gate.withLock { state -> (shouldResume: Bool, earlyCancelID: PHImageRequestID?) in
-                        guard !state.resumed else { return (false, nil) }
+                    let claim = gate.withLock { state -> (shouldResume: Bool, earlyCancelID: PHImageRequestID?, wasTaskCancelled: Bool) in
+                        guard !state.resumed else { return (false, nil, state.cancelled) }
                         state.resumed = true
                         if isDegraded && !isCancelled && error == nil {
                             state.stopFurtherCallbacks = true
-                            return (true, state.requestID)
+                            return (true, state.requestID, state.cancelled)
                         }
-                        return (true, nil)
+                        return (true, nil, state.cancelled)
                     }
                     guard claim.shouldResume else { return }
 
@@ -616,7 +632,15 @@ public final class PhotosLibraryService: @unchecked Sendable {
                     }
 
                     if isCancelled {
-                        continuation.resume(throwing: CancellationError())
+                        if claim.wasTaskCancelled {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            // Spurious PhotoKit internal cancel (not initiated by Swift Task cancellation):
+                            // report as retryable `PhotosServiceError` so batch loops never treat it as user cancel.
+                            continuation.resume(
+                                throwing: PhotosServiceError.imageDataUnavailable("PhotoKit cancelled image request")
+                            )
+                        }
                         return
                     }
                     if let error {

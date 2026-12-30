@@ -19,6 +19,7 @@ public struct PersistedAssetState: Equatable, Sendable {
     public let wildlifeScanCompleted: Bool
     public let sceneTags: [String]
     public let sceneTagsIndexed: Bool
+    public let subjectBoundingBox: NormalizedBoundingBox?
 
     /// Creates a persisted asset state record.
     ///
@@ -31,6 +32,7 @@ public struct PersistedAssetState: Equatable, Sendable {
     ///   wildlifeScanCompleted: Whether wildlife auto-ID has already evaluated this asset.
     ///   sceneTags: Optional persisted coarse Apple Vision biological/scene tags for instant search.
     ///   sceneTagsIndexed: Whether coarse Apple Vision scene tagging has already evaluated this asset.
+    ///   subjectBoundingBox: Optional persisted top-left normalized `[0, 1]` wildlife subject bounding box.
     public init(
         pickState: PickState,
         sharpnessScore: Double?,
@@ -39,7 +41,8 @@ public struct PersistedAssetState: Equatable, Sendable {
         speciesFamily: String? = nil,
         wildlifeScanCompleted: Bool = false,
         sceneTags: [String] = [],
-        sceneTagsIndexed: Bool? = nil
+        sceneTagsIndexed: Bool? = nil,
+        subjectBoundingBox: NormalizedBoundingBox? = nil
     ) {
         self.pickState = pickState
         self.sharpnessScore = sharpnessScore
@@ -49,6 +52,7 @@ public struct PersistedAssetState: Equatable, Sendable {
         self.wildlifeScanCompleted = wildlifeScanCompleted
         self.sceneTags = sceneTags
         self.sceneTagsIndexed = sceneTagsIndexed ?? !sceneTags.isEmpty
+        self.subjectBoundingBox = subjectBoundingBox
     }
 }
 
@@ -62,6 +66,7 @@ public struct CatalogBatchWrite: Sendable {
     public let familyUpdate: CatalogFieldUpdate<String>
     public let wildlifeScannedUpdate: CatalogFieldUpdate<Bool>
     public let sceneTagsUpdate: CatalogFieldUpdate<String>
+    public let subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox>
 
     /// Creates an explicit batch-upsert item for `SidecarCatalog.saveStatesBatch(_:)`.
     public init(
@@ -72,7 +77,8 @@ public struct CatalogBatchWrite: Sendable {
         favoriteUpdate: CatalogFieldUpdate<Bool> = .unchanged,
         familyUpdate: CatalogFieldUpdate<String> = .unchanged,
         wildlifeScannedUpdate: CatalogFieldUpdate<Bool> = .unchanged,
-        sceneTagsUpdate: CatalogFieldUpdate<String> = .unchanged
+        sceneTagsUpdate: CatalogFieldUpdate<String> = .unchanged,
+        subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox> = .unchanged
     ) {
         self.assetID = assetID
         self.pickState = pickState
@@ -82,6 +88,7 @@ public struct CatalogBatchWrite: Sendable {
         self.familyUpdate = familyUpdate
         self.wildlifeScannedUpdate = wildlifeScannedUpdate
         self.sceneTagsUpdate = sceneTagsUpdate
+        self.subjectBBoxUpdate = subjectBBoxUpdate
     }
 
     /// Convenience factory encoding `[String]` scene tags (`""` when empty so 0-tag assets mark `sceneTagsIndexed = true`).
@@ -155,6 +162,7 @@ public actor SidecarCatalog {
             species_family TEXT,
             wildlife_scanned INTEGER NOT NULL DEFAULT 0,
             scene_tags TEXT,
+            subject_bbox TEXT,
             updated_at REAL NOT NULL
         );
         """
@@ -172,7 +180,8 @@ public actor SidecarCatalog {
             ("is_favorite", "ALTER TABLE asset_state ADD COLUMN is_favorite INTEGER;"),
             ("species_family", "ALTER TABLE asset_state ADD COLUMN species_family TEXT;"),
             ("wildlife_scanned", "ALTER TABLE asset_state ADD COLUMN wildlife_scanned INTEGER NOT NULL DEFAULT 0;"),
-            ("scene_tags", "ALTER TABLE asset_state ADD COLUMN scene_tags TEXT;")
+            ("scene_tags", "ALTER TABLE asset_state ADD COLUMN scene_tags TEXT;"),
+            ("subject_bbox", "ALTER TABLE asset_state ADD COLUMN subject_bbox TEXT;")
         ]
         for migration in migrations where !existingColumns.contains(migration.column) {
             var migErr: UnsafeMutablePointer<CChar>?
@@ -225,7 +234,8 @@ public actor SidecarCatalog {
         isFavorite: Bool? = nil,
         speciesFamily: String? = nil,
         wildlifeScanCompleted: Bool? = nil,
-        sceneTags: [String]? = nil
+        sceneTags: [String]? = nil,
+        subjectBoundingBox: NormalizedBoundingBox? = nil
     ) throws {
         try saveState(
             assetID: assetID,
@@ -238,7 +248,8 @@ public actor SidecarCatalog {
             sceneTagsUpdate: sceneTags.map { tags in
                 let encoded = Self.encodeSceneTags(tags)
                 return .set(encoded)
-            } ?? .unchanged
+            } ?? .unchanged,
+            subjectBBoxUpdate: subjectBoundingBox.map { .set($0) } ?? .unchanged
         )
     }
 
@@ -253,6 +264,7 @@ public actor SidecarCatalog {
     ///   familyUpdate: Whether to preserve or overwrite/clear `species_family`.
     ///   wildlifeScannedUpdate: Whether to preserve or overwrite `wildlife_scanned`.
     ///   sceneTagsUpdate: Whether to preserve or overwrite/clear comma-encoded `scene_tags`.
+    ///   subjectBBoxUpdate: Whether to preserve or overwrite/clear `subject_bbox`.
     ///
     /// Throws:
     ///   `CatalogError.statementFailed` if the SQLite upsert fails.
@@ -264,120 +276,22 @@ public actor SidecarCatalog {
         favoriteUpdate: CatalogFieldUpdate<Bool> = .unchanged,
         familyUpdate: CatalogFieldUpdate<String> = .unchanged,
         wildlifeScannedUpdate: CatalogFieldUpdate<Bool> = .unchanged,
-        sceneTagsUpdate: CatalogFieldUpdate<String> = .unchanged
+        sceneTagsUpdate: CatalogFieldUpdate<String> = .unchanged,
+        subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox> = .unchanged
     ) throws {
-        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
-        let sql = """
-        INSERT INTO asset_state (
-            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, updated_at
-        )
-        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?5)
-        ON CONFLICT(asset_id) DO UPDATE SET
-            pick_state = excluded.pick_state,
-            sharpness_score = CASE WHEN ?6 != 0 THEN excluded.sharpness_score ELSE asset_state.sharpness_score END,
-            species_label = CASE WHEN ?7 != 0 THEN excluded.species_label ELSE asset_state.species_label END,
-            is_favorite = CASE WHEN ?9 != 0 THEN excluded.is_favorite ELSE asset_state.is_favorite END,
-            species_family = CASE WHEN ?11 != 0 THEN excluded.species_family ELSE asset_state.species_family END,
-            wildlife_scanned = CASE WHEN ?13 != 0 THEN COALESCE(?12, 0) ELSE asset_state.wildlife_scanned END,
-            scene_tags = CASE WHEN ?15 != 0 THEN excluded.scene_tags ELSE asset_state.scene_tags END,
-            updated_at = excluded.updated_at;
-        """
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
-            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
-        }
-        defer { sqlite3_finalize(stmt) }
-
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        sqlite3_bind_text(stmt, 1, assetID, -1, transient)
-        sqlite3_bind_text(stmt, 2, pickState.rawValue, -1, transient)
-
-        switch sharpnessUpdate {
-        case .unchanged:
-            sqlite3_bind_null(stmt, 3)
-            sqlite3_bind_int(stmt, 6, 0)
-        case let .set(value):
-            if let value {
-                sqlite3_bind_double(stmt, 3, value)
-            } else {
-                sqlite3_bind_null(stmt, 3)
-            }
-            sqlite3_bind_int(stmt, 6, 1)
-        }
-
-        switch speciesUpdate {
-        case .unchanged:
-            sqlite3_bind_null(stmt, 4)
-            sqlite3_bind_int(stmt, 7, 0)
-        case let .set(value):
-            if let value {
-                sqlite3_bind_text(stmt, 4, value, -1, transient)
-            } else {
-                sqlite3_bind_null(stmt, 4)
-            }
-            sqlite3_bind_int(stmt, 7, 1)
-        }
-
-        switch favoriteUpdate {
-        case .unchanged:
-            sqlite3_bind_null(stmt, 8)
-            sqlite3_bind_int(stmt, 9, 0)
-        case let .set(value):
-            if let value {
-                sqlite3_bind_int(stmt, 8, value ? 1 : 0)
-            } else {
-                sqlite3_bind_null(stmt, 8)
-            }
-            sqlite3_bind_int(stmt, 9, 1)
-        }
-
-        switch familyUpdate {
-        case .unchanged:
-            sqlite3_bind_null(stmt, 10)
-            sqlite3_bind_int(stmt, 11, 0)
-        case let .set(value):
-            if let value {
-                sqlite3_bind_text(stmt, 10, value, -1, transient)
-            } else {
-                sqlite3_bind_null(stmt, 10)
-            }
-            sqlite3_bind_int(stmt, 11, 1)
-        }
-
-        switch wildlifeScannedUpdate {
-        case .unchanged:
-            sqlite3_bind_null(stmt, 12)
-            sqlite3_bind_int(stmt, 13, 0)
-        case let .set(value):
-            if let value {
-                sqlite3_bind_int(stmt, 12, value ? 1 : 0)
-            } else {
-                sqlite3_bind_int(stmt, 12, 0)
-            }
-            sqlite3_bind_int(stmt, 13, 1)
-        }
-
-        switch sceneTagsUpdate {
-        case .unchanged:
-            sqlite3_bind_null(stmt, 14)
-            sqlite3_bind_int(stmt, 15, 0)
-        case let .set(value):
-            // Bind `""` (non-NULL empty string) when indexed with 0 tags so `sceneTagsIndexed` persists across relaunches,
-            // reserving `SQLITE_NULL` solely for explicit `.set(nil)` resets.
-            if let value {
-                sqlite3_bind_text(stmt, 14, value, -1, transient)
-            } else {
-                sqlite3_bind_null(stmt, 14)
-            }
-            sqlite3_bind_int(stmt, 15, 1)
-        }
-
-        sqlite3_bind_double(stmt, 5, Date().timeIntervalSince1970)
-
-        let stepRC = sqlite3_step(stmt)
-        guard stepRC == SQLITE_DONE else {
-            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
-        }
+        try saveStatesBatch([
+            CatalogBatchWrite(
+                assetID: assetID,
+                pickState: pickState,
+                sharpnessUpdate: sharpnessUpdate,
+                speciesUpdate: speciesUpdate,
+                favoriteUpdate: favoriteUpdate,
+                familyUpdate: familyUpdate,
+                wildlifeScannedUpdate: wildlifeScannedUpdate,
+                sceneTagsUpdate: sceneTagsUpdate,
+                subjectBBoxUpdate: subjectBBoxUpdate
+            )
+        ])
     }
 
     /// Atomically persists a batch of asset state updates inside a single `BEGIN IMMEDIATE ... COMMIT` WAL transaction
@@ -398,9 +312,9 @@ public actor SidecarCatalog {
 
         let sql = """
         INSERT INTO asset_state (
-            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, updated_at
+            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?5)
+        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?5)
         ON CONFLICT(asset_id) DO UPDATE SET
             pick_state = excluded.pick_state,
             sharpness_score = CASE WHEN ?6 != 0 THEN excluded.sharpness_score ELSE asset_state.sharpness_score END,
@@ -409,6 +323,7 @@ public actor SidecarCatalog {
             species_family = CASE WHEN ?11 != 0 THEN excluded.species_family ELSE asset_state.species_family END,
             wildlife_scanned = CASE WHEN ?13 != 0 THEN COALESCE(?12, 0) ELSE asset_state.wildlife_scanned END,
             scene_tags = CASE WHEN ?15 != 0 THEN excluded.scene_tags ELSE asset_state.scene_tags END,
+            subject_bbox = CASE WHEN ?17 != 0 THEN excluded.subject_bbox ELSE asset_state.subject_bbox END,
             updated_at = excluded.updated_at;
         """
         var stmt: OpaquePointer?
@@ -484,6 +399,20 @@ public actor SidecarCatalog {
                     sqlite3_bind_int(stmt, 15, 1)
                 }
 
+                switch item.subjectBBoxUpdate {
+                case .unchanged:
+                    sqlite3_bind_null(stmt, 16)
+                    sqlite3_bind_int(stmt, 17, 0)
+                case let .set(box):
+                    if let box {
+                        let encoded = Self.encodeBoundingBox(box)
+                        sqlite3_bind_text(stmt, 16, encoded, -1, transient)
+                    } else {
+                        sqlite3_bind_null(stmt, 16)
+                    }
+                    sqlite3_bind_int(stmt, 17, 1)
+                }
+
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
                 }
@@ -550,7 +479,7 @@ public actor SidecarCatalog {
         // filtered by an in-memory Set is ~8–10× faster than compiling & probing hundreds of `IN (...)` B-tree queries.
         if assetIDs.count >= 4_096 {
             let requested = Set(assetIDs)
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags FROM asset_state;"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox FROM asset_state;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
                 throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -572,7 +501,7 @@ public actor SidecarCatalog {
             let end = min(start + chunkSize, assetIDs.count)
             let slice = assetIDs[start..<end]
             let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags FROM asset_state WHERE asset_id IN (\(placeholders));"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox FROM asset_state WHERE asset_id IN (\(placeholders));"
 
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -599,7 +528,7 @@ public actor SidecarCatalog {
     ///   `CatalogError.statementFailed` if the query fails or terminates before `SQLITE_DONE`.
     public func loadAllStates() throws -> [String: PersistedAssetState] {
         guard let db else { throw CatalogError.openFailed("Database handle is closed") }
-        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags FROM asset_state;"
+        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox FROM asset_state;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -636,6 +565,10 @@ public actor SidecarCatalog {
                 let sceneTagsIndexed = sceneTagsColType != SQLITE_NULL
                 let rawSceneTags: String? = sceneTagsIndexed ? sqlite3_column_text(stmt, 7).map { String(cString: $0) } : nil
                 let sceneTags = decodeSceneTags(rawSceneTags)
+                let rawBBox: String? = sqlite3_column_type(stmt, 8) == SQLITE_NULL
+                    ? nil
+                    : sqlite3_column_text(stmt, 8).map { String(cString: $0) }
+                let subjectBBox = decodeBoundingBox(rawBBox)
                 result[id] = PersistedAssetState(
                     pickState: pick,
                     sharpnessScore: sharpness,
@@ -644,7 +577,8 @@ public actor SidecarCatalog {
                     speciesFamily: family,
                     wildlifeScanCompleted: scanned,
                     sceneTags: sceneTags,
-                    sceneTagsIndexed: sceneTagsIndexed
+                    sceneTagsIndexed: sceneTagsIndexed,
+                    subjectBoundingBox: subjectBBox
                 )
             } else if rc == SQLITE_DONE {
                 break
@@ -679,5 +613,22 @@ public actor SidecarCatalog {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+    }
+
+    private static func encodeBoundingBox(_ box: NormalizedBoundingBox) -> String {
+        String(format: "%.4f,%.4f,%.4f,%.4f", box.x, box.y, box.width, box.height)
+    }
+
+    private static func decodeBoundingBox(_ raw: String?) -> NormalizedBoundingBox? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let parts = raw.split(separator: ",")
+        guard parts.count == 4,
+              let x = Double(parts[0]),
+              let y = Double(parts[1]),
+              let w = Double(parts[2]),
+              let h = Double(parts[3]) else {
+            return nil
+        }
+        return NormalizedBoundingBox(x: x, y: y, width: w, height: h)
     }
 }

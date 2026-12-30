@@ -157,10 +157,13 @@ private struct FilmstripItem: View {
 
             Button(role: .destructive) {
                 Task {
-                    _ = await state.deleteAssets(ids: [asset.id])
+                    _ = await state.deleteAssets(
+                        ids: [asset.id],
+                        confirmLocalTrash: state.confirmLocalTrashWithDialog
+                    )
                 }
             } label: {
-                Label("Delete…", systemImage: "trash")
+                Label("Delete Photo…", systemImage: "trash")
             }
         }
         .accessibilityElement(children: .ignore)

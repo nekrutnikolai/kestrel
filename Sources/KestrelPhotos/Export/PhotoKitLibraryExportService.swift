@@ -150,6 +150,12 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
+                    let nsError = error as NSError
+                    // Code 3072 (`PHPhotosError.userCancelled` / `NSUserCancelledError`) means the user clicked
+                    // "Cancel" on macOS's native confirmation sheet—return quietly without surfacing an error banner.
+                    if nsError.code == 3072 || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
+                        throw CancellationError()
+                    }
                     throw LibraryExportError.photoKitOperationFailed(error.localizedDescription)
                 }
                 deletedCount += deletedPhotoCountLock.withLock { $0 }

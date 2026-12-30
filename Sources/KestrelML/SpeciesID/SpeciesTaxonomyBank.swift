@@ -323,6 +323,13 @@ public struct SpeciesTaxonomyBank: Sendable {
     public let geoPrior: OfflineGeoPriorStore
     /// Canonical-key lookup index into `taxa`.
     public let indexByCanonicalKey: [String: Int]
+    /// Precomputed Latin-normalized canonical keys aligned 1:1 with `taxa`.
+    public let canonicalKeys: [String]
+    /// Precomputed default prior boosts `Float(0.3 * log(1.0 + obs))` aligned 1:1 with `taxa`,
+    /// using national occurrence counts when available or `globalObservationCount` otherwise.
+    ///
+    /// Eliminates `36,059` `Double` `log()` evaluations on every non-GPS or out-of-range photo.
+    public let defaultPriorBoosts: [Float]
 
     /// Creates an in-memory species taxonomy and embedding bank.
     ///
@@ -359,13 +366,30 @@ public struct SpeciesTaxonomyBank: Sendable {
 
         var lookup: [String: Int] = [:]
         lookup.reserveCapacity(taxa.count)
+        var keys: [String] = []
+        keys.reserveCapacity(taxa.count)
+        var priorBoosts = [Float](repeating: 0, count: taxa.count)
+
+        let nationalMap = geoPrior.nationalCountsByCanonicalKey
+        let hasNationalCounts = !nationalMap.isEmpty
+
         for (idx, taxon) in taxa.enumerated() {
             let key = taxon.canonicalKey
+            keys.append(key)
             if !key.isEmpty, lookup[key] == nil {
                 lookup[key] = idx
             }
+            if hasNationalCounts, let natObs = nationalMap[key], natObs > 0 {
+                priorBoosts[idx] = Float(0.3 * log(1.0 + Double(natObs)))
+            } else if taxon.globalObservationCount > 0 {
+                priorBoosts[idx] = Float(0.3 * log(1.0 + Double(taxon.globalObservationCount)))
+            } else {
+                priorBoosts[idx] = 0.0
+            }
         }
         self.indexByCanonicalKey = lookup
+        self.canonicalKeys = keys
+        self.defaultPriorBoosts = priorBoosts
     }
 
     /// Loads a `SpeciesTaxonomyBank` from an installed model pack directory.
@@ -553,6 +577,55 @@ public struct SpeciesTaxonomyBank: Sendable {
             }
         }
         return best.isFinite ? best : nil
+    }
+
+    /// Selects the candidate subject crop index whose embedding has the highest cosine similarity
+    /// (`vDSP_dotpr`) to `taxa[taxonIndex]`'s row in `embeddingsRowMajor`.
+    ///
+    /// Args:
+    ///   taxonIndex: Zero-based row index into `taxa` and `embeddingsRowMajor`.
+    ///   cropEmbeddings: Unit-normalized crop embeddings aligned with the extracted multi-crop list.
+    ///   subjectCropIndices: Candidate indices into `cropEmbeddings` corresponding to detected subject crops.
+    ///
+    /// Returns:
+    ///   The crop index in `subjectCropIndices` with the highest cosine similarity to `taxa[taxonIndex]`,
+    ///   or `nil` if `taxonIndex` is out of bounds or no valid subject embeddings exist.
+    public func bestSubjectCropIndex(
+        forTaxonIndex taxonIndex: Int,
+        cropEmbeddings: [[Float]],
+        subjectCropIndices: [Int]
+    ) -> Int? {
+        guard taxonIndex >= 0, taxonIndex < taxa.count, !subjectCropIndices.isEmpty else {
+            return nil
+        }
+        let rowOffset = taxonIndex * embeddingDimension
+        guard rowOffset + embeddingDimension <= embeddingsRowMajor.count else {
+            return nil
+        }
+
+        var bestIndex: Int?
+        var bestScore: Float = -.greatestFiniteMagnitude
+
+        embeddingsRowMajor.withUnsafeBufferPointer { matrixPtr in
+            guard let matrixBase = matrixPtr.baseAddress else { return }
+            let taxonRow = matrixBase.advanced(by: rowOffset)
+            for cropIdx in subjectCropIndices {
+                guard cropIdx >= 0, cropIdx < cropEmbeddings.count else { continue }
+                let embedding = cropEmbeddings[cropIdx]
+                guard embedding.count == embeddingDimension else { continue }
+                var dot: Float = 0
+                embedding.withUnsafeBufferPointer { embPtr in
+                    guard let embBase = embPtr.baseAddress else { return }
+                    vDSP_dotpr(taxonRow, 1, embBase, 1, &dot, vDSP_Length(embeddingDimension))
+                }
+                if dot.isFinite, dot > bestScore {
+                    bestScore = dot
+                    bestIndex = cropIdx
+                }
+            }
+        }
+
+        return bestIndex
     }
 
     private static func loadOptionalGeoPrior(in directoryURL: URL, manifest: SpeciesModelPackManifest?) -> OfflineGeoPriorStore {

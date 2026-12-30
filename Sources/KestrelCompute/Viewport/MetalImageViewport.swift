@@ -72,6 +72,7 @@ public struct MetalImageViewport: NSViewRepresentable {
         view.colorPixelFormat = .rgba16Float
         view.colorspace = metalContext.displayP3ColorSpace
         view.framebufferOnly = true
+        view.autoResizeDrawable = false
         view.clearColor = MTLClearColor(red: 0.118, green: 0.118, blue: 0.125, alpha: 1.0)
         view.enableSetNeedsDisplay = true
         view.isPaused = true
@@ -98,6 +99,33 @@ public struct MetalImageViewport: NSViewRepresentable {
         private var lastDragPoint: NSPoint?
 
         public override var acceptsFirstResponder: Bool { false }
+
+        public override func setFrameSize(_ newSize: NSSize) {
+            super.setFrameSize(newSize)
+            syncPositiveDrawableSize()
+        }
+
+        public override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            syncPositiveDrawableSize()
+        }
+
+        public override func viewDidChangeBackingProperties() {
+            super.viewDidChangeBackingProperties()
+            syncPositiveDrawableSize()
+        }
+
+        private func syncPositiveDrawableSize() {
+            guard bounds.width >= 1.0, bounds.height >= 1.0 else { return }
+            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            let pixelW = round(bounds.width * scale)
+            let pixelH = round(bounds.height * scale)
+            guard pixelW >= 1.0, pixelH >= 1.0 else { return }
+            let target = CGSize(width: pixelW, height: pixelH)
+            if abs(drawableSize.width - target.width) > 0.5 || abs(drawableSize.height - target.height) > 0.5 {
+                drawableSize = target
+            }
+        }
 
         public override func magnify(with event: NSEvent) {
             coordinator?.applyExponentialZoom(exponentDelta: Float(event.magnification), in: self)
@@ -150,6 +178,7 @@ public struct MetalImageViewport: NSViewRepresentable {
     @MainActor
     public final class Coordinator: NSObject, MTKViewDelegate {
         var parent: MetalImageViewport
+        private var lastReportedDrawableSize: CGSize = .zero
 
         init(parent: MetalImageViewport) {
             self.parent = parent
@@ -214,11 +243,20 @@ public struct MetalImageViewport: NSViewRepresentable {
 
         /// Updates tracked drawable dimensions and schedules a redraw when window backing scale or size changes.
         public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            if size.width > 0 && size.height > 0 {
+            if size.width >= 1.0 && size.height >= 1.0,
+               abs(size.width - lastReportedDrawableSize.width) > 1.5 ||
+               abs(size.height - lastReportedDrawableSize.height) > 1.5 {
+                lastReportedDrawableSize = size
                 Task { @MainActor in
-                    self.parent.drawableSize = size
+                    if abs(size.width - self.parent.drawableSize.width) > 1.5 ||
+                       abs(size.height - self.parent.drawableSize.height) > 1.5 {
+                        self.parent.drawableSize = size
+                    }
                     let fit = self.computeFitScale(in: view)
-                    self.parent.panOffset = self.clampPan(self.parent.panOffset, zoom: self.parent.zoomScale, fitScale: fit)
+                    let clamped = self.clampPan(self.parent.panOffset, zoom: self.parent.zoomScale, fitScale: fit)
+                    if simd_distance(clamped, self.parent.panOffset) > 0.0005 {
+                        self.parent.panOffset = clamped
+                    }
                 }
             }
             view.needsDisplay = true
@@ -226,14 +264,7 @@ public struct MetalImageViewport: NSViewRepresentable {
 
         /// Encodes a single Display P3 `.rgba16Float` viewport draw pass with mipmapped linear filtering.
         public func draw(in view: MTKView) {
-            if view.drawableSize.width > 0,
-               abs(view.drawableSize.width - parent.drawableSize.width) > 1 ||
-               abs(view.drawableSize.height - parent.drawableSize.height) > 1 {
-                let newSize = view.drawableSize
-                Task { @MainActor in
-                    self.parent.drawableSize = newSize
-                }
-            }
+            guard view.drawableSize.width >= 1.0, view.drawableSize.height >= 1.0 else { return }
 
             guard let drawable = view.currentDrawable,
                   let rpd = view.currentRenderPassDescriptor,

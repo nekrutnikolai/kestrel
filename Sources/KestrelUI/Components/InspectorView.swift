@@ -30,6 +30,8 @@ final class InspectorSpeciesController {
         let family: String?
         let scanned: Bool
         let prediction: SpeciesPrediction?
+        let subjectBox: NormalizedBoundingBox?
+        let updateSubjectBox: Bool
     }
 
     private var activeTask: Task<Void, Never>?
@@ -139,10 +141,12 @@ final class InspectorSpeciesController {
                 if prediction.primary.isWildlife {
                     self.applySpeciesChange(
                         toAssetIDs: [asset.id],
+                        primaryAssetID: asset.id,
                         label: prediction.primary.commonName,
                         family: Self.resolvedFamilyName(from: prediction.primary),
                         scanned: true,
                         prediction: prediction,
+                        subjectBox: prediction.subjectBoundingBox,
                         actionName: "Identify Species",
                         hudMessage: prediction.primary.commonName,
                         state: state
@@ -151,10 +155,12 @@ final class InspectorSpeciesController {
                     self.speciesStatusNote = prediction.diagnosticNote ?? "No wildlife subject detected."
                     self.applySpeciesChange(
                         toAssetIDs: [asset.id],
+                        primaryAssetID: asset.id,
                         label: nil,
                         family: nil,
                         scanned: true,
                         prediction: nil,
+                        subjectBox: nil,
                         actionName: "Identify Species",
                         hudMessage: "No Wildlife Detected",
                         state: state
@@ -246,10 +252,12 @@ final class InspectorSpeciesController {
                 if prediction.primary.isWildlife {
                     self.applySpeciesChange(
                         toAssetIDs: targetIDs,
+                        primaryAssetID: keyAsset.id,
                         label: prediction.primary.commonName,
                         family: Self.resolvedFamilyName(from: prediction.primary),
                         scanned: true,
                         prediction: prediction,
+                        subjectBox: prediction.subjectBoundingBox,
                         actionName: "Identify Wildlife",
                         hudMessage: prediction.primary.commonName,
                         state: state
@@ -257,10 +265,12 @@ final class InspectorSpeciesController {
                 } else {
                     self.applySpeciesChange(
                         toAssetIDs: targetIDs,
+                        primaryAssetID: keyAsset.id,
                         label: nil,
                         family: nil,
                         scanned: true,
                         prediction: nil,
+                        subjectBox: nil,
                         actionName: "Identify Wildlife",
                         hudMessage: "No Wildlife Detected",
                         state: state
@@ -303,21 +313,25 @@ final class InspectorSpeciesController {
         var remaining = currentPrediction.alternatives.filter { $0.id != candidate.id }
         remaining.insert(currentPrediction.primary, at: 0)
 
+        let preservedBox = currentPrediction.subjectBoundingBox ?? asset.subjectBoundingBox
         let updatedPrediction = SpeciesPrediction(
             primary: candidate,
             alternatives: remaining,
             hasOverconfidenceWarning: false,
             isOutOfRangeOrCaptiveWarning: currentPrediction.isOutOfRangeOrCaptiveWarning,
             diagnosticNote: "Selected manually from top candidates.",
-            isOnlineVerified: currentPrediction.isOnlineVerified
+            isOnlineVerified: currentPrediction.isOnlineVerified,
+            subjectBoundingBox: candidate.isWildlife ? preservedBox : nil
         )
 
         applySpeciesChange(
             toAssetIDs: [asset.id],
+            primaryAssetID: asset.id,
             label: candidate.isWildlife ? candidate.commonName : nil,
             family: Self.resolvedFamilyName(from: candidate),
             scanned: true,
             prediction: candidate.isWildlife ? updatedPrediction : nil,
+            subjectBox: candidate.isWildlife ? preservedBox : nil,
             actionName: "Set Species to \(candidate.commonName)",
             hudMessage: candidate.commonName,
             state: state
@@ -335,13 +349,16 @@ final class InspectorSpeciesController {
         let prediction = state.speciesPredictions[asset.id]
         guard let label = prediction?.primary.commonName ?? asset.speciesLabel else { return }
         let family = Self.resolvedFamilyName(from: prediction?.primary) ?? asset.speciesFamily
+        let primaryBox = prediction?.subjectBoundingBox ?? asset.subjectBoundingBox
 
         applySpeciesChange(
             toAssetIDs: group.assetIDs,
+            primaryAssetID: asset.id,
             label: label,
             family: family,
             scanned: true,
             prediction: prediction,
+            subjectBox: primaryBox,
             actionName: "Apply Species to Burst",
             hudMessage: "Applied \(label) to \(group.count) Photos",
             state: state
@@ -416,12 +433,27 @@ final class InspectorSpeciesController {
                     return
                 }
 
+                let resolvedBox = verified.primary.isWildlife
+                    ? (verified.subjectBoundingBox ?? prediction.subjectBoundingBox ?? asset.subjectBoundingBox)
+                    : nil
+                let verifiedWithBox = SpeciesPrediction(
+                    primary: verified.primary,
+                    alternatives: verified.alternatives,
+                    hasOverconfidenceWarning: verified.hasOverconfidenceWarning,
+                    isOutOfRangeOrCaptiveWarning: verified.isOutOfRangeOrCaptiveWarning,
+                    diagnosticNote: verified.diagnosticNote,
+                    isOnlineVerified: verified.isOnlineVerified,
+                    subjectBoundingBox: resolvedBox
+                )
+
                 self.applySpeciesChange(
                     toAssetIDs: [asset.id],
+                    primaryAssetID: asset.id,
                     label: verified.primary.isWildlife ? verified.primary.commonName : nil,
                     family: Self.resolvedFamilyName(from: verified.primary),
                     scanned: true,
-                    prediction: verified.primary.isWildlife ? verified : nil,
+                    prediction: verified.primary.isWildlife ? verifiedWithBox : nil,
+                    subjectBox: resolvedBox,
                     actionName: "Verify Species Online",
                     hudMessage: "Verified: \(verified.primary.commonName)",
                     state: state
@@ -449,29 +481,48 @@ final class InspectorSpeciesController {
 
     private func applySpeciesChange(
         toAssetIDs assetIDs: [String],
+        primaryAssetID: String?,
         label: String?,
         family: String?,
         scanned: Bool,
         prediction: SpeciesPrediction?,
+        subjectBox: NormalizedBoundingBox?,
         actionName: String,
         hudMessage: String,
         state: KestrelAppState
     ) {
+        let siblingPrediction: SpeciesPrediction? = prediction.map { pred in
+            SpeciesPrediction(
+                primary: pred.primary,
+                alternatives: pred.alternatives,
+                hasOverconfidenceWarning: pred.hasOverconfidenceWarning,
+                isOutOfRangeOrCaptiveWarning: pred.isOutOfRangeOrCaptiveWarning,
+                diagnosticNote: pred.diagnosticNote,
+                isOnlineVerified: pred.isOnlineVerified,
+                subjectBoundingBox: nil
+            )
+        }
+
         var previousSnapshots: [String: AssetSpeciesSnapshot] = [:]
         var nextSnapshots: [String: AssetSpeciesSnapshot] = [:]
         for id in assetIDs {
             let existing = state.asset(forID: id)
+            let isPrimary = (id == primaryAssetID)
             previousSnapshots[id] = AssetSpeciesSnapshot(
                 label: existing?.speciesLabel,
                 family: existing?.speciesFamily,
                 scanned: existing?.wildlifeScanCompleted ?? false,
-                prediction: state.speciesPredictions[id]
+                prediction: state.speciesPredictions[id],
+                subjectBox: existing?.subjectBoundingBox,
+                updateSubjectBox: isPrimary
             )
             nextSnapshots[id] = AssetSpeciesSnapshot(
                 label: label,
                 family: family,
                 scanned: scanned,
-                prediction: prediction
+                prediction: isPrimary ? prediction : siblingPrediction,
+                subjectBox: isPrimary ? subjectBox : existing?.subjectBoundingBox,
+                updateSubjectBox: isPrimary
             )
         }
 
@@ -499,13 +550,17 @@ final class InspectorSpeciesController {
             asset.speciesLabel = snap.label
             asset.speciesFamily = snap.family
             asset.wildlifeScanCompleted = snap.scanned
+            if snap.updateSubjectBox {
+                asset.subjectBoundingBox = snap.subjectBox
+            }
             batchWrites.append(
                 CatalogBatchWrite(
                     assetID: asset.id,
                     pickState: asset.pickState,
                     speciesUpdate: .set(snap.label),
                     familyUpdate: .set(snap.family),
-                    wildlifeScannedUpdate: .set(snap.scanned)
+                    wildlifeScannedUpdate: .set(snap.scanned),
+                    subjectBBoxUpdate: snap.updateSubjectBox ? .set(snap.subjectBox) : .unchanged
                 )
             )
         }
@@ -603,103 +658,147 @@ public struct InspectorView: View {
     @ViewBuilder
     private func wildlifeSpeciesSection(for asset: PhotoAsset) -> some View {
         let prediction = state.speciesPredictions[asset.id]
-        let commonName = prediction?.primary.commonName ?? asset.speciesLabel
+        let commonName = prediction?.primary.commonName ?? asset.speciesLabel ?? asset.speciesFamily
 
         VStack(alignment: .leading, spacing: 6) {
             if let commonName, !commonName.isEmpty {
+                let isHighlightActive = state.isSubjectHighlightActive && state.selectedAssetID == asset.id
                 let hasCaution = (prediction?.isOutOfRangeOrCaptiveWarning == true)
                     || (prediction?.hasOverconfidenceWarning == true)
                     || (prediction?.diagnosticNote != nil && prediction?.isOnlineVerified == false)
 
-                Button {
-                    speciesController.isSpeciesPopoverPresented.toggle()
-                    state.refreshModalPopoverState()
-                } label: {
-                    HStack(alignment: .top, spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 5) {
-                                Text(commonName)
-                                    .font(.headline)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                HStack(alignment: .top, spacing: 6) {
+                    Button {
+                        state.toggleSubjectHighlight(for: asset)
+                    } label: {
+                        HStack(alignment: .top, spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(commonName)
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
 
-                                if prediction?.isOnlineVerified == true {
-                                    Image(systemName: "checkmark.seal.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.green)
-                                        .help("Verified online")
-                                } else if hasCaution {
-                                    Image(systemName: "exclamationmark.triangle.fill")
-                                        .font(.caption2)
-                                        .foregroundStyle(
-                                            prediction?.isOutOfRangeOrCaptiveWarning == true ? .orange : .secondary
-                                        )
-                                        .help(
-                                            prediction?.isOutOfRangeOrCaptiveWarning == true
-                                                ? "Out-of-range or captive warning"
-                                                : "Offline model caution — click to inspect candidates"
-                                        )
+                                    if prediction?.isOnlineVerified == true {
+                                        Image(systemName: "checkmark.seal.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.green)
+                                            .help("Verified online")
+                                    } else if hasCaution {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(
+                                                prediction?.isOutOfRangeOrCaptiveWarning == true ? .orange : .secondary
+                                            )
+                                            .help(
+                                                prediction?.isOutOfRangeOrCaptiveWarning == true
+                                                    ? "Out-of-range or captive warning"
+                                                    : "Offline model caution — click options to inspect candidates"
+                                            )
+                                    }
                                 }
-                            }
 
-                            let scientific = prediction?.primary.scientificName
-                            let familyName = prediction?.primary.familyName ?? asset.speciesFamily
-                            if let scientific, !scientific.isEmpty, let familyName, !familyName.isEmpty {
-                                HStack(spacing: 4) {
+                                let scientific = prediction?.primary.scientificName
+                                let familyName = prediction?.primary.familyName ?? asset.speciesFamily
+                                if let scientific, !scientific.isEmpty, let familyName, !familyName.isEmpty {
+                                    HStack(spacing: 4) {
+                                        Text(scientific)
+                                            .italic()
+                                        Text("· Family: \(familyName)")
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                } else if let scientific, !scientific.isEmpty {
                                     Text(scientific)
+                                        .font(.caption)
                                         .italic()
-                                    Text("· Family: \(familyName)")
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else if let familyName, !familyName.isEmpty {
+                                    Text("Family: \(familyName)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            } else if let scientific, !scientific.isEmpty {
-                                Text(scientific)
-                                    .font(.caption)
-                                    .italic()
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            } else if let familyName, !familyName.isEmpty {
-                                Text("Family: \(familyName)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
+
+                                if let primary = prediction?.primary {
+                                    Text(speciesCaption(for: primary, verified: prediction?.isOnlineVerified == true))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
                             }
 
-                            if let primary = prediction?.primary {
-                                Text(speciesCaption(for: primary, verified: prediction?.isOnlineVerified == true))
-                                    .font(.caption2.monospacedDigit())
+                            Spacer(minLength: 4)
+
+                            if isHighlightActive {
+                                Image(systemName: "viewfinder")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(4)
+                                    .background(Color.accentColor, in: Circle())
+                                    .padding(.top, 1)
+                            } else {
+                                Image(systemName: "viewfinder")
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(.secondary)
+                                    .padding(.top, 3)
                             }
                         }
-
-                        Spacer(minLength: 4)
-
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                            .padding(.top, 4)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .help(
+                        isHighlightActive
+                            ? "Hide animal bounding-box highlight in Loupe"
+                            : "Highlight \(commonName) in Loupe"
+                    )
+                    .accessibilityLabel("Wildlife species: \(commonName)")
+                    .accessibilityHint(
+                        isHighlightActive
+                            ? "Hides animal bounding box and species callout in Loupe"
+                            : "Highlights animal with bounding box and species label in Loupe"
+                    )
+
+                    Button {
+                        speciesController.isSpeciesPopoverPresented.toggle()
+                        state.refreshModalPopoverState()
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 2)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Species candidates, burst propagation, and online verification")
+                    .accessibilityLabel("Species candidates and burst options")
+                    .popover(
+                        isPresented: Binding(
+                            get: { speciesController.isSpeciesPopoverPresented },
+                            set: { newValue in
+                                speciesController.isSpeciesPopoverPresented = newValue
+                                state.refreshModalPopoverState()
+                            }
+                        ),
+                        arrowEdge: .leading
+                    ) {
+                        speciesPopoverContent(for: asset, commonName: commonName, prediction: prediction)
+                    }
                 }
-                .buttonStyle(.plain)
-                .popover(
-                    isPresented: Binding(
-                        get: { speciesController.isSpeciesPopoverPresented },
-                        set: { newValue in
-                            speciesController.isSpeciesPopoverPresented = newValue
-                            state.refreshModalPopoverState()
-                        }
-                    ),
-                    arrowEdge: .leading
-                ) {
-                    speciesPopoverContent(for: asset, commonName: commonName, prediction: prediction)
-                }
-                .accessibilityLabel("Wildlife species: \(commonName)")
-                .accessibilityHint("Opens species candidates and burst options")
+                .padding(10)
+                .background(
+                    isHighlightActive ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.05),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isHighlightActive ? Color.accentColor.opacity(0.85) : Color.clear,
+                            lineWidth: isHighlightActive ? 1.5 : 0
+                        )
+                )
             } else {
                 HStack(spacing: 8) {
                     Button {

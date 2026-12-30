@@ -281,10 +281,11 @@ public enum MLMultiArrayStrideUtility {
 ///
 /// Mirrors the empirically validated 4-part Core ML split architecture from
 /// `docs/research/species-id/code/neural_engine.py`:
-/// 1. Loads `part0.mlmodelc` through `part3.mlmodelc` sequentially with `.cpuAndNeuralEngine`.
-/// 2. Inspects `MLComputePlan.load(contentsOf:configuration:)` for every part to verify `>= 95%`
-///    of ML Program operations run on the Apple Neural Engine; if macOS silently demotes operations
-///    to CPU, logs a diagnostic warning and cleanly reloads with `.cpuAndGPU`.
+/// 1. Loads `part0.mlmodelc` through `part3.mlmodelc` sequentially with `.cpuAndNeuralEngine` first so Core ML
+///    finishes opening/compiling each E5 bundle cleanly without `e5rt` startup races.
+/// 2. Inspects `MLComputePlan.load(contentsOf:configuration:)` for each loaded part to verify `>= 95%`
+///    of ML Program operations run on the Apple Neural Engine; if ANE loading throws or macOS demotes
+///    measured operations below `95%`, logs a diagnostic warning and cleanly reloads all 4 parts with `.cpuAndGPU`.
 /// 3. Preprocesses crops to `224 × 224` RGB normalized with OpenAI CLIP mean/std.
 /// 4. Honors padded `MLMultiArray.strides` at every tensor boundary and L2-normalizes the final
 ///    `1024`-d embedding vector using `Accelerate` (`vDSP`).
@@ -343,9 +344,10 @@ public actor BioCLIPNeuralEngineEncoder {
 
     /// Loads and verifies all 4 split BioCLIP 2.5 Core ML model parts from `directoryURL`.
     ///
-    /// First inspects `MLComputePlan` with `.cpuAndNeuralEngine` on every part. If any part drops
-    /// below `95%` ANE placement, logs a diagnostic warning and cleanly reloads all 4 parts with
-    /// `.cpuAndGPU` to avoid silent CPU fallback (`docs/research/species-id/README.md`).
+    /// Mirrors `docs/research/species-id/code/neural_engine.py:48-51`: loads `MLModel(contentsOf:configuration:)`
+    /// with `.cpuAndNeuralEngine` FIRST for each part so Core ML opens/compiles the E5 bundle cleanly,
+    /// then inspects `MLComputePlan` for that part. Only reloads all 4 parts with `.cpuAndGPU` if loading
+    /// with `.cpuAndNeuralEngine` throws OR if measured parts (`totalOperations > 0`) drop below `95%` ANE placement.
     ///
     /// Args:
     ///   directoryURL: Directory containing `part0.mlmodelc` through `part3.mlmodelc`.
@@ -361,41 +363,57 @@ public actor BioCLIPNeuralEngineEncoder {
         let aneConfig = MLModelConfiguration()
         aneConfig.computeUnits = .cpuAndNeuralEngine
 
+        var loadedParts: [MLModel] = []
+        loadedParts.reserveCapacity(partCount)
         var reports: [ANEPartComputeReport] = []
         reports.reserveCapacity(partCount)
+        var aneLoadError: Error?
+
         for (index, url) in partURLs.enumerated() {
+            do {
+                let model = try MLModel(contentsOf: url, configuration: aneConfig)
+                loadedParts.append(model)
+            } catch {
+                aneLoadError = error
+                break
+            }
             let report = await inspectANEPlacement(at: url, partIndex: index, configuration: aneConfig)
             reports.append(report)
         }
 
-        let totalOps = reports.reduce(0) { $0 + $1.totalOperations }
-        let totalANEOps = reports.reduce(0) { $0 + $1.neuralEngineOperations }
+        let measuredReports = reports.filter { $0.totalOperations > 0 }
+        let totalOps = measuredReports.reduce(0) { $0 + $1.totalOperations }
+        let totalANEOps = measuredReports.reduce(0) { $0 + $1.neuralEngineOperations }
         let overallFraction = totalOps > 0 ? Double(totalANEOps) / Double(totalOps) : 0.0
-        let minPartFraction = reports.map(\.aneOpFraction).min() ?? 0.0
+        let minPartFraction = measuredReports.map(\.aneOpFraction).min() ?? 0.0
 
-        let needsGPUFallback = minPartFraction < minimumANEFraction
-        let activeConfig = MLModelConfiguration()
-        let diagnosticMessage: String?
+        // Only reload with `.cpuAndGPU` if `.cpuAndNeuralEngine` loading threw OR measured `MLComputePlan`
+        // parts (`totalOperations > 0`) report `minPartFraction < 0.95`.
+        let demotedBelowThreshold = !measuredReports.isEmpty && minPartFraction < minimumANEFraction
+        let needsGPUFallback = (aneLoadError != nil) || demotedBelowThreshold
+        var diagnosticMessage: String?
 
         if needsGPUFallback {
-            activeConfig.computeUnits = .cpuAndGPU
-            let pct = Int((minPartFraction * 100.0).rounded())
-            let msg = "Core ML scheduled only \(pct)% of ops on Apple Neural Engine (threshold 95%); falling back cleanly to .cpuAndGPU."
+            let gpuConfig = MLModelConfiguration()
+            gpuConfig.computeUnits = .cpuAndGPU
+            let msg: String
+            if let aneLoadError {
+                msg = "ANE MLModel load failed (\(aneLoadError.localizedDescription)); falling back cleanly to .cpuAndGPU."
+            } else {
+                let pct = Int((minPartFraction * 100.0).rounded())
+                msg = "Core ML scheduled only \(pct)% of ops on Apple Neural Engine (threshold 95%); falling back cleanly to .cpuAndGPU."
+            }
             logger.warning("\(msg, privacy: .public)")
             diagnosticMessage = msg
-        } else {
-            activeConfig.computeUnits = .cpuAndNeuralEngine
-            diagnosticMessage = nil
-        }
 
-        var loadedParts: [MLModel] = []
-        loadedParts.reserveCapacity(partCount)
-        for (index, url) in partURLs.enumerated() {
-            do {
-                let model = try MLModel(contentsOf: url, configuration: activeConfig)
-                loadedParts.append(model)
-            } catch {
-                throw SpeciesIDError.modelLoadFailed(partIndex: index, reason: error.localizedDescription)
+            loadedParts.removeAll(keepingCapacity: true)
+            for (index, url) in partURLs.enumerated() {
+                do {
+                    let model = try MLModel(contentsOf: url, configuration: gpuConfig)
+                    loadedParts.append(model)
+                } catch {
+                    throw SpeciesIDError.modelLoadFailed(partIndex: index, reason: error.localizedDescription)
+                }
             }
         }
 
@@ -686,27 +704,33 @@ public actor BioCLIPNeuralEngineEncoder {
         partIndex: Int,
         configuration: MLModelConfiguration
     ) async -> ANEPartComputeReport {
-        do {
-            let plan = try await MLComputePlan.load(contentsOf: url, configuration: configuration)
-            var totalOps = 0
-            var aneOps = 0
-            tallyOperations(in: plan.modelStructure, plan: plan, totalOps: &totalOps, aneOps: &aneOps)
-            let fraction = totalOps > 0 ? Double(aneOps) / Double(totalOps) : 0.0
-            return ANEPartComputeReport(
-                partIndex: partIndex,
-                totalOperations: totalOps,
-                neuralEngineOperations: aneOps,
-                aneOpFraction: fraction
-            )
-        } catch {
-            logger.error("MLComputePlan failed for part \(partIndex): \(error.localizedDescription, privacy: .public)")
-            return ANEPartComputeReport(
-                partIndex: partIndex,
-                totalOperations: 0,
-                neuralEngineOperations: 0,
-                aneOpFraction: 0.0
-            )
+        for attempt in 0..<2 {
+            do {
+                let plan = try await MLComputePlan.load(contentsOf: url, configuration: configuration)
+                var totalOps = 0
+                var aneOps = 0
+                tallyOperations(in: plan.modelStructure, plan: plan, totalOps: &totalOps, aneOps: &aneOps)
+                let fraction = totalOps > 0 ? Double(aneOps) / Double(totalOps) : 0.0
+                return ANEPartComputeReport(
+                    partIndex: partIndex,
+                    totalOperations: totalOps,
+                    neuralEngineOperations: aneOps,
+                    aneOpFraction: fraction
+                )
+            } catch {
+                if attempt == 0 {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    continue
+                }
+                logger.warning("MLComputePlan analytics probe skipped for part \(partIndex): \(error.localizedDescription, privacy: .public)")
+            }
         }
+        return ANEPartComputeReport(
+            partIndex: partIndex,
+            totalOperations: 0,
+            neuralEngineOperations: 0,
+            aneOpFraction: 0.0
+        )
     }
 
     private nonisolated static func tallyOperations(

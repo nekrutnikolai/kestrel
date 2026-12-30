@@ -45,7 +45,7 @@ public struct KestrelRootView: View {
             }
 
             if !state.assets.isEmpty {
-                ToolbarItem(placement: .principal) {
+                ToolbarItem(id: "kestrel.workspaceMode", placement: .principal) {
                     Picker("Workspace View", selection: $state.workspaceMode) {
                         ForEach(WorkspaceMode.allCases) { mode in
                             Text(mode.rawValue).tag(mode)
@@ -57,14 +57,22 @@ public struct KestrelRootView: View {
                 }
             }
 
-            ToolbarItemGroup(placement: .primaryAction) {
-                if state.workspaceMode == .loupe {
+            // Keep each toolbar control in its own dedicated, stable `ToolbarItem` (rather than mixing
+            // conditional Loupe items, morphing progress text, and `NSSearchField` inside a single shared
+            // Liquid Glass `ToolbarItemGroup`, which causes macOS SwiftUI `glassEffect()` multi-update faults
+            // when switching workspace tabs during an active wildlife scan).
+            if state.workspaceMode == .loupe && !state.assets.isEmpty {
+                ToolbarItem(id: "kestrel.loupeControls", placement: .secondaryAction) {
                     LoupeToolbarItemsView(state: state)
                 }
+            }
 
-                if !state.assets.isEmpty {
+            if !state.assets.isEmpty {
+                ToolbarItem(id: "kestrel.wildlifeIdentify", placement: .primaryAction) {
                     WildlifeToolbarStatusView(state: state)
+                }
 
+                ToolbarItem(id: "kestrel.search", placement: .primaryAction) {
                     ToolbarSearchField(
                         text: $state.searchQuery,
                         isFocused: $state.isSearchFieldFocused,
@@ -77,7 +85,9 @@ public struct KestrelRootView: View {
                         }
                     }
                     .frame(width: 215)
+                }
 
+                ToolbarItem(id: "kestrel.export", placement: .primaryAction) {
                     Button {
                         state.showExportPopover.toggle()
                     } label: {
@@ -90,7 +100,9 @@ public struct KestrelRootView: View {
                         }
                     }
                 }
+            }
 
+            ToolbarItem(id: "kestrel.inspector", placement: .primaryAction) {
                 Button {
                     state.showInspector.toggle()
                 } label: {
@@ -195,24 +207,50 @@ private struct WildlifeToolbarStatusView: View {
     @Bindable var state: KestrelAppState
 
     var body: some View {
-        if state.isScanningWildlife {
-            HStack(spacing: 7) {
-                Button {
+        let isScanning = state.isScanningWildlife
+        let unscanned = isScanning ? 0 : state.unscannedWildlifeGroupCount
+
+        // Stable single-root `HStack` + unconditional `.popover` without nested custom glass capsules
+        // prevents macOS SwiftUI `glassEffect()` multi-update faults when `workspaceMode` switches mid-scan.
+        HStack(spacing: 5) {
+            Button {
+                if isScanning {
                     state.showWildlifeProgressPopover.toggle()
-                } label: {
-                    HStack(spacing: 7) {
+                } else if unscanned > 0 {
+                    state.scanUnscannedWildlife(automaticBackground: false)
+                } else {
+                    state.rescanAllWildlife()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    if isScanning {
                         progressRing
                         Text(statusLabelText)
                             .font(.caption.monospacedDigit().weight(.medium))
-                            .foregroundStyle(.primary)
                             .lineLimit(1)
+                    } else {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .medium))
+                        Text("Identify")
+                            .font(.subheadline.weight(.medium))
                     }
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .help("Click to view wildlife identification progress details")
-                .accessibilityLabel("Wildlife identification progress: \(statusLabelText)")
+                .padding(.horizontal, 4)
+            }
+            .help(
+                isScanning
+                    ? "Click to view wildlife identification progress details"
+                    : (unscanned > 0
+                        ? "Identify wildlife across \(unscanned) unscanned \(unscanned == 1 ? "group" : "groups") (⌥⇧⌘I)"
+                        : "Re-identify wildlife across groups in view")
+            )
+            .accessibilityLabel(
+                isScanning
+                    ? "Wildlife identification progress: \(statusLabelText)"
+                    : "Identify Wildlife"
+            )
 
+            if isScanning {
                 Button {
                     state.cancelWildlifeScan()
                 } label: {
@@ -224,35 +262,9 @@ private struct WildlifeToolbarStatusView: View {
                 .help("Stop wildlife identification")
                 .accessibilityLabel("Stop wildlife identification")
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(.quaternary.opacity(0.65), in: Capsule())
-            .popover(isPresented: $state.showWildlifeProgressPopover, arrowEdge: .bottom) {
-                wildlifeProgressPopoverContent
-            }
-        } else {
-            let unscanned = state.unscannedWildlifeGroupCount
-            Button {
-                if unscanned > 0 {
-                    state.scanUnscannedWildlife(automaticBackground: false)
-                } else {
-                    state.rescanAllWildlife()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 12, weight: .medium))
-                    Text("Identify")
-                        .font(.subheadline.weight(.medium))
-                }
-                .padding(.horizontal, 4)
-            }
-            .help(
-                unscanned > 0
-                    ? "Identify wildlife across \(unscanned) unscanned \(unscanned == 1 ? "group" : "groups") (⌥⇧⌘I)"
-                    : "Re-identify wildlife across groups in view"
-            )
-            .accessibilityLabel("Identify Wildlife")
+        }
+        .popover(isPresented: $state.showWildlifeProgressPopover, arrowEdge: .bottom) {
+            wildlifeProgressPopoverContent
         }
     }
 
@@ -581,14 +593,14 @@ private struct KestrelSidebarView: View {
 
                                 if filter == .rejected && rejectedPhotosCount > 0 {
                                     Button {
-                                        state.deleteAllRejectedAssets()
+                                        state.deleteAllRejectedAssets(confirmLocalTrash: state.confirmLocalTrashWithDialog)
                                     } label: {
                                         Image(systemName: "trash")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
                                     .buttonStyle(.plain)
-                                    .help("Delete \(rejectedPhotosCount) Rejected… (⇧⌘⌫)")
+                                    .help("Delete \(rejectedPhotosCount) Rejected… (⇧⌫)")
                                     .accessibilityLabel("Delete \(rejectedPhotosCount) Rejected")
                                 }
                             }
@@ -596,7 +608,7 @@ private struct KestrelSidebarView: View {
                             .contextMenu {
                                 if filter == .rejected && rejectedPhotosCount > 0 {
                                     Button(role: .destructive) {
-                                        state.deleteAllRejectedAssets()
+                                        state.deleteAllRejectedAssets(confirmLocalTrash: state.confirmLocalTrashWithDialog)
                                     } label: {
                                         Label("Delete \(rejectedPhotosCount) Rejected…", systemImage: "trash")
                                     }
@@ -639,6 +651,10 @@ private struct KestrelLoupeColumnView: View {
                         )
 
                         MergedMasterCanvasOverlay(state: state)
+
+                        if state.isSubjectHighlightActive && !state.isCompareModeActive {
+                            WildlifeSubjectHighlightOverlay(state: state)
+                        }
                     }
                 } else if state.isLoadingSource {
                     ProgressView()
@@ -772,6 +788,158 @@ private struct KestrelLoupeColumnView: View {
         guard let asset = state.selectedAsset else { return "Empty photo canvas" }
         let format = asset.metadata.isRAW ? "Camera RAW" : "Image"
         return "\(asset.filename), \(format), flag: \(asset.pickState.rawValue)"
+    }
+}
+
+// MARK: - Zoom/Pan-Synchronized Wildlife Subject Bounding Box & Species Callout Overlay
+
+/// Renders a refined, zoom/pan-synchronized rounded bounding frame and `.ultraThinMaterial` species
+/// callout pill over the Loupe canvas when the user clicks the species card in the Info Inspector.
+///
+/// Aligned with Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+private struct WildlifeSubjectHighlightOverlay: View {
+    @Bindable var state: KestrelAppState
+
+    var body: some View {
+        GeometryReader { geo in
+            if let asset = state.selectedAsset {
+                let prediction = state.speciesPredictions[asset.id]
+                let isWildlife = (prediction?.primary.isWildlife != false)
+                    || !(asset.speciesLabel ?? "").isEmpty
+                if isWildlife,
+                   let commonName = prediction?.primary.commonName ?? asset.speciesLabel ?? asset.speciesFamily,
+                   !commonName.isEmpty {
+                    let secondaryLabel: String? = {
+                        if let scientific = prediction?.primary.scientificName, !scientific.isEmpty {
+                            return scientific
+                        }
+                        if let family = prediction?.primary.familyName ?? asset.speciesFamily,
+                           !family.isEmpty,
+                           family != commonName {
+                            return family
+                        }
+                        return nil
+                    }()
+                    let confidencePercent: Int? = prediction.map {
+                        Int(($0.primary.confidence * 100.0).rounded())
+                    }
+
+                    if let box = state.resolvedSubjectBoundingBox(for: asset) {
+                        let fitScale = state.currentAspectFitScale()
+                        let zoom = state.zoomScale
+                        let pan = state.panOffset
+
+                        let projectToView: (Double, Double) -> CGPoint = { u, v in
+                            let quadX = Float(2.0 * u - 1.0)
+                            let quadY = Float(1.0 - 2.0 * v)
+                            let ndcX = quadX * fitScale.x * zoom + pan.x
+                            let ndcY = quadY * fitScale.y * zoom + pan.y
+                            return CGPoint(
+                                x: CGFloat(0.5 * (ndcX + 1.0)) * geo.size.width,
+                                y: CGFloat(0.5 * (1.0 - ndcY)) * geo.size.height
+                            )
+                        }
+
+                        let topLeft = projectToView(box.x, box.y)
+                        let bottomRight = projectToView(box.x + box.width, box.y + box.height)
+                        let rect = CGRect(
+                            x: min(topLeft.x, bottomRight.x),
+                            y: min(topLeft.y, bottomRight.y),
+                            width: max(24, abs(bottomRight.x - topLeft.x)),
+                            height: max(24, abs(bottomRight.y - topLeft.y))
+                        )
+
+                        let horizontalMargin = min(130.0, max(16.0, geo.size.width * 0.25))
+                        let clampedMidX = min(
+                            max(horizontalMargin, rect.midX),
+                            max(horizontalMargin, geo.size.width - horizontalMargin)
+                        )
+                        let pillHalfHeight: CGFloat = 14.0
+                        let preferredY: CGFloat = rect.minY < 46.0
+                            ? (rect.maxY + 14.0 + pillHalfHeight)
+                            : (rect.minY - 14.0 - pillHalfHeight)
+                        let clampedY = min(
+                            max(22.0, preferredY),
+                            max(22.0, geo.size.height - 22.0)
+                        )
+
+                        ZStack {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(Color.black.opacity(0.50), lineWidth: 3.2)
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(Color.cyan.opacity(0.92), lineWidth: 1.75)
+                            }
+                            .frame(width: rect.width, height: rect.height)
+                            .position(x: rect.midX, y: rect.midY)
+                            .allowsHitTesting(false)
+
+                            HStack(spacing: 6) {
+                                Image(systemName: "viewfinder")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.cyan)
+
+                                Text(commonName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+
+                                if let secondaryLabel {
+                                    Text(secondaryLabel)
+                                        .font(.caption2)
+                                        .italic()
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+
+                                if let confidencePercent {
+                                    Text("\(confidencePercent)%")
+                                        .font(.caption2.monospacedDigit().weight(.medium))
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Button {
+                                    state.isSubjectHighlightActive = false
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Dismiss subject highlight (Esc)")
+                                .accessibilityLabel("Dismiss subject highlight")
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.cyan.opacity(0.45), lineWidth: 0.75)
+                            )
+                            .shadow(color: .black.opacity(0.28), radius: 6, y: 2)
+                            .position(x: clampedMidX, y: clampedY)
+                        }
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("Subject highlight: \(commonName)")
+                    } else if state.isDetectingSubjectBox {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text("Locating \(commonName)…")
+                                .font(.caption.weight(.medium))
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .position(x: geo.size.width * 0.5, y: 28)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("Subject highlight: \(commonName)")
+                    }
+                }
+            }
+        }
+        .clipped()
     }
 }
 

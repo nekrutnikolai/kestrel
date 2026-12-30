@@ -58,8 +58,9 @@ Adapts cleanly to the active group type:
   - Auto-ordered strip preview with overlap indicators.
   - One-click **Stitch Panorama** → interactive **Horizon Level** slider, **Projection Picker** (*Auto / Planar / Cylindrical / Spherical*), and **Auto-Crop** toggle.
 
-### Column 3 — Collapsible Context Inspector (`⌘⌥I`)
-- **Wildlife Species Card:** Top-3 offline ANE predictions, confidence meter, taxonomic badge, one-click **"Accept ID"** (optionally apply to whole burst), manual search override, and explicit **"Verify Online"** button (when enabled).
+### Column 3 — Collapsible Context Inspector (`I` / `⌥⌘I`)
+Starts collapsed by default and **automatically collapses whenever entering Gallery (`⌘1` / `G`)** so the photo grid always claims maximum canvas space.
+- **Wildlife Species Card:** Clicking an identified **Wildlife Species** card inside the Info Inspector in **Loupe** toggles a zoom/pan-locked **Animal Bounding-Box & Species Name Callout** directly on the photo (with on-demand subject detection for older catalog records and clean `Escape` dismissal). A trailing options button opens the popover for top-3 offline ANE predictions, confidence meter, taxonomic badge, one-click **"Apply to Burst"**, manual search override, and explicit **"Verify Online"** (when enabled).
 - **Quality & Focus Card:** Subject sharpness score, exposure histogram (RGB luminance rendered on Metal/SwiftUI Canvas), highlight/shadow clipping indicators.
 - **EXIF & Optics Card:** Camera, lens, focal length, shutter, aperture, ISO, capture timestamp, and GPS mini-map.
 
@@ -71,19 +72,23 @@ Every common action is bound to standard macOS / photography muscle memory and m
 
 | Shortcut | Action |
 | --- | --- |
-| `←` / `→` | Previous / next frame inside current group |
+| `⌘1` / `⌘2` / `⌘3` | Switch between **Gallery** (auto-collapses Info Inspector `I` to maximize grid space), **Loupe**, and **Insights** (`G` toggles Gallery ↔ Loupe) |
+| `⌘F` | Focus toolbar **Search** (all single-key triage and bare `⌫` shortcuts are suppressed while search holds focus) |
+| `←` / `→` | Previous / next frame seamlessly across groups |
 | `↑` / `↓` or `Tab` / `⇧Tab` | Previous / next group |
-| `P` or `Space` | Toggle **Pick** (keeper) on current frame |
-| `X` | Toggle **Reject** on current frame |
-| `Return` | **Commit Group** (accept pick & advance immediately to next unreviewed group) |
+| `P` / `X` / `U` | Toggle **Pick** (keeper), **Reject**, or **Unflag** on current frame |
+| `.` | Toggle **Favorite** (`♥`, synced live to Apple Photos `PHAsset.isFavorite`) |
+| `Return` | Open selected group in **Loupe** (Gallery) or **Commit Group** (Compare) |
 | `C` | Toggle **2-Up Synced 100% Compare** (auto-centered on detected subject) |
-| `Z` | Toggle **Fit ↔ 100% Loupe** (centers on subject/eye if detected) |
+| `Space` or `Z` | Toggle **Fit ↔ 100% Loupe** (centers on subject/eye if detected) |
 | `F` | Toggle **Focus-Peaking / Sharpness Heatmap** overlay |
+| `I` or `⌥⌘I` | Toggle collapsible **Info Inspector** (click identified **Wildlife Species** card in Loupe to toggle the zoom/pan-locked **Animal Bounding-Box & Species Name Callout** on the photo; `Esc` dismisses) |
+| `⌫` (`Delete`) or `⌘⌫` | Move selected photo (Loupe) or group (Gallery) to **Apple Photos Recently Deleted** or **macOS Finder Trash** (`⇧⌫` / `⇧⌘⌫` deletes all Rejected; safely guarded while `⌘F` search or modals hold focus) |
 | `B` | Jump directly to **Best Auto-Ranked Frame** in current burst |
 | `⌘M` | Run primary group merge (**Merge Focus Stack** or **Stitch Panorama**) |
 | `⌘I` | Trigger **Wildlife Species ID** / focus species confirmation |
 | `⌘⇧E` | **Send Picks & Masters to Apple Photos** (or Export to Disk) |
-| `⌘Z` / `⌘⇧Z` | Full Undo / Redo across picks, rejects, group splits/merges, and species tags |
+| `⌘Z` / `⌘⇧Z` | Full Undo / Redo across picks, rejects, favorites, group splits/merges, and species tags |
 
 ---
 
@@ -133,7 +138,7 @@ Traditional photo grids dump 800 repetitive burst frames onto screen. Kestrel's 
 - **Native Apple Photos Ergonomics:**
   - **Hover-Skimming:** Moving the pointer horizontally across a Burst or Focus Stack tile skims smoothly through its member frames in place without opening the group.
   - **Pinch / Slider Sizing & Aspect Toggle:** Trackpad pinch (or subtle toolbar size slider + Square/Aspect toggle) scales grid density smoothly from compact contact-sheet overview to large cards.
-  - **Instant Dive & Return:** Double-click, `Return`, or `G` dives straight into the 120 Hz Metal **Loupe** on that group; pressing `G` or `Escape` returns to the exact scroll offset in the Gallery.
+  - **Instant Dive & Return:** Double-click, `Return`, or `G` dives straight into the 120 Hz Metal **Loupe** on that group; pressing `G` or `Escape` returns to the exact scroll offset in the Gallery and automatically collapses the **Info Inspector (`I`)** to maximize grid space.
 - **Explicitly Cut (Audit Exclusions):** No filenames, EXIF text lines, star bars, or multi-corner badge clutter printed beneath grid tiles (all detailed metadata lives on demand in the `I` Info Inspector).
 
 ---

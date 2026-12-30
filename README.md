@@ -32,7 +32,7 @@ Kestrel flips the workflow to **group-first, hardware-accelerated triage**:
 3. **Biological, Vernacular & Scene Search (`⌘F`):**
    - Search natural kinds and field notes instantly—`"bird"`, `"plant"`, `"owl"`, `"raptor"`, `"flower"`, `"mountain"`, `"picked bird 600mm"`, `"favorite"`, or `"Falco sparverius"`—combining a zero-allocation taxonomic/vernacular synonym index with background Apple Vision ANE `sceneTags` persisted in SQLite.
 4. **Minimalist Apple Photos & Pixelmator Pro Ergonomics:**
-   - Clean fixed sidebar (`Apple Photos`, `Media Groups` for `Favorites` & `Rejected`, `Recent Folders`), centered **`Gallery` (`⌘1`) | `Loupe` (`⌘2`) | `Insights` (`⌘3`)** workspace switcher, top-toolbar **`Identify Wildlife`** button with determinate circular progress ring & rolling ETA (`~35s left`), live `.` / `♥` Favoriting synced to Apple Photos, reversible `⌘⌫` Trash/Recently Deleted removal, and full `⌘Z` / `⇧⌘Z` Undo/Redo.
+   - Clean fixed sidebar (`Apple Photos`, `Media Groups` for `Favorites` & `Rejected`, `Recent Folders`), centered **`Gallery` (`⌘1`) | `Loupe` (`⌘2`) | `Insights` (`⌘3`)** workspace switcher (entering **Gallery** automatically collapses the Info Inspector `I` to maximize grid space), top-toolbar **`Identify Wildlife`** button with determinate circular progress ring & rolling ETA (`~35s left`), click-to-highlight **Animal Bounding-Box & Species Name Callout** on the Loupe canvas from the **Info Inspector (`I`)**, live `.` / `♥` Favoriting synced to Apple Photos, reversible `⌫` / `⌘⌫` Trash/Recently Deleted removal (`⇧⌫` / `⇧⌘⌫` for all Rejected), and full `⌘Z` / `⇧⌘Z` Undo/Redo.
 
 ---
 
@@ -64,10 +64,10 @@ flowchart TD
     Settle -- "Settled on RAW Without Edits" --> Tier2["Tier 2 Precision 16-Bit Decode\nDisplay P3 CIRAWFilter rgba16Float + 9 Mip Levels\nCancellable Max-2 Demosaic Gate"]
     Tier2 --> DisplaySwap
 
-    Workspace --> Triage["Non-Destructive Triage & Library Sync\nPick (P) · Reject (X) · Favorite (. / ♥ -> PhotoKit)\nDelete (⌘⌫ -> Recently Deleted / Finder Trash)\nSynchronous UndoManager (⌘Z / ⇧⌘Z)"]
+    Workspace --> Triage["Non-Destructive Triage & Library Sync\nPick (P) · Reject (X) · Favorite (. / ♥ -> PhotoKit)\nDelete (⌫ / ⌘⌫ -> Recently Deleted / Finder Trash; ⇧⌫ Rejected)\nSynchronous UndoManager (⌘Z / ⇧⌘Z)"]
 
-    Workspace --> WildlifeScan["Toolbar 'Identify Wildlife' Batch / Single Scan\nCircular Determinate Ring + Rolling ETA + Popover Stop\n4-Part BioCLIP 2.5 ANE + 36,059 Taxa Prior + Negative Gate"]
-    WildlifeScan -. "Updates Species, Family & Search Index" .-> Workspace
+    Workspace --> WildlifeScan["Toolbar 'Identify Wildlife' Batch / Single Scan\nPipelined 3-Ahead ANE Scan + 1-Crop Non-Wildlife Fast Gate\nCircular Determinate Ring + Rolling ETA + Popover Stop\n4-Part BioCLIP 2.5 ANE + 36,059 Taxa Prior + Subject BBox"]
+    WildlifeScan -. "Updates Species, Family, BBox & Search Index" .-> Workspace
 
     Workspace --> MergeOps["Contextual Multi-Frame GPU Merges\nFocus Stack (Streaming Metal Laplacian Pyramid)\nPanorama Stitch (RANSAC + Gain + Multi-Band Blend)\nAlways Pulls Unadjusted Original RAWs"]
     MergeOps --> Export["⌘⇧E Export Masters & Picks\n10-Bit HEIF / 16-Bit TIFF / JPEG + IPTC/XMP Tags\nImport Cleanly into Apple Photos or Disk"]
@@ -82,7 +82,7 @@ flowchart TD
 | **3-Tier Arrow-Key Scrubbing** | Unified Memory + Dual `MTLCommandQueue` | Synchronous `< 2 ms` `TextureCache` hit; `< 8 ms` `.bgra8Unorm` Unified-Memory upload on dedicated `decodeCommandQueue`; `120 ms` debounced 16-bit `CIRAWFilter`; `framebufferOnly = true` AGX compression |
 | **Apple Photos Edit Transfer** | `PhotoKit` (`PHCachingImageManager`) | `1600×1600` sliding preheat window; `O(1)` `[String: PHAsset]` cache; renders `.fullSizePhoto` user edits in Loupe while reserving unadjusted `.photo` RAWs for Stack/Pano compute |
 | **100,000+ Photo Library Scale** | `@MainActor` $O(1)$ Memoization + SQLite WAL | $O(1)$ index maps (`assetByID`, `assetIndexMap`, `groupIndexByID`), LIFO viewport thumbnail queue (max 6 concurrent), zero-allocation UTF-8 case-folded `PhotoSearchEngine` (`< 15 ms` at 100k photos) |
-| **Wildlife Species & Family ID** | **100% Neural Engine (ANE)** | Bundled 4-part FP16 **BioCLIP 2.5 Huge** (`part0..3.mlmodelc`, ~68 ms/crop on M2 ANE) + **36,059-species** US/World taxonomy & frequency prior (`0.3 * ln(1 + obs)`) + 38 negative non-wildlife prompts |
+| **Wildlife Species & Family ID** | **100% Neural Engine (ANE)** | Bundled 4-part FP16 **BioCLIP 2.5 Huge** (`part0..3.mlmodelc`, ~68 ms/crop on M2 ANE) running a **pipelined 3-ahead ANE wildlife scan** (overlapping preview decode 3 groups ahead of ANE inference with a 1-crop non-wildlife fast gate) + **36,059-species** US/World taxonomy & frequency prior (`0.3 * ln(1 + obs)`) + 38 negative non-wildlife prompts + cached/on-demand foreground subject bounding boxes for Loupe species callouts |
 | **Biological & Scene Search (`⌘F`)** | ANE (`VNClassifyImageRequest`) + CPU | Taxonomic hierarchy + English vernacular synonyms (`"bird"`, `"plant"`, `"raptor"`, `"owl"`) + persisted ANE `sceneTags` + optical/triage tokens (`"600mm"`, `"favorite"`) |
 | **Auto-Grouping & Burst Ranking** | ANE + Accelerate (`vDSP`/`vImage`) | Burst-by-default temporal clustering + `VNGenerateImageFeaturePrintRequest` + `VNTranslationalImageRegistrationRequest` + strict `>= 2.4×` bidirectional $16\times 16$ Laplacian focus-sweep classifier |
 | **Focus Stacking** | Metal Compute Shaders | Multi-scale affine/homography + 4-DOF focus-breathing alignment + streaming 13-kernel Laplacian pyramid fusion (`O(1)` memory w.r.t. slice count) + Focus Coverage Map |
@@ -94,7 +94,7 @@ flowchart TD
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘1` / `⌘2` / `⌘3` | Switch between **Gallery**, **Loupe**, and **Insights** (`G` toggles Gallery ↔ Loupe) |
+| `⌘1` / `⌘2` / `⌘3` | Switch between **Gallery** (auto-collapses Info Inspector `I` to maximize grid space), **Loupe**, and **Insights** (`G` toggles Gallery ↔ Loupe) |
 | `⌘F` | Focus toolbar **Search** (`"bird"`, `"plant"`, `"owl"`, `"flower"`, `"mountain"`, `"600mm"`, `"favorite"`) |
 | `←` / `→` | Step previous / next photo seamlessly across groups (sub-8 ms 3-tier scrub) |
 | `↑` / `↓` | Jump previous / next photo group |
@@ -103,8 +103,8 @@ flowchart TD
 | `Space` or `Z` | Toggle **Fit ↔ 100% 1:1 Pixel Loupe** |
 | `C` | Toggle **2-Up Synced 100% Compare** (`Return` commits Pick and closes Compare) |
 | `F` | Toggle **Metal Sobel Focus-Peaking Overlay** |
-| `I` or `⌥⌘I` | Toggle collapsible **Info Inspector** |
-| `⌘⌫` | Move selected photo(s) to **Apple Photos Recently Deleted** or **macOS Finder Trash** |
+| `I` or `⌥⌘I` | Toggle collapsible **Info Inspector** (click the identified **Wildlife Species** card in Loupe to toggle the zoom/pan-locked **Animal Bounding-Box & Species Name Callout** directly on the photo; `Esc` dismisses) |
+| `⌫` (`Delete`) or `⌘⌫` | Move selected photo (Loupe) or group (Gallery) to **Apple Photos Recently Deleted** or **macOS Finder Trash** (`⇧⌫` / `⇧⌘⌫` deletes all Rejected; safely guarded while `⌘F` search or modals hold focus) |
 | `⌘⇧E` | **Send Picks & Merged Masters** to Apple Photos or Disk (`10-bit HEIF`, `16-bit TIFF`, `JPEG`) |
 | `⌘Z` / `⇧⌘Z` | Full **Undo / Redo** across picks, favorites, group edits, and species tags |
 

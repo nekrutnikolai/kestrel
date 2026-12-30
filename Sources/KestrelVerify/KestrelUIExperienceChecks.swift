@@ -1367,6 +1367,10 @@ enum KestrelUIExperienceChecks {
         func saveAPIKey(_ apiKey: String?, for provider: OnlineVerifierKind) throws {
             _ = (apiKey, provider)
         }
+        func detectPrimarySubjectBox(in preview: CGImage) async -> NormalizedBoundingBox? {
+            _ = preview
+            return NormalizedBoundingBox(x: 0.24, y: 0.18, width: 0.48, height: 0.56)
+        }
     }
 
     /// Exercises Whole-Library `Insights` reset (`showWholeLibrary()`), live Favoriting (`.` + Undo/Redo),
@@ -1585,23 +1589,84 @@ enum KestrelUIExperienceChecks {
         func saveAPIKey(_ apiKey: String?, for provider: OnlineVerifierKind) throws {
             _ = (apiKey, provider)
         }
+        func detectPrimarySubjectBox(in preview: CGImage) async -> NormalizedBoundingBox? {
+            _ = preview
+            return NormalizedBoundingBox(x: 0.24, y: 0.18, width: 0.48, height: 0.56)
+        }
+    }
+
+    /// Mock `PhotoSourceService` reproducing PhotoKit's exact `updatePreheatWindow` target-size churn
+    /// (`360 <-> 1600`) when switching between `Gallery`, `Loupe`, and `Insights`, injecting a spurious
+    /// `CancellationError()` on the next `loadThumbnail` call after a preheat target-size flip so Check #20
+    /// proves `scanUnscannedWildlife` never aborts when switching tabs mid-identification.
+    private final class TabChurnResilientMockPhotoSource: PhotoSourceService, @unchecked Sendable {
+        private let lock = NSLock()
+        private var lastPreheatSize: Int = 0
+        private var injectSpuriousCancelOnNextLoad: Bool = false
+
+        func currentAccessState() -> LibraryAccessState { .notDetermined }
+        func requestAccess() async -> LibraryAccessState { .authorized }
+        func fetchAlbums() async throws -> [LibraryAlbum] { [] }
+        func fetchAlbumAssets(albumID: String, limit: Int) async throws -> [PhotoAsset] {
+            _ = (albumID, limit)
+            return []
+        }
+        func scanFolder(url: URL) async throws -> [PhotoAsset] {
+            _ = url
+            return []
+        }
+        func updatePreheatWindow(focused: [PhotoAsset], targetPixelSize: Int) {
+            _ = focused
+            lock.withLock {
+                if lastPreheatSize != 0 && lastPreheatSize != targetPixelSize {
+                    injectSpuriousCancelOnNextLoad = true
+                }
+                lastPreheatSize = targetPixelSize
+            }
+        }
+        func loadThumbnail(
+            for asset: PhotoAsset,
+            maxPixelSize: Int,
+            fastFormat: Bool,
+            allowNetworkAccess: Bool
+        ) async throws -> CGImage {
+            _ = (asset, fastFormat, allowNetworkAccess)
+            let shouldThrowSpuriousCancel: Bool = lock.withLock {
+                if injectSpuriousCancelOnNextLoad {
+                    injectSpuriousCancelOnNextLoad = false
+                    return true
+                }
+                return false
+            }
+            if shouldThrowSpuriousCancel {
+                throw CancellationError()
+            }
+            return MockKestrelServices.makePlaceholderImage(
+                width: min(maxPixelSize, 256),
+                height: min(maxPixelSize, 192)
+            )
+        }
     }
 
     /// Validates the decluttered Apple Photos–style sidebar, top-toolbar wildlife scan progress ring / rolling ETA /
     /// popover modal guard / stop cancellation, interactive `⌘F` search focus guard + multi-layer biological/scene search,
-    /// and `MultiSignalGroupingService`'s burst-by-default vs locked-frame focus-bracket classification.
+    /// `MultiSignalGroupingService`'s burst-by-default vs locked-frame focus-bracket classification, Gallery Info Inspector
+    /// auto-collapse, bare `Delete` (`⌫`) Trash removal with `⌘F` search focus guard, and Info Inspector species click
+    /// mounting the Loupe animal bounding-box & species callout overlay.
     ///
     /// Returns:
-    ///   Concise diagnostic summary of all four interactive macOS user-motion sub-journeys.
+    ///   Concise diagnostic summary of all interactive macOS user-motion sub-journeys.
     ///
     /// Throws:
     ///   `KestrelVerifyRunner.CheckFailure` if raw Latin families leak into the left sidebar, toolbar progress/ETA/cancel
-    ///   misbehaves, single-key shortcuts mutate triage state while search is focused, biological search queries mismatch,
-    ///   or a 4-frame handheld burst misclassifies as `.focusBracket`.
+    ///   misbehaves, single-key shortcuts or bare `Delete` mutate state while search is focused, biological search queries
+    ///   mismatch, a 4-frame handheld burst misclassifies as `.focusBracket`, entering Gallery leaves the Info Inspector open,
+    ///   bare `Delete` fails to trash the selected temp asset, or the Loupe subject highlight overlay fails to mount/dismiss.
     ///
     /// Note:
     ///   Enforces Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
-    ///   for uncluttered sidebar navigation, transparent cancellable toolbar progress, and non-destructive search focus guards.
+    ///   for uncluttered sidebar navigation, transparent cancellable toolbar progress, non-destructive search focus guards,
+    ///   maximum grid canvas space, reversible Finder Trash deletion, and on-demand subject callout overlays.
     @MainActor
     static func testDeclutteredSidebarToolbarProgressSearchAndBurstDefaultJourney() async throws -> String {
         let tempDir = FileManager.default.temporaryDirectory
@@ -1611,7 +1676,9 @@ enum KestrelUIExperienceChecks {
         let catalogURL = tempDir.appendingPathComponent("catalog.sqlite")
 
         var services = MockKestrelServices.make()
-        services.speciesID = PacedMockSpeciesService(delayMilliseconds: 45)
+        services.photoSource = TabChurnResilientMockPhotoSource()
+        services.speciesID = PacedMockSpeciesService(delayMilliseconds: 55)
+        services.exporter = PhotoKitLibraryExportService()
         services.catalogProvider = {
             try SidecarCatalog(databaseURL: catalogURL)
         }
@@ -1766,6 +1833,30 @@ enum KestrelUIExperienceChecks {
         try KestrelVerifyRunner.expect(
             etaString.contains("left"),
             "Expected rolling formattedWildlifeScanETA containing 'left', got '\(etaString)'"
+        )
+
+        // Switch across all 3 workspace tabs (Gallery -> Loupe -> Insights -> Gallery) + Media Group filters
+        // while `Identify` is actively running (triggering `updatePreheatWindow` 360 <-> 1600 churn and a
+        // simulated spurious PhotoKit `CancellationError`), and assert `Identify` keeps running and advancing!
+        let countBeforeTabSwitches = harness.state.wildlifeScanCompletedCount
+        harness.state.workspaceMode = .loupe
+        await harness.pumpLayout(milliseconds: 25)
+        try KestrelVerifyRunner.expect(
+            harness.state.isScanningWildlife == true,
+            "Identify stopped prematurely when switching tab Gallery -> Loupe!"
+        )
+        harness.state.workspaceMode = .insights
+        await harness.pumpLayout(milliseconds: 25)
+        try KestrelVerifyRunner.expect(
+            harness.state.isScanningWildlife == true,
+            "Identify stopped prematurely when switching tab Loupe -> Insights!"
+        )
+        harness.state.workspaceMode = .gallery
+        await harness.pumpLayout(milliseconds: 45)
+        try KestrelVerifyRunner.expect(
+            harness.state.isScanningWildlife == true
+                && harness.state.wildlifeScanCompletedCount > countBeforeTabSwitches,
+            "Identify stalled or aborted across Gallery -> Loupe -> Insights -> Gallery tab switches (\(countBeforeTabSwitches) -> \(harness.state.wildlifeScanCompletedCount))"
         )
 
         harness.state.showWildlifeProgressPopover = true
@@ -1982,7 +2073,148 @@ enum KestrelUIExperienceChecks {
             "4-slice locked-frame spatial focus sweep must classify as .focusBracket, got \(classifiedStack.map(\.kind))"
         )
 
-        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket verified"
+        // --- E. Auto-Collapse Info Inspector on Entering Gallery (`g`) ---
+        _ = harness.window.makeFirstResponder(harness.hostingView)
+        harness.state.isSearchFieldFocused = false
+        harness.state.isAnyModalPopoverOpen = false
+        harness.state.workspaceMode = .loupe
+        harness.state.selectGroup(groups[0])
+        harness.state.showInspector = true
+        await harness.pumpLayout(milliseconds: 35)
+        try KestrelVerifyRunner.expect(
+            harness.state.workspaceMode == .loupe && harness.state.showInspector == true,
+            "Expected .loupe with showInspector == true prior to pressing 'g'"
+        )
+        await harness.sendKey(characters: "g", keyCode: 5)
+        await harness.pumpLayout(milliseconds: 35)
+        try KestrelVerifyRunner.expect(
+            harness.state.workspaceMode == .gallery && harness.state.showInspector == false,
+            "Entering .gallery via 'g' must auto-collapse Info Inspector (mode=\(harness.state.workspaceMode), showInspector=\(harness.state.showInspector))"
+        )
+
+        // --- F. Bare `Delete` (⌫, keyCode: 51) + `⌘F` Search Delete Safety Guard ---
+        let trashTag = UUID().uuidString.prefix(8)
+        let disposableFileName = "KESTREL_C20_DEL_\(trashTag).JPG"
+        let disposableFileURL = tempDir.appendingPathComponent(disposableFileName)
+        defer {
+            var candidateTrashes: [URL] = [
+                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+            ]
+            candidateTrashes.append(contentsOf: FileManager.default.urls(for: .trashDirectory, in: .userDomainMask))
+            if let envHome = ProcessInfo.processInfo.environment["HOME"] {
+                candidateTrashes.append(
+                    URL(fileURLWithPath: envHome, isDirectory: true).appendingPathComponent(".Trash", isDirectory: true)
+                )
+            }
+            for trashDir in candidateTrashes {
+                try? FileManager.default.removeItem(at: trashDir.appendingPathComponent(disposableFileName))
+            }
+        }
+        try Data("jpeg-placeholder".utf8).write(to: disposableFileURL)
+
+        let disposableAsset = PhotoAsset(
+            id: "c20-disposable",
+            filename: disposableFileName,
+            origin: .localFile(disposableFileURL),
+            metadata: EXIFMetadata(
+                captureDate: t0.addingTimeInterval(900),
+                cameraMake: "SONY",
+                cameraModel: "ILCE-1",
+                focalLengthMM: 600,
+                isRAW: false
+            ),
+            wildlifeScanCompleted: true
+        )
+        let disposableGroup = PhotoGroup(id: "g20-disposable", kind: .single, assetIDs: ["c20-disposable"])
+        harness.state.confirmLocalTrashWithDialog = false
+        harness.state.assets.append(disposableAsset)
+        harness.state.groups.append(disposableGroup)
+        harness.state.workspaceMode = .loupe
+        harness.state.selectGroup(disposableGroup)
+        await harness.pumpLayout(milliseconds: 30)
+
+        // Focus `⌘F` search and dispatch bare `Delete` -> MUST NOT delete selected photo while search holds focus!
+        harness.state.focusSearchField()
+        await harness.pumpLayout(milliseconds: 40)
+        if !(harness.window.firstResponder is NSTextView),
+           let searchField = harness.findMountedSearchField() {
+            _ = harness.window.makeFirstResponder(searchField)
+            await harness.pumpLayout(milliseconds: 20)
+        }
+        await harness.sendKey(characters: "\u{7F}", keyCode: 51, modifiers: [])
+        await harness.pumpLayout(milliseconds: 45)
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: "c20-disposable") != nil
+                && FileManager.default.fileExists(atPath: disposableFileURL.path),
+            "Bare Delete (⌫) deleted photo while ⌘F search held focus!"
+        )
+
+        // Defocus search in `.loupe`, select disposable temp asset, dispatch bare `Delete` -> moves to Finder Trash!
+        _ = harness.window.makeFirstResponder(harness.hostingView)
+        harness.state.isSearchFieldFocused = false
+        harness.state.workspaceMode = .loupe
+        harness.state.selectAsset(id: "c20-disposable")
+        await harness.pumpLayout(milliseconds: 25)
+        await harness.sendKey(characters: "\u{7F}", keyCode: 51, modifiers: [])
+        try await harness.waitUntil(timeoutSeconds: 2.0, stage: "bare Delete key Trash move") {
+            harness.state.asset(forID: "c20-disposable") == nil
+                && !FileManager.default.fileExists(atPath: disposableFileURL.path)
+        }
+
+        // --- G. `I` Info Inspector -> Click Animal Species -> Loupe Animal Bounding Box & Label Overlay ---
+        let wildlifeBoxAsset = PhotoAsset(
+            id: "c20-kestrel-box",
+            filename: "KESTREL_BOX_01.ARW",
+            origin: .localFile(URL(fileURLWithPath: "/tmp/c20-kestrel-box.ARW")),
+            metadata: EXIFMetadata(
+                captureDate: t0.addingTimeInterval(950),
+                cameraMake: "SONY",
+                cameraModel: "ILCE-1",
+                lensModel: "FE 600mm F4 GM",
+                focalLengthMM: 600,
+                pixelWidth: 4000,
+                pixelHeight: 3000,
+                isRAW: true
+            ),
+            speciesLabel: "American Kestrel",
+            speciesFamily: "Falconidae",
+            wildlifeScanCompleted: true,
+            subjectBoundingBox: nil
+        )
+        let wildlifeBoxGroup = PhotoGroup(id: "g20-kestrel-box", kind: .single, assetIDs: ["c20-kestrel-box"])
+        harness.state.assets.append(wildlifeBoxAsset)
+        harness.state.groups.append(wildlifeBoxGroup)
+        harness.state.workspaceMode = .loupe
+        harness.state.selectGroup(wildlifeBoxGroup)
+        harness.state.showInspector = true
+        await harness.pumpLayout(milliseconds: 50)
+
+        harness.state.toggleSubjectHighlight(for: harness.state.selectedAsset)
+        try await harness.waitUntil(timeoutSeconds: 2.0, stage: "on-demand subject bounding box detection") {
+            harness.state.isSubjectHighlightActive
+                && harness.state.resolvedSubjectBoundingBox(for: harness.state.selectedAsset) != nil
+        }
+        await harness.pumpLayout(milliseconds: 45)
+        try KestrelVerifyRunner.expect(
+            harness.state.isSubjectHighlightActive == true
+                && harness.state.resolvedSubjectBoundingBox(for: harness.state.selectedAsset) != nil,
+            "Expected active subject highlight and non-nil resolvedSubjectBoundingBox after toggling highlight"
+        )
+        let highlightTexts = harness.collectHierarchyTexts()
+        try KestrelVerifyRunner.expect(
+            highlightTexts.contains(where: { $0.contains("Subject highlight: American Kestrel") }),
+            "Loupe view hierarchy did not mount 'Subject highlight: American Kestrel' (saw: \(highlightTexts.prefix(30)))"
+        )
+
+        // Pressing Escape (keyCode: 53) dismisses subject highlight while keeping workspaceMode == .loupe.
+        await harness.sendKey(characters: "\u{1B}", keyCode: 53)
+        await harness.pumpLayout(milliseconds: 30)
+        try KestrelVerifyRunner.expect(
+            harness.state.isSubjectHighlightActive == false && harness.state.workspaceMode == .loupe,
+            "Escape failed to dismiss subject highlight while staying in .loupe (active=\(harness.state.isSubjectHighlightActive), mode=\(harness.state.workspaceMode))"
+        )
+
+        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash & Loupe species box verified"
     }
 
     /// Synthesizes a deterministic non-periodic scene frame for Check #20D where either the entire frame is
@@ -2568,7 +2800,7 @@ enum KestrelUIExperienceChecks {
             scrubStats.p99MS,
             max(max(chipsMS, birdSearchMS), max(plantSearchMS, bird600SearchMS)),
             gpuReport.isAvailable ? String(format: "%.2fms-upload/%.3fms-shader", gpuReport.fastPreviewUploadMS, gpuReport.viewportShaderGPUExecutionMS) : gpuReport.statusLabel,
-            aneReport.isAvailable ? String(format: "%.0f%%-ANE/%.1fms", aneReport.aneOperatorPercent, aneReport.bioCLIPWallMS) : aneReport.statusLabel
+            aneReport.isAvailable ? String(format: "%.0f%%-ANE/%.1fms(gate=%.1fms)", aneReport.aneOperatorPercent, aneReport.bioCLIPWallMS, aneReport.nonWildlifeFastGateWallMS) : aneReport.statusLabel
         )
     }
 }

@@ -65,7 +65,17 @@ public final class KestrelAppState {
     public var workspaceMode: WorkspaceMode = .loupe {
         didSet {
             guard workspaceMode != oldValue else { return }
-            if workspaceMode == .loupe, let id = selectedAssetID {
+            if workspaceMode == .gallery {
+                if showInspector {
+                    showInspector = false
+                }
+                if isSubjectHighlightActive {
+                    isSubjectHighlightActive = false
+                }
+                if let id = selectedAssetID {
+                    updateNeighborPrefetch(around: id, isRapidScrub: false)
+                }
+            } else if workspaceMode == .loupe, let id = selectedAssetID {
                 if activeFrameAssetID != id || (activeFrame?.tier ?? .thumbnail) < .working4K {
                     loadFullResolution(
                         for: id,
@@ -241,6 +251,14 @@ public final class KestrelAppState {
     // MARK: - Viewport & Inspector State (Canvas-First: Inspector Hidden on Cold Launch)
 
     public var showInspector: Bool = false
+    /// Whether the Loupe animal subject bounding-box and species callout overlay is currently active.
+    public var isSubjectHighlightActive: Bool = false
+    /// Whether an on-demand subject bounding-box detection pass is currently running for the active Loupe photo.
+    public var isDetectingSubjectBox: Bool = false
+    /// Controls whether local filesystem deletions present a native macOS confirmation dialog.
+    ///
+    /// Defaults to `true` in production; headless verification tests may set this to `false`.
+    public var confirmLocalTrashWithDialog: Bool = true
     public var showExportPopover: Bool = false {
         didSet {
             refreshModalPopoverState()
@@ -351,6 +369,9 @@ public final class KestrelAppState {
     private var wildlifeScanTask: Task<Void, Never>?
     private var wildlifeResetPersistenceTask: Task<Void, Never>?
     private var activeWildlifeScanID: UUID?
+    private var activeWildlifeScanIsManual: Bool = false
+    private var subjectBoxDetectionTask: Task<Void, Never>?
+    private var activeSubjectBoxTaskID: UUID?
     private var decodeTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
     private var keyMonitor: Any?
@@ -679,6 +700,7 @@ public final class KestrelAppState {
         if showExportPopover
             || showWildlifeProgressPopover
             || isAnyModalPopoverOpen
+            || isSearchFieldFocused
             || InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented {
             return false
         }
@@ -700,15 +722,16 @@ public final class KestrelAppState {
 
         guard !assets.isEmpty else { return false }
 
-        // Command+Delete (⌘⌫) & Shift+Command+Delete (⇧⌘⌫) safe deletion shortcuts.
-        if event.keyCode == 51 {
-            let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
-            if mods == [.command] {
-                deleteSelectedPhotoOrGroup()
+        // Bare Delete (`⌫` = 51 / Forward Delete `⌦` = 117), Command+Delete (`⌘⌫`),
+        // and Shift/Shift+Command+Delete (`⇧⌫` / `⇧⌘⌫`) safe reversible deletion shortcuts.
+        if event.keyCode == 51 || event.keyCode == 117 {
+            let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if modifiers == [.shift] || modifiers == [.command, .shift] {
+                deleteAllRejectedAssets(confirmLocalTrash: confirmLocalTrashWithDialog)
                 return true
             }
-            if mods == [.command, .shift], rejectedAssetCount > 0 {
-                deleteAllRejectedAssets()
+            if modifiers.isEmpty || modifiers == [.command] {
+                deleteSelectedPhotoOrGroup(confirmLocalTrash: confirmLocalTrashWithDialog)
                 return true
             }
         }
@@ -759,9 +782,13 @@ public final class KestrelAppState {
                 return true
             }
             return false
-        case 53:  // Escape -> Exit Compare, return from Loupe to Gallery, or clear Gallery filters/selection
+        case 53:  // Escape -> Exit Compare, dismiss Subject Highlight, return from Loupe to Gallery, or clear Gallery filters/selection
             if isCompareModeActive {
                 isCompareModeActive = false
+                return true
+            }
+            if isSubjectHighlightActive {
+                isSubjectHighlightActive = false
                 return true
             }
             if workspaceMode == .loupe {
@@ -1317,6 +1344,7 @@ public final class KestrelAppState {
     /// Args:
     ///   album: Target `LibraryAlbum` selected in the sidebar or opened on launch.
     public func openPhotosAlbum(_ album: LibraryAlbum) {
+        let resumeManualWildlifeScan = isScanningWildlife && activeWildlifeScanIsManual
         sourceGeneration &+= 1
         let gen = sourceGeneration
         sourceLoadTask?.cancel()
@@ -1335,6 +1363,9 @@ public final class KestrelAppState {
                 loaded = await self.mergeCatalogState(into: loaded)
                 guard gen == self.sourceGeneration, !Task.isCancelled else { return }
                 await self.applyLoadedAssets(loaded, generation: gen)
+                if resumeManualWildlifeScan, gen == self.sourceGeneration, !Task.isCancelled {
+                    self.scanUnscannedWildlife(automaticBackground: false)
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -1504,6 +1535,10 @@ public final class KestrelAppState {
         }
         downloadProgress = nil
         errorMessage = nil
+
+        if isSubjectHighlightActive, let next = asset(forID: id) {
+            ensureSubjectBoundingBoxDetectedIfNeeded(for: next)
+        }
 
         updateNeighborPrefetch(around: id, isRapidScrub: isRapidScrub)
 
@@ -1937,7 +1972,7 @@ public final class KestrelAppState {
         return deletedCount
     }
 
-    /// Deletes the selected group in `Gallery` mode or the selected single photo in `Loupe` mode (`⌘⌫`).
+    /// Deletes the selected group in `Gallery` mode or the selected single photo in `Loupe` mode (`⌫` / `⌦` / `⌘⌫`).
     ///
     /// Args:
     ///   confirmLocalTrash: Whether to show a confirmation dialog for local filesystem photos.
@@ -1957,7 +1992,7 @@ public final class KestrelAppState {
         }
     }
 
-    /// Batch-deletes every photo currently marked as `.rejected` (`X`) (`⇧⌘⌫`).
+    /// Batch-deletes every photo currently marked as `.rejected` (`X`) (`⇧⌫` / `⇧⌘⌫`).
     ///
     /// Args:
     ///   confirmLocalTrash: Whether to show a confirmation dialog for local filesystem photos.
@@ -1966,6 +2001,138 @@ public final class KestrelAppState {
         guard !rejectedIDs.isEmpty else { return }
         Task {
             _ = await deleteAssets(ids: rejectedIDs, confirmLocalTrash: confirmLocalTrash)
+        }
+    }
+
+    // MARK: - Loupe Wildlife Subject Highlight & On-Demand Subject Box Detection
+
+    /// Resolves the top-left normalized `[0, 1]` wildlife subject bounding box for `asset`,
+    /// preferring an in-memory `SpeciesPrediction` box before falling back to the persisted `PhotoAsset` box.
+    ///
+    /// Args:
+    ///   asset: Target `PhotoAsset` to inspect.
+    ///
+    /// Returns:
+    ///   Top-left normalized `[0, 1]` `NormalizedBoundingBox`, or `nil` when not yet detected.
+    public func resolvedSubjectBoundingBox(for asset: PhotoAsset?) -> NormalizedBoundingBox? {
+        guard let asset else { return nil }
+        return speciesPredictions[asset.id]?.subjectBoundingBox ?? asset.subjectBoundingBox
+    }
+
+    /// Toggles the Loupe animal bounding-box and species callout overlay for `target` (defaulting to
+    /// `selectedAsset`), entering `Loupe` view if needed and lazily detecting the subject bounding box
+    /// for older catalog records lacking cached coordinates.
+    ///
+    /// Args:
+    ///   target: Optional `PhotoAsset` to highlight (defaults to `selectedAsset`).
+    ///
+    /// Note:
+    ///   Designed to follow Apple's Human Interface Guidelines
+    ///   (https://developer.apple.com/design/human-interface-guidelines) for non-modal canvas callouts.
+    public func toggleSubjectHighlight(for target: PhotoAsset? = nil) {
+        guard let asset = target ?? selectedAsset else { return }
+        guard hasWildlifeSpecies(for: asset) else { return }
+
+        if selectedAssetID != asset.id {
+            selectAsset(id: asset.id)
+        }
+        if workspaceMode != .loupe {
+            workspaceMode = .loupe
+        }
+        isSubjectHighlightActive.toggle()
+        if isSubjectHighlightActive {
+            ensureSubjectBoundingBoxDetectedIfNeeded(for: asset)
+        } else {
+            subjectBoxDetectionTask?.cancel()
+            subjectBoxDetectionTask = nil
+            activeSubjectBoxTaskID = nil
+            isDetectingSubjectBox = false
+        }
+    }
+
+    private func hasWildlifeSpecies(for asset: PhotoAsset) -> Bool {
+        if speciesPredictions[asset.id]?.primary.isWildlife == true {
+            return true
+        }
+        return !(asset.speciesLabel ?? "").isEmpty || !(asset.speciesFamily ?? "").isEmpty
+    }
+
+    private func ensureSubjectBoundingBoxDetectedIfNeeded(for asset: PhotoAsset) {
+        guard hasWildlifeSpecies(for: asset) else {
+            subjectBoxDetectionTask?.cancel()
+            subjectBoxDetectionTask = nil
+            activeSubjectBoxTaskID = nil
+            isDetectingSubjectBox = false
+            return
+        }
+        if resolvedSubjectBoundingBox(for: asset) != nil {
+            isDetectingSubjectBox = false
+            return
+        }
+
+        subjectBoxDetectionTask?.cancel()
+        let gen = sourceGeneration
+        let assetID = asset.id
+        let taskID = UUID()
+        activeSubjectBoxTaskID = taskID
+        isDetectingSubjectBox = true
+
+        let existingPreview: CGImage? = (activeFrameAssetID == assetID ? activeFrame?.previewCGImage : nil)
+            ?? (selectedAssetID == assetID ? activeFallbackImage : nil)
+            ?? thumbnails[assetID]
+        let photoSource = services.photoSource
+        let speciesService = services.speciesID
+
+        subjectBoxDetectionTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeSubjectBoxTaskID == taskID {
+                    self.isDetectingSubjectBox = false
+                    self.activeSubjectBoxTaskID = nil
+                }
+            }
+
+            let preview: CGImage?
+            if let existingPreview {
+                preview = existingPreview
+            } else {
+                preview = try? await photoSource.loadThumbnail(
+                    for: asset,
+                    maxPixelSize: 640,
+                    fastFormat: true,
+                    allowNetworkAccess: true
+                )
+            }
+
+            guard let preview,
+                  !Task.isCancelled,
+                  self.sourceGeneration == gen,
+                  self.activeSubjectBoxTaskID == taskID else {
+                return
+            }
+
+            let detected = await speciesService.detectPrimarySubjectBox(in: preview)
+            guard !Task.isCancelled,
+                  self.sourceGeneration == gen,
+                  self.activeSubjectBoxTaskID == taskID,
+                  let detected else {
+                return
+            }
+
+            var currentPickState = asset.pickState
+            self.mutateAssetsInPlace(ids: [assetID], invalidatesFilters: false) { item in
+                item.subjectBoundingBox = detected
+                currentPickState = item.pickState
+            }
+
+            if let activeCatalog = try? await self.resolveCatalog() {
+                let write = CatalogBatchWrite(
+                    assetID: assetID,
+                    pickState: currentPickState,
+                    subjectBBoxUpdate: .set(detected)
+                )
+                try? await activeCatalog.saveStatesBatch([write])
+            }
         }
     }
 
@@ -2026,6 +2193,7 @@ public final class KestrelAppState {
         wildlifeScanTask?.cancel()
         wildlifeScanTask = nil
         activeWildlifeScanID = nil
+        activeWildlifeScanIsManual = false
         isScanningWildlife = false
         wildlifeScanEstimatedSecondsRemaining = nil
         showWildlifeProgressPopover = false
@@ -2069,13 +2237,15 @@ public final class KestrelAppState {
             asset.wildlifeScanCompleted = false
             asset.speciesLabel = nil
             asset.speciesFamily = nil
+            asset.subjectBoundingBox = nil
             resetWrites.append(
                 CatalogBatchWrite(
                     assetID: asset.id,
                     pickState: asset.pickState,
                     speciesUpdate: .set(nil),
                     familyUpdate: .set(nil),
-                    wildlifeScannedUpdate: .set(false)
+                    wildlifeScannedUpdate: .set(false),
+                    subjectBBoxUpdate: .set(nil)
                 )
             )
             if speciesPredictions[asset.id] != nil {
@@ -2099,9 +2269,52 @@ public final class KestrelAppState {
         scanUnscannedWildlife(automaticBackground: false)
     }
 
-    /// Scans unscanned photo groups newest-first, running one keyframe wildlife classification per group
-    /// and propagating wildlife species & family labels across member frames while marking non-wildlife
-    /// groups as scanned so they are never tagged or re-scanned.
+    private nonisolated static func loadWildlifeScanPreview(
+        for keyAsset: PhotoAsset,
+        photoSource: any PhotoSourceService,
+        automaticBackground: Bool
+    ) async -> CGImage? {
+        var tinyFastFallback: CGImage?
+        if let fast = try? await photoSource.loadThumbnail(
+            for: keyAsset,
+            maxPixelSize: 768,
+            fastFormat: true,
+            allowNetworkAccess: false
+        ) {
+            if max(fast.width, fast.height) >= 224 {
+                return fast
+            }
+            tinyFastFallback = fast
+        }
+        if Task.isCancelled { return nil }
+
+        for attempt in 0..<2 {
+            if Task.isCancelled { return nil }
+            do {
+                return try await photoSource.loadThumbnail(
+                    for: keyAsset,
+                    maxPixelSize: 1024,
+                    fastFormat: false,
+                    allowNetworkAccess: !automaticBackground
+                )
+            } catch is CancellationError {
+                return nil
+            } catch {
+                if Task.isCancelled { return nil }
+                if attempt == 0 && !automaticBackground {
+                    try? await Task.sleep(for: .milliseconds(15))
+                    continue
+                }
+                return tinyFastFallback
+            }
+        }
+        return tinyFastFallback
+    }
+
+    /// Scans unscanned photo groups newest-first using a 3-ahead producer–consumer preview prefetch
+    /// pipeline and coalesced `250 ms` UI/SQLite commits, running one keyframe wildlife classification
+    /// per group and propagating wildlife species & family labels across member frames while marking
+    /// non-wildlife groups as scanned so they are never tagged or re-scanned.
     ///
     /// Args:
     ///   automaticBackground: When `true`, scans all groups in the background using local-only thumbnails
@@ -2133,6 +2346,7 @@ public final class KestrelAppState {
         let gen = sourceGeneration
         let scanID = UUID()
         activeWildlifeScanID = scanID
+        activeWildlifeScanIsManual = !automaticBackground
         isScanningWildlife = true
         wildlifeScanTotalCount = targets.count
         wildlifeScanCompletedCount = 0
@@ -2144,10 +2358,19 @@ public final class KestrelAppState {
 
         wildlifeScanTask = Task { [weak self] in
             guard let self else { return }
+            let prefetchAheadCount = 3
+            var prefetchTasks: [Int: Task<CGImage?, Never>] = [:]
+            prefetchTasks.reserveCapacity(prefetchAheadCount + 1)
+
             defer {
+                for task in prefetchTasks.values {
+                    task.cancel()
+                }
+                prefetchTasks.removeAll()
                 if self.activeWildlifeScanID == scanID {
                     self.isScanningWildlife = false
                     self.activeWildlifeScanID = nil
+                    self.activeWildlifeScanIsManual = false
                     self.wildlifeScanEstimatedSecondsRemaining = nil
                     self.showWildlifeProgressPopover = false
                 }
@@ -2157,11 +2380,151 @@ public final class KestrelAppState {
             let activeCatalog = try? await self.resolveCatalog()
             var emaSeconds: Double?
 
-            for targetGroup in targets {
-                guard self.sourceGeneration == gen, !Task.isCancelled else { break }
+            struct PendingWildlifeGroupResult {
+                let memberIDs: [String]
+                let keyAssetID: String
+                let isWildlife: Bool
+                let prediction: SpeciesPrediction
+                let resolvedFamily: String?
+            }
 
+            var pendingGroupResults: [PendingWildlifeGroupResult] = []
+            pendingGroupResults.reserveCapacity(8)
+            var lastCommitTime = CFAbsoluteTimeGetCurrent()
+
+            @MainActor
+            func schedulePrefetch(for index: Int) {
+                guard targets.indices.contains(index), prefetchTasks[index] == nil else { return }
+                let group = self.group(forID: targets[index].id) ?? targets[index]
+                guard !self.isGroupWildlifeScanned(group, lookup: self.assetsByIDSnapshot),
+                      let keyID = group.primaryAssetID ?? group.assetIDs.first,
+                      let keyAsset = self.asset(forID: keyID) else {
+                    return
+                }
+                let priority: TaskPriority = automaticBackground ? .utility : .userInitiated
+                prefetchTasks[index] = Task.detached(priority: priority) {
+                    await KestrelAppState.loadWildlifeScanPreview(
+                        for: keyAsset,
+                        photoSource: photoSource,
+                        automaticBackground: automaticBackground
+                    )
+                }
+            }
+
+            @MainActor
+            func flushPendingGroupResults() async {
+                guard !pendingGroupResults.isEmpty else { return }
+                let batch = pendingGroupResults
+                pendingGroupResults.removeAll(keepingCapacity: true)
+                lastCommitTime = CFAbsoluteTimeGetCurrent()
+
+                guard self.sourceGeneration == gen,
+                      self.activeWildlifeScanID == scanID else {
+                    return
+                }
+
+                struct AssetCommitPayload {
+                    let isWildlife: Bool
+                    let speciesLabel: String?
+                    let speciesFamily: String?
+                    let subjectBox: NormalizedBoundingBox?
+                    let isKeyAsset: Bool
+                }
+
+                var updatesByAssetID: [String: AssetCommitPayload] = [:]
+                var orderedAssetIDs: [String] = []
+                var predUpdates: [String: SpeciesPrediction?] = [:]
+
+                for entry in batch {
+                    let siblingPrediction: SpeciesPrediction? = entry.isWildlife
+                        ? SpeciesPrediction(
+                            primary: entry.prediction.primary,
+                            alternatives: entry.prediction.alternatives,
+                            hasOverconfidenceWarning: entry.prediction.hasOverconfidenceWarning,
+                            isOutOfRangeOrCaptiveWarning: entry.prediction.isOutOfRangeOrCaptiveWarning,
+                            diagnosticNote: entry.prediction.diagnosticNote,
+                            isOnlineVerified: entry.prediction.isOnlineVerified,
+                            subjectBoundingBox: nil
+                        )
+                        : nil
+
+                    for memberID in entry.memberIDs {
+                        let isKey = (memberID == entry.keyAssetID)
+                        if updatesByAssetID[memberID] == nil {
+                            orderedAssetIDs.append(memberID)
+                        }
+                        updatesByAssetID[memberID] = AssetCommitPayload(
+                            isWildlife: entry.isWildlife,
+                            speciesLabel: entry.isWildlife ? entry.prediction.primary.commonName : nil,
+                            speciesFamily: entry.isWildlife ? entry.resolvedFamily : nil,
+                            subjectBox: (isKey && entry.isWildlife) ? entry.prediction.subjectBoundingBox : nil,
+                            isKeyAsset: isKey
+                        )
+                        if entry.isWildlife, self.assetIndexByID[memberID] != nil {
+                            predUpdates[memberID] = isKey ? entry.prediction : siblingPrediction
+                        }
+                    }
+                }
+
+                var batchWrites: [CatalogBatchWrite] = []
+                batchWrites.reserveCapacity(orderedAssetIDs.count)
+
+                self.mutateAssetsInPlace(ids: orderedAssetIDs, invalidatesFilters: true) { asset in
+                    guard let payload = updatesByAssetID[asset.id] else { return }
+                    asset.wildlifeScanCompleted = true
+                    if payload.isWildlife {
+                        asset.speciesLabel = payload.speciesLabel
+                        asset.speciesFamily = payload.speciesFamily
+                    }
+                    if payload.isKeyAsset {
+                        asset.subjectBoundingBox = payload.isWildlife ? payload.subjectBox : nil
+                    }
+                    batchWrites.append(
+                        CatalogBatchWrite(
+                            assetID: asset.id,
+                            pickState: asset.pickState,
+                            speciesUpdate: payload.isWildlife ? .set(payload.speciesLabel) : .unchanged,
+                            familyUpdate: payload.isWildlife ? .set(payload.speciesFamily) : .unchanged,
+                            wildlifeScannedUpdate: .set(true),
+                            subjectBBoxUpdate: (payload.isKeyAsset && payload.isWildlife)
+                                ? .set(payload.subjectBox)
+                                : .unchanged
+                        )
+                    )
+                }
+
+                if !predUpdates.isEmpty {
+                    self.applySpeciesPredictionUpdates(predUpdates)
+                }
+
+                if let activeCatalog, !batchWrites.isEmpty {
+                    try? await activeCatalog.saveStatesBatch(batchWrites)
+                }
+            }
+
+            // Prime the initial 3-ahead producer window before entering the consumer loop.
+            let initialPrefetchEnd = min(targets.count, prefetchAheadCount + 1)
+            for prefetchIdx in 0..<initialPrefetchEnd {
+                schedulePrefetch(for: prefetchIdx)
+            }
+
+            for idx in targets.indices {
+                guard self.sourceGeneration == gen,
+                      self.activeWildlifeScanID == scanID,
+                      !Task.isCancelled else { break }
+
+                if idx + 1 < targets.count {
+                    let windowUpper = min(idx + prefetchAheadCount, targets.count - 1)
+                    for aheadIdx in (idx + 1)...windowUpper {
+                        schedulePrefetch(for: aheadIdx)
+                    }
+                }
+
+                let targetGroup = targets[idx]
+                let prefetchedTask = prefetchTasks.removeValue(forKey: idx)
                 let currentGroup = self.group(forID: targetGroup.id) ?? targetGroup
                 if self.isGroupWildlifeScanned(currentGroup, lookup: self.assetsByIDSnapshot) {
+                    prefetchedTask?.cancel()
                     emaSeconds = self.recordWildlifeScanStep(
                         totalTargets: targets.count,
                         emaSeconds: emaSeconds,
@@ -2173,6 +2536,7 @@ public final class KestrelAppState {
 
                 guard let keyAssetID = currentGroup.primaryAssetID ?? currentGroup.assetIDs.first,
                       let keyAsset = self.asset(forID: keyAssetID) else {
+                    prefetchedTask?.cancel()
                     emaSeconds = self.recordWildlifeScanStep(
                         totalTargets: targets.count,
                         emaSeconds: emaSeconds,
@@ -2184,42 +2548,43 @@ public final class KestrelAppState {
 
                 let stepStart = CFAbsoluteTimeGetCurrent()
 
-                let preview: CGImage
-                do {
-                    preview = try await photoSource.loadThumbnail(
-                        for: keyAsset,
-                        maxPixelSize: 1024,
-                        fastFormat: false,
-                        allowNetworkAccess: !automaticBackground
-                    )
-                } catch is CancellationError {
-                    break
-                } catch {
-                    if automaticBackground {
-                        // Cloud-evicted asset during automatic local-only scan: leave unscanned for manual scan.
-                        emaSeconds = self.recordWildlifeScanStep(
-                            totalTargets: targets.count,
-                            emaSeconds: emaSeconds,
-                            stepStart: nil,
-                            measured: false
+                let resolvedPreview: CGImage?
+                if let prefetchedTask {
+                    resolvedPreview = await prefetchedTask.value
+                } else {
+                    let priority: TaskPriority = automaticBackground ? .utility : .userInitiated
+                    resolvedPreview = await Task.detached(priority: priority) {
+                        await KestrelAppState.loadWildlifeScanPreview(
+                            for: keyAsset,
+                            photoSource: photoSource,
+                            automaticBackground: automaticBackground
                         )
-                        await Task.yield()
-                        continue
-                    } else if let cached = self.thumbnails[keyAsset.id] {
-                        preview = cached
-                    } else {
-                        emaSeconds = self.recordWildlifeScanStep(
-                            totalTargets: targets.count,
-                            emaSeconds: emaSeconds,
-                            stepStart: nil,
-                            measured: false
-                        )
-                        await Task.yield()
-                        continue
-                    }
+                    }.value
                 }
 
-                guard self.sourceGeneration == gen, !Task.isCancelled else { break }
+                guard self.sourceGeneration == gen,
+                      self.activeWildlifeScanID == scanID,
+                      !Task.isCancelled else { break }
+
+                let preview: CGImage
+                if let loadedPreview = resolvedPreview {
+                    preview = loadedPreview
+                } else if !automaticBackground, let cached = self.thumbnails[keyAsset.id] {
+                    preview = cached
+                } else {
+                    emaSeconds = self.recordWildlifeScanStep(
+                        totalTargets: targets.count,
+                        emaSeconds: emaSeconds,
+                        stepStart: nil,
+                        measured: false
+                    )
+                    await Task.yield()
+                    continue
+                }
+
+                guard self.sourceGeneration == gen,
+                      self.activeWildlifeScanID == scanID,
+                      !Task.isCancelled else { break }
 
                 let neighbors = currentGroup.assetIDs.compactMap { memberID -> PhotoAsset? in
                     guard memberID != keyAsset.id else { return nil }
@@ -2234,7 +2599,17 @@ public final class KestrelAppState {
                         neighborAssets: neighbors
                     )
                 } catch is CancellationError {
-                    break
+                    if Task.isCancelled || self.sourceGeneration != gen || self.activeWildlifeScanID != scanID {
+                        break
+                    }
+                    emaSeconds = self.recordWildlifeScanStep(
+                        totalTargets: targets.count,
+                        emaSeconds: emaSeconds,
+                        stepStart: nil,
+                        measured: false
+                    )
+                    await Task.yield()
+                    continue
                 } catch {
                     Self.logger.error("Wildlife scan failed for group \(currentGroup.id): \(error.localizedDescription)")
                     emaSeconds = self.recordWildlifeScanStep(
@@ -2247,7 +2622,9 @@ public final class KestrelAppState {
                     continue
                 }
 
-                guard self.sourceGeneration == gen, !Task.isCancelled else { break }
+                guard self.sourceGeneration == gen,
+                      self.activeWildlifeScanID == scanID,
+                      !Task.isCancelled else { break }
 
                 let isWildlife = prediction.primary.isWildlife
                 if isWildlife {
@@ -2269,44 +2646,15 @@ public final class KestrelAppState {
                     resolvedFamily = nil
                 }
 
-                var batchWrites: [CatalogBatchWrite] = []
-                batchWrites.reserveCapacity(currentGroup.assetIDs.count)
-                let speciesUpdate: CatalogFieldUpdate<String> = isWildlife
-                    ? .set(prediction.primary.commonName)
-                    : .unchanged
-                let familyUpdate: CatalogFieldUpdate<String> = isWildlife
-                    ? .set(resolvedFamily)
-                    : .unchanged
-
-                self.mutateAssetsInPlace(ids: currentGroup.assetIDs, invalidatesFilters: true) { asset in
-                    asset.wildlifeScanCompleted = true
-                    if isWildlife {
-                        asset.speciesLabel = prediction.primary.commonName
-                        asset.speciesFamily = resolvedFamily
-                    }
-                    batchWrites.append(
-                        CatalogBatchWrite(
-                            assetID: asset.id,
-                            pickState: asset.pickState,
-                            speciesUpdate: speciesUpdate,
-                            familyUpdate: familyUpdate,
-                            wildlifeScannedUpdate: .set(true)
-                        )
+                pendingGroupResults.append(
+                    PendingWildlifeGroupResult(
+                        memberIDs: currentGroup.assetIDs,
+                        keyAssetID: keyAsset.id,
+                        isWildlife: isWildlife,
+                        prediction: prediction,
+                        resolvedFamily: resolvedFamily
                     )
-                }
-
-                if isWildlife {
-                    var predUpdates: [String: SpeciesPrediction?] = [:]
-                    predUpdates.reserveCapacity(currentGroup.assetIDs.count)
-                    for memberID in currentGroup.assetIDs where self.assetIndexByID[memberID] != nil {
-                        predUpdates[memberID] = prediction
-                    }
-                    self.applySpeciesPredictionUpdates(predUpdates)
-                }
-
-                if let activeCatalog, !batchWrites.isEmpty {
-                    try? await activeCatalog.saveStatesBatch(batchWrites)
-                }
+                )
 
                 emaSeconds = self.recordWildlifeScanStep(
                     totalTargets: targets.count,
@@ -2314,10 +2662,19 @@ public final class KestrelAppState {
                     stepStart: stepStart,
                     measured: true
                 )
+
+                if pendingGroupResults.count >= 8 || (CFAbsoluteTimeGetCurrent() - lastCommitTime) >= 0.25 {
+                    await flushPendingGroupResults()
+                }
                 await Task.yield()
             }
 
-            if self.sourceGeneration == gen, !Task.isCancelled, !automaticBackground {
+            await flushPendingGroupResults()
+
+            if self.sourceGeneration == gen,
+               self.activeWildlifeScanID == scanID,
+               !Task.isCancelled,
+               !automaticBackground {
                 self.showTransientHUD("Wildlife Identification Complete")
             }
         }
@@ -2782,6 +3139,9 @@ public final class KestrelAppState {
             var hasUnpublishedGroupChanges = false
 
             for (orderPos, chunkIndex) in executionOrder.enumerated() {
+                while self.isScanningWildlife && self.activeWildlifeScanIsManual && !Task.isCancelled && self.sourceGeneration == generation {
+                    try? await Task.sleep(for: .milliseconds(150))
+                }
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
                 let chunk = chunks[chunkIndex]
                 // Pull latest asset metadata/scores (in case catalog or on-demand scoring already populated scores).
@@ -2801,6 +3161,9 @@ public final class KestrelAppState {
                     }
                 }.value
 
+                while self.isScanningWildlife && self.activeWildlifeScanIsManual && !Task.isCancelled && self.sourceGeneration == generation {
+                    try? await Task.sleep(for: .milliseconds(150))
+                }
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
 
                 // Rank only multi-frame bursts in this chunk that lack persisted sharpness scores.
@@ -2924,6 +3287,9 @@ public final class KestrelAppState {
             var lastFlushTime = CFAbsoluteTimeGetCurrent()
 
             for grp in snapshotGroups {
+                while self.isScanningWildlife && self.activeWildlifeScanIsManual && !Task.isCancelled && self.sourceGeneration == generation {
+                    try? await Task.sleep(for: .milliseconds(150))
+                }
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
                 let currentGroup = self.group(forID: grp.id) ?? grp
                 guard let keyID = currentGroup.primaryAssetID ?? currentGroup.assetIDs.first,
@@ -2941,7 +3307,10 @@ public final class KestrelAppState {
                         allowNetworkAccess: false
                     )
                 } catch is CancellationError {
-                    return
+                    if Task.isCancelled || self.sourceGeneration != generation {
+                        return
+                    }
+                    continue
                 } catch {
                     continue
                 }
@@ -3113,6 +3482,9 @@ public final class KestrelAppState {
                     if state.sceneTagsIndexed {
                         copy.sceneTagsIndexed = state.sceneTagsIndexed
                     }
+                    if let bbox = state.subjectBoundingBox {
+                        copy.subjectBoundingBox = bbox
+                    }
                 }
                 return copy
             }
@@ -3132,6 +3504,11 @@ public final class KestrelAppState {
         activeGroupScoringTask = nil
         cancelWildlifeScan()
         wildlifeScanSightingsFoundCount = 0
+        subjectBoxDetectionTask?.cancel()
+        subjectBoxDetectionTask = nil
+        activeSubjectBoxTaskID = nil
+        isSubjectHighlightActive = false
+        isDetectingSubjectBox = false
         decodeTask?.cancel()
         ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)
         InspectorSpeciesController.shared(for: self).cancelActiveTasks()

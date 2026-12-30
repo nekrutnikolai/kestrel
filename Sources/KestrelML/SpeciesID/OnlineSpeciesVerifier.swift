@@ -442,6 +442,19 @@ public actor OnlineSpeciesVerifier {
             coarseLocation: coarseLocation
         )
         if let cached = loadCachedPrediction(forKey: cacheKey) {
+            if cached.subjectBoundingBox == nil,
+               cached.primary.isWildlife,
+               let box = offlinePrediction.subjectBoundingBox {
+                return SpeciesPrediction(
+                    primary: cached.primary,
+                    alternatives: cached.alternatives,
+                    hasOverconfidenceWarning: cached.hasOverconfidenceWarning,
+                    isOutOfRangeOrCaptiveWarning: cached.isOutOfRangeOrCaptiveWarning,
+                    diagnosticNote: cached.diagnosticNote,
+                    isOnlineVerified: cached.isOnlineVerified,
+                    subjectBoundingBox: box
+                )
+            }
             return cached
         }
 
@@ -457,6 +470,7 @@ public actor OnlineSpeciesVerifier {
         case .plantNet:
             verified = try await verifyWithPlantNet(
                 payload: strippedPayload,
+                offlinePrediction: offlinePrediction,
                 apiKey: resolvedKey
             )
         }
@@ -711,7 +725,8 @@ public actor OnlineSpeciesVerifier {
             hasOverconfidenceWarning: false,
             isOutOfRangeOrCaptiveWarning: verdict.isOutOfRangeOrCaptiveWarning ?? fallback.isOutOfRangeOrCaptiveWarning,
             diagnosticNote: verdict.diagnosticNote ?? "Verified online via candidate-grounded Vision-LLM.",
-            isOnlineVerified: true
+            isOnlineVerified: true,
+            subjectBoundingBox: primary.isWildlife ? fallback.subjectBoundingBox : nil
         )
     }
 
@@ -719,6 +734,7 @@ public actor OnlineSpeciesVerifier {
 
     private func verifyWithPlantNet(
         payload: StrippedCropPayload,
+        offlinePrediction: SpeciesPrediction,
         apiKey: String
     ) async throws -> SpeciesPrediction {
         var components = URLComponents(string: "https://my-api.plantnet.org/v2/identify/all")
@@ -842,7 +858,8 @@ public actor OnlineSpeciesVerifier {
             hasOverconfidenceWarning: false,
             isOutOfRangeOrCaptiveWarning: false,
             diagnosticNote: note,
-            isOnlineVerified: true
+            isOnlineVerified: true,
+            subjectBoundingBox: primary.isWildlife ? offlinePrediction.subjectBoundingBox : nil
         )
     }
 

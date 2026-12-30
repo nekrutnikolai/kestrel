@@ -565,7 +565,10 @@ private struct GroupGalleryTile: View {
 
             Button(role: .destructive) {
                 Task {
-                    _ = await state.deleteAssets(ids: group.assetIDs)
+                    _ = await state.deleteAssets(
+                        ids: group.assetIDs,
+                        confirmLocalTrash: state.confirmLocalTrashWithDialog
+                    )
                 }
             } label: {
                 Label(

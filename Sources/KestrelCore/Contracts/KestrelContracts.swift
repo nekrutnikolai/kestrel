@@ -322,6 +322,7 @@ public struct SpeciesPrediction: Hashable, Codable, Sendable {
     public let isOutOfRangeOrCaptiveWarning: Bool
     public let diagnosticNote: String?
     public let isOnlineVerified: Bool
+    public let subjectBoundingBox: NormalizedBoundingBox?
 
     /// Creates a species prediction result.
     public init(
@@ -330,7 +331,8 @@ public struct SpeciesPrediction: Hashable, Codable, Sendable {
         hasOverconfidenceWarning: Bool = true,
         isOutOfRangeOrCaptiveWarning: Bool = false,
         diagnosticNote: String? = nil,
-        isOnlineVerified: Bool = false
+        isOnlineVerified: Bool = false,
+        subjectBoundingBox: NormalizedBoundingBox? = nil
     ) {
         self.primary = primary
         self.alternatives = alternatives
@@ -338,6 +340,7 @@ public struct SpeciesPrediction: Hashable, Codable, Sendable {
         self.isOutOfRangeOrCaptiveWarning = isOutOfRangeOrCaptiveWarning
         self.diagnosticNote = diagnosticNote
         self.isOnlineVerified = isOnlineVerified
+        self.subjectBoundingBox = subjectBoundingBox
     }
 }
 
@@ -594,12 +597,20 @@ public protocol SpeciesIDService: Sendable {
     /// Fast (`~2 ms` on ANE) coarse Apple Vision biological & scene tagger powering instant `"bird"`, `"plant"`,
     /// `"flower"`, `"dog"`, `"mountain"` search even before full 4-crop BioCLIP species ID runs.
     func extractCoarseSceneTags(from preview: CGImage) async -> [String]
+    /// Fast (`~8–12 ms` on ANE) foreground/saliency subject bounding-box detector returning top-left normalized `[0, 1]`
+    /// coordinates for Loupe animal highlighting when an older catalog record lacks a cached `subjectBoundingBox`.
+    func detectPrimarySubjectBox(in preview: CGImage) async -> NormalizedBoundingBox?
 }
 
 public extension SpeciesIDService {
     func extractCoarseSceneTags(from preview: CGImage) async -> [String] {
         _ = preview
         return []
+    }
+
+    func detectPrimarySubjectBox(in preview: CGImage) async -> NormalizedBoundingBox? {
+        _ = preview
+        return nil
     }
 }
 

@@ -78,6 +78,7 @@ enum HardwareTelemetryProbe {
         let bioCLIPWallMS: Double
         let bioCLIPThroughputPhotosPerSec: Double
         let bioCLIPCPUMS: Double
+        let nonWildlifeFastGateWallMS: Double
         let coarseSceneTagsMS: Double
     }
 
@@ -328,8 +329,9 @@ enum HardwareTelemetryProbe {
 
     // MARK: - Live BioCLIP 2.5 Neural Engine (ANE) Telemetry Probe
 
-    /// Probes 4-part BioCLIP 2.5 Core ML `MLComputePlan` ANE operator placement, single-photo ANE inference
-    /// latency (`ms` & `photos/sec`) + CPU overhead (`ms`), and `LiveSpeciesIDService.extractCoarseSceneTags` latency (`ms`).
+    /// Probes 4-part BioCLIP 2.5 Core ML `MLComputePlan` ANE operator placement, full wildlife photo ANE inference
+    /// latency (`ms/photo` & `photos/sec`) + CPU overhead (`ms`), 1-crop non-wildlife fast-gate latency (`ms/photo`),
+    /// and `LiveSpeciesIDService.extractCoarseSceneTags` latency (`ms`).
     ///
     /// Args:
     ///   modelPackDirectoryPath: Local filesystem path to the compiled 4-part BioCLIP 2.5 model pack.
@@ -348,6 +350,7 @@ enum HardwareTelemetryProbe {
                 bioCLIPWallMS: 0.0,
                 bioCLIPThroughputPhotosPerSec: 0.0,
                 bioCLIPCPUMS: 0.0,
+                nonWildlifeFastGateWallMS: 0.0,
                 coarseSceneTagsMS: 0.0
             )
         }
@@ -361,6 +364,7 @@ enum HardwareTelemetryProbe {
                 bioCLIPWallMS: 0.0,
                 bioCLIPThroughputPhotosPerSec: 0.0,
                 bioCLIPCPUMS: 0.0,
+                nonWildlifeFastGateWallMS: 0.0,
                 coarseSceneTagsMS: 0.0
             )
         }
@@ -385,6 +389,7 @@ enum HardwareTelemetryProbe {
                     bioCLIPWallMS: 0.0,
                     bioCLIPThroughputPhotosPerSec: 0.0,
                     bioCLIPCPUMS: 0.0,
+                    nonWildlifeFastGateWallMS: 0.0,
                     coarseSceneTagsMS: 0.0
                 )
             }
@@ -429,20 +434,34 @@ enum HardwareTelemetryProbe {
             let photosPerSec = 1_000.0 / max(0.001, bioCLIPWallMS)
             let anePct = aneFraction * 100.0
 
+            // Benchmark the 1-crop non-wildlife fast gate using a flat gray placeholder square.
+            let nonWildlifePreview = MockKestrelServices.makePlaceholderImage(width: 256, height: 256, gray: 132)
+            let nonWildlifeAsset = PhotoAsset(
+                id: "ane-probe-nonwildlife",
+                filename: "ANE_PROBE_BLANK.JPG",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/ANE_PROBE_BLANK.JPG")),
+                metadata: EXIFMetadata(isRAW: false)
+            )
+            let tFastGate0 = clock.now
+            _ = try await liveSpecies.identifySpecies(for: nonWildlifeAsset, preview: nonWildlifePreview, neighborAssets: [])
+            let nonWildlifeFastGateWallMS = milliseconds(from: tFastGate0.duration(to: clock.now))
+
             return ANETelemetryReport(
                 isAvailable: true,
                 statusLabel: String(
-                    format: "MLComputePlan=%.1f%% ANE, BioCLIP 2.5=%.1f ms/photo (%.2f photos/sec, CPU=%.1f ms), coarseSceneTags=%.2f ms",
+                    format: "MLComputePlan=%.1f%% ANE, wildlife=%.1f ms/photo (%.2f photos/sec, CPU=%.1f ms), nonWildlifeFastGate=%.1f ms/photo, coarseSceneTags=%.2f ms",
                     anePct,
                     bioCLIPWallMS,
                     photosPerSec,
                     bioCLIPCPUMS,
+                    nonWildlifeFastGateWallMS,
                     coarseMS
                 ),
                 aneOperatorPercent: anePct,
                 bioCLIPWallMS: bioCLIPWallMS,
                 bioCLIPThroughputPhotosPerSec: photosPerSec,
                 bioCLIPCPUMS: bioCLIPCPUMS,
+                nonWildlifeFastGateWallMS: nonWildlifeFastGateWallMS,
                 coarseSceneTagsMS: coarseMS
             )
         } catch {
@@ -453,6 +472,7 @@ enum HardwareTelemetryProbe {
                 bioCLIPWallMS: 0.0,
                 bioCLIPThroughputPhotosPerSec: 0.0,
                 bioCLIPCPUMS: 0.0,
+                nonWildlifeFastGateWallMS: 0.0,
                 coarseSceneTagsMS: 0.0
             )
         }

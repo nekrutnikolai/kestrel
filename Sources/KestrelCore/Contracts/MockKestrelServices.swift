@@ -349,8 +349,13 @@ public enum MockKestrelServices {
                         localObservationCount: 95,
                         isWildlife: true
                     )
-                ]
+                ],
+                subjectBoundingBox: NormalizedBoundingBox(x: 0.24, y: 0.18, width: 0.48, height: 0.56)
             )
+        }
+        func detectPrimarySubjectBox(in preview: CGImage) async -> NormalizedBoundingBox? {
+            _ = preview
+            return NormalizedBoundingBox(x: 0.24, y: 0.18, width: 0.48, height: 0.56)
         }
         func verifyOnline(
             asset: PhotoAsset,

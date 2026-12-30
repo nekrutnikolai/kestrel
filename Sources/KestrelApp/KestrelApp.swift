@@ -191,21 +191,27 @@ struct KestrelApp: App {
 
                 Divider()
 
-                Button("Delete Selected") {
-                    appState.deleteSelectedPhotoOrGroup()
+                Button(appState.workspaceMode == .gallery ? "Delete Group…" : "Delete Photo…") {
+                    appState.deleteSelectedPhotoOrGroup(confirmLocalTrash: appState.confirmLocalTrashWithDialog)
                 }
-                .keyboardShortcut(.delete, modifiers: [.command])
+                .keyboardShortcut(.delete, modifiers: [])
                 .disabled(
                     appState.assets.isEmpty
+                        || appState.isAnyModalPopoverOpen
+                        || appState.isSearchFieldFocused
                         || (appState.workspaceMode == .gallery && appState.selectedGroup == nil)
                         || (appState.workspaceMode != .gallery && appState.selectedAsset == nil)
                 )
 
                 Button("Delete All Rejected…") {
-                    appState.deleteAllRejectedAssets()
+                    appState.deleteAllRejectedAssets(confirmLocalTrash: appState.confirmLocalTrashWithDialog)
                 }
                 .keyboardShortcut(.delete, modifiers: [.command, .shift])
-                .disabled(appState.rejectedAssetCount == 0)
+                .disabled(
+                    appState.rejectedAssetCount == 0
+                        || appState.isAnyModalPopoverOpen
+                        || appState.isSearchFieldFocused
+                )
             }
         }
 

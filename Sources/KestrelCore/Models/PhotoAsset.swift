@@ -1,4 +1,53 @@
+import CoreGraphics
 import Foundation
+
+/// Top-left normalized `[0, 1] × [0, 1]` bounding rectangle for a detected wildlife subject on a photo.
+///
+/// Coordinates are normalized relative to the oriented full-frame image (`(0, 0)` = top-left,
+/// `(1, 1)` = bottom-right) so subject callout boxes map accurately onto any Loupe zoom/pan state
+/// without tying persistence to a specific preview pixel dimension.
+public struct NormalizedBoundingBox: Hashable, Codable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let width: Double
+    public let height: Double
+
+    /// Creates a normalized subject bounding box clamped safely within `[0, 1] × [0, 1]`.
+    ///
+    /// Args:
+    ///   x: Left origin in `[0, 1]`.
+    ///   y: Top origin in `[0, 1]`.
+    ///   width: Normalized box width in `(0, 1]`.
+    ///   height: Normalized box height in `(0, 1]`.
+    public init(x: Double, y: Double, width: Double, height: Double) {
+        let clampedX = min(0.98, max(0.0, x.isFinite ? x : 0.0))
+        let clampedY = min(0.98, max(0.0, y.isFinite ? y : 0.0))
+        let maxW = max(0.02, 1.0 - clampedX)
+        let maxH = max(0.02, 1.0 - clampedY)
+        self.x = clampedX
+        self.y = clampedY
+        self.width = min(maxW, max(0.02, width.isFinite ? width : 0.5))
+        self.height = min(maxH, max(0.02, height.isFinite ? height : 0.5))
+    }
+
+    /// Creates a normalized bounding box from a top-left normalized `CGRect`.
+    ///
+    /// Args:
+    ///   rect: Top-left normalized `CGRect` in `[0, 1] × [0, 1]`.
+    public init(_ rect: CGRect) {
+        self.init(
+            x: Double(rect.origin.x),
+            y: Double(rect.origin.y),
+            width: Double(rect.size.width),
+            height: Double(rect.size.height)
+        )
+    }
+
+    /// Converts back to a top-left normalized `CGRect`.
+    public var cgRect: CGRect {
+        CGRect(x: x, y: y, width: width, height: height)
+    }
+}
 
 /// Identifies where a tracked photo asset originates.
 public enum AssetOrigin: Hashable, Codable, Sendable {
@@ -146,6 +195,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     public var wildlifeScanCompleted: Bool
     public var sceneTags: [String]
     public var sceneTagsIndexed: Bool
+    public var subjectBoundingBox: NormalizedBoundingBox?
 
     /// Creates a tracked photographic asset.
     ///
@@ -162,6 +212,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     ///   wildlifeScanCompleted: Whether automatic/manual wildlife detection has already evaluated this asset.
     ///   sceneTags: Optional coarse Apple Vision biological & scene tags (e.g., `["bird", "animal"]`, `["plant", "flower"]`).
     ///   sceneTagsIndexed: Optional flag indicating coarse Apple Vision scene tagging has already run (even if 0 tags matched).
+    ///   subjectBoundingBox: Optional top-left normalized `[0, 1]` bounding box of the primary identified wildlife subject.
     public init(
         id: String,
         filename: String,
@@ -174,7 +225,8 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         speciesFamily: String? = nil,
         wildlifeScanCompleted: Bool = false,
         sceneTags: [String] = [],
-        sceneTagsIndexed: Bool? = nil
+        sceneTagsIndexed: Bool? = nil,
+        subjectBoundingBox: NormalizedBoundingBox? = nil
     ) {
         self.id = id
         self.filename = filename
@@ -188,6 +240,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         self.wildlifeScanCompleted = wildlifeScanCompleted
         self.sceneTags = sceneTags
         self.sceneTagsIndexed = sceneTagsIndexed ?? !sceneTags.isEmpty
+        self.subjectBoundingBox = subjectBoundingBox
     }
 
     /// Local filesystem URL when `origin` is `.localFile`; otherwise `nil`.

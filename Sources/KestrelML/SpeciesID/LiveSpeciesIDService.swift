@@ -4,12 +4,22 @@ import KestrelCore
 import OSLog
 
 /// Actor holding the lazily loaded 4-part BioCLIP encoder and species embedding bank for the active model pack version.
+///
+/// Coalesces concurrent `resolveRuntime` calls via `inFlightLoad` so `bootstrap()` pre-warming and an
+/// immediate user click on `Identify` never invoke `MLComputePlan.load` / `MLModel(contentsOf:)` concurrently
+/// against Apple's `e5rt` Neural Engine bundle cache.
 private actor SpeciesRuntimeState {
     private var loadedVersion: String?
     private var encoder: BioCLIPNeuralEngineEncoder?
     private var taxonomyBank: SpeciesTaxonomyBank?
+    private var inFlightLoad: (
+        version: String,
+        task: Task<(encoder: BioCLIPNeuralEngineEncoder, bank: SpeciesTaxonomyBank?), Error>
+    )?
 
     func invalidate() {
+        inFlightLoad?.task.cancel()
+        inFlightLoad = nil
         loadedVersion = nil
         encoder = nil
         taxonomyBank = nil
@@ -21,13 +31,34 @@ private actor SpeciesRuntimeState {
         if loadedVersion == descriptor.version, let existingEncoder = encoder {
             return (existingEncoder, taxonomyBank)
         }
+        if let active = inFlightLoad, active.version == descriptor.version {
+            return try await active.task.value
+        }
 
-        let loadedEncoder = try await BioCLIPNeuralEngineEncoder.load(from: descriptor.directoryURL)
-        let loadedBank = try? SpeciesTaxonomyBank.load(from: descriptor.directoryURL)
-        self.loadedVersion = descriptor.version
-        self.encoder = loadedEncoder
-        self.taxonomyBank = loadedBank
-        return (loadedEncoder, loadedBank)
+        let directoryURL = descriptor.directoryURL
+        let version = descriptor.version
+        let loadTask = Task<(encoder: BioCLIPNeuralEngineEncoder, bank: SpeciesTaxonomyBank?), Error> {
+            let loadedEncoder = try await BioCLIPNeuralEngineEncoder.load(from: directoryURL)
+            let loadedBank = try? SpeciesTaxonomyBank.load(from: directoryURL)
+            return (loadedEncoder, loadedBank)
+        }
+        inFlightLoad = (version: version, task: loadTask)
+
+        do {
+            let resolved = try await loadTask.value
+            if inFlightLoad?.version == version {
+                inFlightLoad = nil
+            }
+            self.loadedVersion = version
+            self.encoder = resolved.encoder
+            self.taxonomyBank = resolved.bank
+            return resolved
+        } catch {
+            if inFlightLoad?.version == version {
+                inFlightLoad = nil
+            }
+            throw error
+        }
     }
 }
 
@@ -189,11 +220,13 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
             )
 
             guard let installedPack = await packManager.currentInstalledPack() else {
-                let visionSignals = cropExtractor.analyzeVisionSignals(in: preview)
+                let combinedVision = cropExtractor.extractAllSignalsAndBoxes(in: preview)
                 try Task.checkCancellation()
+                let primaryTightBox = combinedVision.crops.compactMap(\.tightSubjectBox).first
                 return SpeciesCropExtractor.makeTier0FallbackPrediction(
-                    signals: visionSignals,
-                    location: resolvedLocation
+                    signals: combinedVision.signals,
+                    location: resolvedLocation,
+                    subjectBoundingBox: primaryTightBox
                 )
             }
 
@@ -201,35 +234,93 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
             try Task.checkCancellation()
 
             guard let bank = optionalBank else {
-                let visionSignals = cropExtractor.analyzeVisionSignals(in: preview)
+                let combinedVision = cropExtractor.extractAllSignalsAndBoxes(in: preview)
                 try Task.checkCancellation()
-                var fallback = SpeciesCropExtractor.makeTier0FallbackPrediction(
-                    signals: visionSignals,
-                    location: resolvedLocation
+                let primaryTightBox = combinedVision.crops.compactMap(\.tightSubjectBox).first
+                let fallback = SpeciesCropExtractor.makeTier0FallbackPrediction(
+                    signals: combinedVision.signals,
+                    location: resolvedLocation,
+                    subjectBoundingBox: primaryTightBox
                 )
-                fallback = SpeciesPrediction(
+                return SpeciesPrediction(
                     primary: fallback.primary,
                     alternatives: fallback.alternatives,
                     hasOverconfidenceWarning: false,
                     isOutOfRangeOrCaptiveWarning: false,
                     diagnosticNote: "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but no species taxonomy/embeddings bank file (`species_bank.json` or `species_taxonomy.json` + `species_embeddings.fp16`) was found in \(installedPack.directoryPath). Run `uv run docs/research/species-id/code/build_kestrel_pack.py \"\(installedPack.directoryPath)\"` to generate the offline species bank. Showing Tier-0 Apple Vision coarse group.",
-                    isOnlineVerified: false
+                    isOnlineVerified: false,
+                    subjectBoundingBox: fallback.subjectBoundingBox
                 )
-                return fallback
             }
 
             let combinedVision = cropExtractor.extractAllSignalsAndBoxes(in: preview)
             try Task.checkCancellation()
-            let embeddings = try await encoder.encodeBatch(combinedVision.crops.map(\.image))
-            try Task.checkCancellation()
             let encoderSummary = encoder.computeSummary
+
+            // 1-Crop Non-Wildlife Fast Gate: for obvious non-wildlife frames (no biological Vision hints
+            // and either strong non-wildlife labels or no detected subject boxes), encode ONLY the whole
+            // frame (`crops[0]`, ~68 ms) first. If negative prompts are within 0.05 of the best species,
+            // exit immediately without running crops `1..<N`; otherwise encode only the remaining crops.
+            let hasAnyBiologicalVisionHint = combinedVision.signals.labels.contains { item in
+                item.confidence >= 0.12 && (
+                    item.identifier.contains("animal") ||
+                    item.identifier.contains("bird") ||
+                    item.identifier.contains("mammal") ||
+                    item.identifier.contains("insect") ||
+                    item.identifier.contains("reptile") ||
+                    item.identifier.contains("amphibian") ||
+                    item.identifier.contains("fish") ||
+                    item.identifier.contains("wildlife") ||
+                    item.identifier.contains("plant") ||
+                    item.identifier.contains("flower") ||
+                    item.identifier.contains("tree") ||
+                    item.identifier.contains("flora") ||
+                    item.identifier.contains("fungus") ||
+                    item.identifier.contains("mushroom")
+                )
+            }
+
+            let isFastNonWildlifeCandidate =
+                (combinedVision.signals.isLikelyNonWildlife && !hasAnyBiologicalVisionHint) ||
+                (combinedVision.foregroundBoxes.isEmpty && combinedVision.saliencyBoxes.isEmpty && !hasAnyBiologicalVisionHint)
+
+            let embeddings: [[Float]]
+            if isFastNonWildlifeCandidate, let firstCrop = combinedVision.crops.first {
+                let firstEmbedding = try await encoder.encode(cgImage: firstCrop.image)
+                try Task.checkCancellation()
+                let singleSims = try bank.aggregateMultiCropSimilarities(for: [firstEmbedding])
+                let negSim = bank.maxNegativePromptSimilarity(for: [firstEmbedding])
+                if let negSim, let worldMax = singleSims.max(), Double(worldMax - negSim) < 0.05 {
+                    return fusionClassifier.classify(
+                        aggregatedSimilarities: singleSims,
+                        maxNegativePromptSimilarity: negSim,
+                        bank: bank,
+                        location: resolvedLocation,
+                        visionSignals: combinedVision.signals,
+                        encoderDiagnostic: encoderSummary.diagnosticMessage
+                    )
+                }
+
+                let remainingImages = combinedVision.crops.dropFirst().map(\.image)
+                if remainingImages.isEmpty {
+                    embeddings = [firstEmbedding]
+                } else {
+                    let restEmbeddings = try await encoder.encodeBatch(remainingImages)
+                    try Task.checkCancellation()
+                    embeddings = [firstEmbedding] + restEmbeddings
+                }
+            } else {
+                embeddings = try await encoder.encodeBatch(combinedVision.crops.map(\.image))
+                try Task.checkCancellation()
+            }
 
             return try fusionClassifier.classify(
                 cropEmbeddings: embeddings,
                 bank: bank,
                 location: resolvedLocation,
                 visionSignals: combinedVision.signals,
-                encoderDiagnostic: encoderSummary.diagnosticMessage
+                encoderDiagnostic: encoderSummary.diagnosticMessage,
+                extractedCrops: combinedVision.crops
             )
         }.value
     }
@@ -324,6 +415,22 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
             if Task.isCancelled { return [] }
             let signals = cropExtractor.analyzeVisionSignals(in: preview)
             return Self.buildCoarseSceneTags(from: signals.labels)
+        }.value
+    }
+
+    /// Detects the primary wildlife subject bounding box in `preview` off `@MainActor` using a single
+    /// Apple Vision foreground-instance + objectness-saliency pass (`~8–12 ms` on ANE).
+    ///
+    /// Args:
+    ///   preview: Preview `CGImage` to analyze.
+    ///
+    /// Returns:
+    ///   Top-left normalized `[0, 1]` bounding box for the primary detected subject, or `nil` if cancelled.
+    public func detectPrimarySubjectBox(in preview: CGImage) async -> NormalizedBoundingBox? {
+        let cropExtractor = self.cropExtractor
+        return await Task.detached(priority: .userInitiated) {
+            if Task.isCancelled { return nil }
+            return cropExtractor.detectPrimarySubjectBoundingBox(in: preview)
         }.value
     }
 

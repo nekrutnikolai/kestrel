@@ -8,10 +8,12 @@ import Vision
 public struct ExtractedSpeciesCrop: @unchecked Sendable {
     /// Origin label describing how the crop was generated (e.g., `"whole"`, `"center"`, `"foreground"`, `"saliency"`).
     public let source: String
-    /// Top-left normalized bounding rect in `[0, 1] × [0, 1]` relative to the source image.
+    /// Top-left normalized bounding rect in `[0, 1] × [0, 1]` relative to the source image (padded with `0.15` context margin for BioCLIP accuracy).
     public let normalizedRect: CGRect
     /// Cropped `CGImage` ready for `224 × 224` BioCLIP encoding.
     public let image: CGImage
+    /// Tight, lightly padded (`0.03` margin) top-left normalized bounding box for Loupe subject highlighting (`nil` for `"whole"` and `"center"`).
+    public let tightSubjectBox: NormalizedBoundingBox?
 
     /// Creates an extracted crop record.
     ///
@@ -19,10 +21,17 @@ public struct ExtractedSpeciesCrop: @unchecked Sendable {
     ///   source: Crop origin label.
     ///   normalizedRect: Top-left normalized crop bounds in `[0, 1]`.
     ///   image: Cropped `CGImage`.
-    public init(source: String, normalizedRect: CGRect, image: CGImage) {
+    ///   tightSubjectBox: Optional tight (`0.03` margin) normalized display bounding box around a detected subject.
+    public init(
+        source: String,
+        normalizedRect: CGRect,
+        image: CGImage,
+        tightSubjectBox: NormalizedBoundingBox? = nil
+    ) {
         self.source = source
         self.normalizedRect = normalizedRect
         self.image = image
+        self.tightSubjectBox = tightSubjectBox
     }
 }
 
@@ -149,8 +158,12 @@ public struct CombinedVisionSignalsAndCrops: @unchecked Sendable {
 public struct SpeciesCropExtractor: Sendable {
     /// Maximum number of foreground/saliency subject crops added alongside whole-image and center crops.
     public static let maxSubjectCrops: Int = 4
-    /// Relative expansion margin (`15%`) applied to detected foreground/salient bounding boxes.
+    /// Relative expansion margin (`15%`) applied to detected foreground/salient bounding boxes for `224 × 224` BioCLIP crops.
     public static let cropMarginFraction: CGFloat = 0.15
+    /// Tight relative expansion margin (`3%`) applied to raw detected subject boxes for Loupe display overlays.
+    public static let tightDisplayBoxMarginFraction: CGFloat = 0.03
+    /// Intersection-over-Union threshold (`0.70`) above which overlapping subject candidates are deduplicated.
+    public static let duplicateSubjectIoUThreshold: CGFloat = 0.70
     /// Maximum temporal window (`±2 hours`) for recovering missing GPS coordinates from neighbor assets.
     public static let neighborGPSWindowSeconds: TimeInterval = 7_200
 
@@ -242,6 +255,44 @@ public struct SpeciesCropExtractor: Sendable {
             return subject.image
         }
         return crops.first(where: { $0.source == "center" })?.image ?? cgImage
+    }
+
+    /// Detects a tight primary subject bounding box in `cgImage` using a single shared `VNImageRequestHandler`
+    /// pass running `[VNGenerateForegroundInstanceMaskRequest, VNGenerateObjectnessBasedSaliencyImageRequest]`
+    /// (with per-request fallback for headless/sandboxed environments).
+    ///
+    /// Prefers salient non-full-frame foreground instance masks covering `0.01 ... 0.92` of frame area
+    /// (lightly expanded by `0.03` margin), falls back to the best saliency box (`0.03` margin), or returns
+    /// a balanced centered fallback box `NormalizedBoundingBox(x: 0.20, y: 0.18, width: 0.60, height: 0.64)`
+    /// when Vision produces no sub-frame mask (e.g., synthetic/headless images).
+    ///
+    /// Args:
+    ///   cgImage: Input preview or full-resolution `CGImage`.
+    ///
+    /// Returns:
+    ///   Top-left normalized `[0, 1]` bounding box for the primary detected subject.
+    public func detectPrimarySubjectBoundingBox(in cgImage: CGImage) -> NormalizedBoundingBox? {
+        let foregroundRequest = VNGenerateForegroundInstanceMaskRequest()
+        let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+
+        do {
+            try handler.perform([foregroundRequest, saliencyRequest])
+        } catch {
+            if foregroundRequest.results == nil {
+                try? handler.perform([foregroundRequest])
+            }
+            if saliencyRequest.results == nil {
+                try? handler.perform([saliencyRequest])
+            }
+        }
+
+        let foregroundBoxes = Self.parseForegroundBoxes(from: foregroundRequest.results?.first, handler: handler)
+        let saliencyBoxes = Self.parseSaliencyBoxes(from: saliencyRequest.results?.first)
+        return Self.selectPrimarySubjectBoundingBox(
+            foregroundBoxes: foregroundBoxes,
+            saliencyBoxes: saliencyBoxes
+        )
     }
 
     /// Evaluates Apple Vision `VNClassifyImageRequest` to derive the domestic-dog gate
@@ -416,12 +467,14 @@ public struct SpeciesCropExtractor: Sendable {
     /// Args:
     ///   signals: Vision classification signals from `analyzeVisionSignals(in:)`.
     ///   location: Resolved location context (appends stale-GPS or recovered-GPS note if applicable).
+    ///   subjectBoundingBox: Optional primary tight subject bounding box attached only when `primary.isWildlife == true`.
     ///
     /// Returns:
     ///   Coarse `SpeciesPrediction` at `.classRank` or `.kingdom`.
     public static func makeTier0FallbackPrediction(
         signals: VisionWildlifeSignals,
-        location: ResolvedSpeciesLocation
+        location: ResolvedSpeciesLocation,
+        subjectBoundingBox: NormalizedBoundingBox? = nil
     ) -> SpeciesPrediction {
         struct CoarseBucket {
             let commonName: String
@@ -573,7 +626,8 @@ public struct SpeciesCropExtractor: Sendable {
             hasOverconfidenceWarning: false,
             isOutOfRangeOrCaptiveWarning: false,
             diagnosticNote: notes.joined(separator: " "),
-            isOnlineVerified: false
+            isOnlineVerified: false,
+            subjectBoundingBox: primary.isWildlife ? subjectBoundingBox : nil
         )
     }
 
@@ -611,40 +665,80 @@ public struct SpeciesCropExtractor: Sendable {
             ExtractedSpeciesCrop(
                 source: "whole",
                 normalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
-                image: cgImage
+                image: cgImage,
+                tightSubjectBox: nil
             )
         )
 
         // 2. Center square crop.
         let centerRect = centerSquareNormalizedRect(width: cgImage.width, height: cgImage.height)
         if let centerImg = cropImage(cgImage, normalizedTopLeftRect: centerRect) {
-            crops.append(ExtractedSpeciesCrop(source: "center", normalizedRect: centerRect, image: centerImg))
+            crops.append(
+                ExtractedSpeciesCrop(
+                    source: "center",
+                    normalizedRect: centerRect,
+                    image: centerImg,
+                    tightSubjectBox: nil
+                )
+            )
         }
 
-        // 3. Up to 4 subject crops from foreground instance masks + objectness saliency (margin = 0.15).
-        var subjectRects: [(source: String, rect: CGRect)] = []
+        // 3. Up to 4 subject crops from foreground instance masks (first) + objectness saliency (margin = 0.15),
+        // deduplicated with IoU > 0.70 so overlapping foreground/saliency detections are not encoded twice on ANE.
+        // Each subject crop also preserves a tight 0.03-padded display bounding box for Loupe overlays.
+        struct SubjectCandidate {
+            let source: String
+            let rawRect: CGRect
+            let expandedRect: CGRect
+            let tightBox: NormalizedBoundingBox
+        }
+
+        var subjectCandidates: [SubjectCandidate] = []
+
+        func consider(_ rawBox: CGRect, source: String) {
+            guard subjectCandidates.count < maxSubjectCrops else { return }
+            let expanded = expandNormalizedRect(rawBox, margin: cropMarginFraction)
+            guard isDistinctSubjectRect(
+                expanded,
+                rawCandidate: rawBox,
+                existingExpanded: subjectCandidates.map(\.expandedRect),
+                existingRaw: subjectCandidates.map(\.rawRect)
+            ) else {
+                return
+            }
+            let tightRect = expandNormalizedRect(rawBox, margin: tightDisplayBoxMarginFraction)
+            subjectCandidates.append(
+                SubjectCandidate(
+                    source: source,
+                    rawRect: rawBox,
+                    expandedRect: expanded,
+                    tightBox: NormalizedBoundingBox(tightRect)
+                )
+            )
+        }
 
         for box in foregroundBoxes {
-            let expanded = expandNormalizedRect(box, margin: cropMarginFraction)
-            if isDistinctSubjectRect(expanded, existing: subjectRects.map(\.rect)) {
-                subjectRects.append(("foreground", expanded))
-            }
-            if subjectRects.count >= maxSubjectCrops { break }
+            consider(box, source: "foreground")
+            if subjectCandidates.count >= maxSubjectCrops { break }
         }
 
-        if subjectRects.count < maxSubjectCrops {
+        if subjectCandidates.count < maxSubjectCrops {
             for box in saliencyBoxes {
-                let expanded = expandNormalizedRect(box, margin: cropMarginFraction)
-                if isDistinctSubjectRect(expanded, existing: subjectRects.map(\.rect)) {
-                    subjectRects.append(("saliency", expanded))
-                }
-                if subjectRects.count >= maxSubjectCrops { break }
+                consider(box, source: "saliency")
+                if subjectCandidates.count >= maxSubjectCrops { break }
             }
         }
 
-        for entry in subjectRects.prefix(maxSubjectCrops) {
-            if let cropped = cropImage(cgImage, normalizedTopLeftRect: entry.rect) {
-                crops.append(ExtractedSpeciesCrop(source: entry.source, normalizedRect: entry.rect, image: cropped))
+        for entry in subjectCandidates.prefix(maxSubjectCrops) {
+            if let cropped = cropImage(cgImage, normalizedTopLeftRect: entry.expandedRect) {
+                crops.append(
+                    ExtractedSpeciesCrop(
+                        source: entry.source,
+                        normalizedRect: entry.expandedRect,
+                        image: cropped,
+                        tightSubjectBox: entry.tightBox
+                    )
+                )
             }
         }
 
@@ -786,17 +880,68 @@ public struct SpeciesCropExtractor: Sendable {
         return CGRect(x: x0, y: y0, width: max(0.01, x1 - x0), height: max(0.01, y1 - y0))
     }
 
-    private static func isDistinctSubjectRect(_ candidate: CGRect, existing: [CGRect]) -> Bool {
+    private static func selectPrimarySubjectBoundingBox(
+        foregroundBoxes: [CGRect],
+        saliencyBoxes: [CGRect]
+    ) -> NormalizedBoundingBox {
+        let validForeground = foregroundBoxes.filter { box in
+            let area = box.width * box.height
+            return area >= 0.01 && area <= 0.92
+        }
+        let validSaliency = saliencyBoxes.filter { box in
+            let area = box.width * box.height
+            return area >= 0.01 && area <= 0.92
+        }
+
+        if !validForeground.isEmpty {
+            let chosen: CGRect
+            if !validSaliency.isEmpty {
+                var bestBox = validForeground[0]
+                var bestOverlap: CGFloat = -1
+                for fg in validForeground {
+                    let maxOverlap = validSaliency
+                        .map { intersectionOverUnion(fg, $0) }
+                        .max() ?? 0
+                    if maxOverlap > bestOverlap {
+                        bestOverlap = maxOverlap
+                        bestBox = fg
+                    }
+                }
+                chosen = bestOverlap > 0.0 ? bestBox : validForeground[0]
+            } else {
+                chosen = validForeground[0]
+            }
+            return NormalizedBoundingBox(expandNormalizedRect(chosen, margin: tightDisplayBoxMarginFraction))
+        }
+
+        if let bestSaliency = validSaliency.first {
+            return NormalizedBoundingBox(expandNormalizedRect(bestSaliency, margin: tightDisplayBoxMarginFraction))
+        }
+
+        return NormalizedBoundingBox(x: 0.20, y: 0.18, width: 0.60, height: 0.64)
+    }
+
+    private static func intersectionOverUnion(_ a: CGRect, _ b: CGRect) -> CGFloat {
+        let intersection = a.intersection(b)
+        guard !intersection.isNull else { return 0 }
+        let interArea = intersection.width * intersection.height
+        let unionArea = a.width * a.height + b.width * b.height - interArea
+        guard unionArea > 0 else { return 0 }
+        return interArea / unionArea
+    }
+
+    private static func isDistinctSubjectRect(
+        _ candidate: CGRect,
+        rawCandidate: CGRect,
+        existingExpanded: [CGRect],
+        existingRaw: [CGRect]
+    ) -> Bool {
         // Ignore nearly full-frame boxes that duplicate the whole image.
         guard candidate.width * candidate.height <= 0.92 else { return false }
-        for other in existing {
-            let intersection = candidate.intersection(other)
-            if !intersection.isNull {
-                let interArea = intersection.width * intersection.height
-                let unionArea = candidate.width * candidate.height + other.width * other.height - interArea
-                if unionArea > 0, (interArea / unionArea) > 0.75 {
-                    return false
-                }
+        for (expandedOther, rawOther) in zip(existingExpanded, existingRaw) {
+            if intersectionOverUnion(candidate, expandedOther) > duplicateSubjectIoUThreshold
+                || intersectionOverUnion(rawCandidate, rawOther) > duplicateSubjectIoUThreshold {
+                return false
             }
         }
         return true
