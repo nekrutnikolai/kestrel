@@ -239,11 +239,10 @@ final class ExportPicksController {
     /// Returns:
     ///   Array of merged master items ready for export.
     func collectMergedMasters(from state: KestrelAppState) -> [MergedMasterExportItem] {
-        let groupsByID = Dictionary(uniqueKeysWithValues: state.groups.map { ($0.id, $0) })
         var items: [MergedMasterExportItem] = []
 
         for (groupID, result) in state.focusStackResults {
-            guard let group = groupsByID[groupID] else { continue }
+            guard let group = state.group(forID: groupID) else { continue }
             let refAsset = state.asset(forID: group.primaryAssetID)
             let baseName = refAsset.map { ($0.filename as NSString).deletingPathExtension } ?? groupID
             var keywords = ["Kestrel", "Focus Stack"]
@@ -260,7 +259,7 @@ final class ExportPicksController {
         }
 
         for (groupID, result) in state.panoramaResults {
-            guard let group = groupsByID[groupID] else { continue }
+            guard let group = state.group(forID: groupID) else { continue }
             let refAsset = state.asset(forID: group.primaryAssetID)
             let baseName = refAsset.map { ($0.filename as NSString).deletingPathExtension } ?? groupID
             var keywords = ["Kestrel", "Panorama"]
@@ -346,8 +345,6 @@ final class ExportPicksController {
         exportProgress = 0.0
         exportErrorMessage = nil
         lastExportResult = nil
-        state.activeOperationLabel = "Exporting Picks"
-        state.activeOperationProgress = 0.0
 
         let exporter = state.services.exporter
         exportTask?.cancel()
@@ -357,25 +354,18 @@ final class ExportPicksController {
                 let result = try await exporter.export(request) { progress in
                     Task { @MainActor in
                         self.exportProgress = progress
-                        state.activeOperationProgress = progress
                     }
                 }
                 try Task.checkCancellation()
                 self.isExporting = false
                 self.exportProgress = 1.0
                 self.lastExportResult = result
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
                 state.showTransientHUD("Exported to \(result.destinationSummary)")
             } catch is CancellationError {
                 self.isExporting = false
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
             } catch {
                 self.isExporting = false
                 self.exportErrorMessage = error.localizedDescription
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
             }
         }
     }
@@ -385,11 +375,10 @@ final class ExportPicksController {
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     func cancelExport(state: KestrelAppState) {
+        _ = state
         exportTask?.cancel()
         exportTask = nil
         isExporting = false
-        state.activeOperationLabel = nil
-        state.activeOperationProgress = nil
     }
 }
 
@@ -416,12 +405,12 @@ public struct ExportPicksPopoverView: View {
     }
 
     public var body: some View {
-        let pickedCount = state.assets.reduce(into: 0) { count, asset in
-            if asset.pickState == .picked { count += 1 }
+        let pickedCount = state.pickedAssetCount
+        let masterCount = state.focusStackResults.keys.reduce(into: 0) { count, groupID in
+            if state.group(forID: groupID) != nil { count += 1 }
+        } + state.panoramaResults.keys.reduce(into: 0) { count, groupID in
+            if state.group(forID: groupID) != nil { count += 1 }
         }
-        let activeGroupIDs = Set(state.groups.map(\.id))
-        let masterCount = state.focusStackResults.keys.filter { activeGroupIDs.contains($0) }.count
-            + state.panoramaResults.keys.filter { activeGroupIDs.contains($0) }.count
         let totalCount = pickedCount + masterCount
         let canExport = totalCount > 0
             && !controller.isExporting

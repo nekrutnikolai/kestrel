@@ -236,7 +236,7 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             let queue: MTLCommandQueue?
             if let ctx = metalContext {
                 device = ctx.device
-                queue = ctx.commandQueue
+                queue = ctx.decodeCommandQueue
             } else {
                 let sysDevice = MTLCreateSystemDefaultDevice()
                 device = sysDevice

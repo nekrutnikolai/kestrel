@@ -23,10 +23,10 @@ public struct GroupingConfiguration: Hashable, Sendable {
     /// Maximum normalized translation magnitude (`hypot(dx, dy)`) for consecutive focus-bracket frames.
     public var focusBracketMaxTranslation: Double
 
-    /// Minimum normalized tile-sharpness L1 distribution shift to classify a 3+ frame stationary run as `.focusBracket`.
+    /// Minimum normalized tile-sharpness L1 distribution shift to classify a 3+ frame locked-frame run as `.focusBracket`.
     public var focusShiftMinDistributionDelta: Double
 
-    /// Minimum normalized tile-sharpness L1 distribution shift to classify a 2-frame stationary pair as `.focusBracket`.
+    /// Minimum normalized tile-sharpness L1 distribution shift for strong focus-plane sweeps.
     public var strongFocusShiftMinDistributionDelta: Double
 
     /// Minimum normalized translation magnitude (`hypot(dx, dy)`) between consecutive panorama frames.
@@ -62,10 +62,10 @@ public struct GroupingConfiguration: Hashable, Sendable {
     ///   maxEpisodeGapSeconds: Maximum seconds between frames in a methodical tripod/pano episode (default `15.0`).
     ///   focalLengthToleranceMM: Allowed focal-length drift in millimeters (default `2.0`).
     ///   tileGridSize: Tile grid resolution per axis for focus-shift detection, clamped to `8...16` (default `8`).
-    ///   focusBracketMaxFeatureDistance: Max FeaturePrint distance for focus brackets (default `0.60`).
-    ///   focusBracketMaxTranslation: Max normalized frame translation for focus brackets (default `0.04`).
-    ///   focusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for 3+ frame brackets (default `0.12`).
-    ///   strongFocusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for 2-frame brackets (default `0.24`).
+    ///   focusBracketMaxFeatureDistance: Max FeaturePrint distance for focus brackets (default `0.38`).
+    ///   focusBracketMaxTranslation: Max normalized frame translation for focus brackets (default `0.015`).
+    ///   focusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for 3+ frame brackets (default `0.34`).
+    ///   strongFocusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for strong focus shifts (default `0.52`).
     ///   panoramaMinTranslation: Min normalized shift per panorama step (default `0.12`).
     ///   panoramaMaxTranslation: Max normalized shift per panorama step (default `0.78`).
     ///   panoramaMinDirectionCosine: Min direction vector cosine between consecutive panorama steps (default `0.75`).
@@ -79,10 +79,10 @@ public struct GroupingConfiguration: Hashable, Sendable {
         maxEpisodeGapSeconds: TimeInterval = 15.0,
         focalLengthToleranceMM: Double = 2.0,
         tileGridSize: Int = 8,
-        focusBracketMaxFeatureDistance: Double = 0.60,
-        focusBracketMaxTranslation: Double = 0.04,
-        focusShiftMinDistributionDelta: Double = 0.12,
-        strongFocusShiftMinDistributionDelta: Double = 0.24,
+        focusBracketMaxFeatureDistance: Double = 0.38,
+        focusBracketMaxTranslation: Double = 0.015,
+        focusShiftMinDistributionDelta: Double = 0.34,
+        strongFocusShiftMinDistributionDelta: Double = 0.52,
         panoramaMinTranslation: Double = 0.12,
         panoramaMaxTranslation: Double = 0.78,
         panoramaMinDirectionCosine: Double = 0.75,

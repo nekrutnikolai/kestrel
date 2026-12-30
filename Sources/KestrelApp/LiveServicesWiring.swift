@@ -8,11 +8,16 @@ import KestrelPhotos
 import KestrelUI
 import Metal
 import SwiftUI
+import os
 import simd
 
 /// Composition-root factory wiring all live Apple Silicon Metal, Vision/BioCLIP Core ML,
 /// WAL SQLite, and PhotoKit engines into `KestrelCore`'s decoupled service contracts.
 enum LiveServicesFactory {
+    /// Asynchronously constructs all live Apple Silicon backend services and the Metal viewport provider off `@MainActor`.
+    ///
+    /// Returns:
+    ///   Tuple `(services, viewport)` containing the wired `KestrelServices` container and active `ViewportSurfaceProvider`.
     static func buildAsync() async -> (services: KestrelServices, viewport: any ViewportSurfaceProvider) {
         let metalContext = try? await MetalContext.createAsync()
         let photosService = PhotosLibraryService()
@@ -42,7 +47,11 @@ enum LiveServicesFactory {
                 }
                 return try await rawDecoder.decodePreview(from: url, maxPixelSize: targetMax)
             case let .photoLibrary(localID):
-                let payload = try await photosService.loadOriginalPayload(localIdentifier: localID)
+                // Computational Focus Stacking & Panorama Stitching always pull unadjusted original RAWs.
+                let payload = try await photosService.loadOriginalPayload(
+                    localIdentifier: localID,
+                    preferRenderedEdits: false
+                )
                 defer {
                     if case let .rawFile(tempURL, _, _, _) = payload {
                         try? FileManager.default.removeItem(at: tempURL)
@@ -246,6 +255,22 @@ struct LiveMetalViewportProvider: ViewportSurfaceProvider {
         self.metalContext = metalContext
     }
 
+    /// Creates the permanent 120 Hz Metal viewport surface (with transient `CGImage` fallback when no GPU texture is bound).
+    ///
+    /// Args:
+    ///   frame: Optional decoded `RenderedFrame` wrapping a Unified-Memory or private Display P3 `MTLTexture`.
+    ///   fallbackImage: Optional `CGImage` fallback displayed only when `frame` does not hold an `MTLTexture`.
+    ///   zoomScale: Two-way binding controlling viewport magnification (`1.0` = aspect-fit).
+    ///   panOffset: Two-way binding controlling normalized NDC pan translation.
+    ///   drawableSize: Two-way binding reporting physical backing-pixel dimensions of the `MTKView`.
+    ///   exposureEV: Linear exposure compensation in EV stops.
+    ///   focusPeaking: Whether high-frequency Sobel focus-peaking highlights are enabled.
+    ///   accessibilityDescription: VoiceOver accessibility description for the active photo.
+    ///   onDoubleClick: Callback invoked on double-click to toggle `1:1` actual-size zoom.
+    ///   onHighZoomRequested: Callback invoked when magnification crosses the `1:1` full-sensor promotion threshold.
+    ///
+    /// Returns:
+    ///   Type-erased SwiftUI `AnyView` hosting `MetalImageViewport`.
     func makeViewport(
         frame: RenderedFrame?,
         fallbackImage: CGImage?,
@@ -351,6 +376,19 @@ struct LivePhotoSourceAdapter: PhotoSourceService {
         }
     }
 
+    func updatePreheatWindow(focused: [PhotoAsset], targetPixelSize: Int) {
+        let localIDs = focused.compactMap(\.photoLibraryIdentifier)
+        photosService.updatePreheatWindow(
+            localIdentifiers: localIDs,
+            targetPixelSize: targetPixelSize
+        )
+    }
+
+    /// Releases transient PhotoKit `PHAsset` proxies, active preheat windows, and APFS RAW ring-buffer files.
+    func clearSourceCaches() {
+        photosService.clearCaches()
+    }
+
     private func mapAccess(_ s: PhotosAccessState) -> LibraryAccessState {
         switch s {
         case .notDetermined: return .notDetermined
@@ -368,7 +406,23 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
     let rawDecoder: AppleRAWDecoder
     let photosService: PhotosLibraryService
     let textureCache: TextureCache
+    private let prefetchTasks = OSAllocatedUnfairLock<[String: Task<Void, Never>]>(initialState: [:])
+    private let inFlightScrubTasks = OSAllocatedUnfairLock<[String: Task<RenderedFrame, Error>]>(initialState: [:])
+    private let inFlightDecodeTasks = OSAllocatedUnfairLock<
+        [String: Task<(frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?), Error>]
+    >(initialState: [:])
+    private let inFlightScrubNetworkFlags = OSAllocatedUnfairLock<[Task<RenderedFrame, Error>: Bool]>(initialState: [:])
+    private let inFlightScrubWaiterCounts = OSAllocatedUnfairLock<[Task<RenderedFrame, Error>: Int]>(initialState: [:])
+    private let inFlightDecodeWaiterCounts = OSAllocatedUnfairLock<
+        [Task<(frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?), Error>: Int]
+    >(initialState: [:])
 
+    /// Creates a live Metal-backed image rendering and directional neighbor prefetch adapter.
+    ///
+    /// Args:
+    ///   metalContext: Optional shared Apple Silicon `MetalContext` (`nil` falls back to CoreGraphics).
+    ///   rawDecoder: Native `AppleRAWDecoder` for embedded RAW JPEG previews and 16-bit `CIRAWFilter` GPU demosaicing.
+    ///   photosService: `PhotosLibraryService` for PhotoKit thumbnails and original RAW streaming.
     init(metalContext: MetalContext?, rawDecoder: AppleRAWDecoder, photosService: PhotosLibraryService) {
         self.metalContext = metalContext
         self.rawDecoder = rawDecoder
@@ -380,34 +434,395 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
     }
 
+    deinit {
+        cancelAllInFlightWork()
+    }
+
     func isHardwareAccelerated() -> Bool {
         metalContext != nil
     }
 
-    func uploadPreview(_ cgImage: CGImage) async throws -> RenderedFrame {
-        if let metalContext {
-            let tex = try await rawDecoder.upload(cgImage: cgImage, metalContext: metalContext)
-            return RenderedFrame(backendObject: tex.texture, previewCGImage: cgImage, pixelWidth: tex.width, pixelHeight: tex.height, isFullSensor: false)
+    /// Synchronously probes `TextureCache` in `< 20 µs` across `#full`, `#4k`, and `#scrub` tiers.
+    ///
+    /// Args:
+    ///   asset: Target `PhotoAsset` to look up.
+    ///   minimumTier: Lowest acceptable `FrameQualityTier` for the caller.
+    ///
+    /// Returns:
+    ///   Highest-tier cached `RenderedFrame` satisfying `tier >= minimumTier`, or `nil` on cache miss.
+    func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame? {
+        guard metalContext != nil else { return nil }
+
+        let candidates: [(key: String, tier: FrameQualityTier)] = [
+            ("\(asset.id)#full", .fullSensor),
+            ("\(asset.id)#4k", .working4K),
+            ("\(asset.id)#scrub", .fastScrub)
+        ]
+
+        for candidate in candidates where candidate.tier >= minimumTier {
+            if let hit = textureCache.texture(for: candidate.key) {
+                return RenderedFrame(
+                    backendObject: hit.texture,
+                    pixelWidth: hit.width,
+                    pixelHeight: hit.height,
+                    isFullSensor: candidate.tier == .fullSensor,
+                    tier: candidate.tier
+                )
+            }
         }
-        return RenderedFrame(backendObject: cgImage, previewCGImage: cgImage, pixelWidth: cgImage.width, pixelHeight: cgImage.height, isFullSensor: false)
+        return nil
     }
 
+    /// Uploads a Tier 1 `CGImage` preview into a Display P3 `.bgra8Unorm` Unified-Memory `MTLTexture`.
+    ///
+    /// Args:
+    ///   cgImage: Preview `CGImage` to upload.
+    ///
+    /// Returns:
+    ///   `RenderedFrame` tagged with `tier: .thumbnail`.
+    ///
+    /// Throws:
+    ///   `RAWDecodeError` if fallback GPU upload fails.
+    func uploadPreview(_ cgImage: CGImage) async throws -> RenderedFrame {
+        if let metalContext {
+            if let fastTex = try? rawDecoder.uploadFastPreview(cgImage: cgImage, metalContext: metalContext) {
+                return RenderedFrame(
+                    backendObject: fastTex.texture,
+                    previewCGImage: cgImage,
+                    pixelWidth: fastTex.width,
+                    pixelHeight: fastTex.height,
+                    isFullSensor: false,
+                    tier: .thumbnail
+                )
+            }
+            let tex = try await rawDecoder.upload(cgImage: cgImage, metalContext: metalContext)
+            return RenderedFrame(
+                backendObject: tex.texture,
+                previewCGImage: cgImage,
+                pixelWidth: tex.width,
+                pixelHeight: tex.height,
+                isFullSensor: false,
+                tier: .thumbnail
+            )
+        }
+        return RenderedFrame(
+            backendObject: cgImage,
+            previewCGImage: cgImage,
+            pixelWidth: cgImage.width,
+            pixelHeight: cgImage.height,
+            isFullSensor: false,
+            tier: .thumbnail
+        )
+    }
+
+    /// Decodes a fast (`< 8 ms`) Tier 1.5 embedded RAW JPEG or preheated PhotoKit preview into a
+    /// Display P3 `.bgra8Unorm` Unified-Memory `MTLTexture` cached under `"\(asset.id)#scrub"`.
+    ///
+    /// Args:
+    ///   asset: Target `PhotoAsset` to decode for instant arrow-key scrubbing.
+    ///   maxPixelSize: Bounding longest-edge pixel resolution (typically `1600–2048 px`).
+    ///
+    /// Returns:
+    ///   Cached or newly uploaded `RenderedFrame` at `tier: .fastScrub` (or higher if already cached).
+    ///
+    /// Throws:
+    ///   `RAWDecodeError`, `PhotosServiceError`, or `CancellationError`.
+    func decodeScrubPreviewFrame(for asset: PhotoAsset, maxPixelSize: Int) async throws -> RenderedFrame {
+        try await decodeScrubPreviewFrame(
+            for: asset,
+            maxPixelSize: maxPixelSize,
+            allowNetworkAccess: true
+        )
+    }
+
+    /// Decodes or coalesces an in-flight `#scrub` preview frame, allowing interactive Loupe callers
+    /// to fetch from iCloud (`allowNetworkAccess: true`) while keeping background neighbor prefetch
+    /// strictly local (`allowNetworkAccess: false`).
+    ///
+    /// Args:
+    ///   asset: Target `PhotoAsset` to decode.
+    ///   maxPixelSize: Bounding longest-edge pixel resolution.
+    ///   allowNetworkAccess: Whether PhotoKit may fetch missing thumbnails from iCloud over the network.
+    ///
+    /// Returns:
+    ///   Cached or newly uploaded `RenderedFrame` at `tier: .fastScrub` (or higher if already cached).
+    ///
+    /// Throws:
+    ///   `RAWDecodeError`, `PhotosServiceError`, or `CancellationError`.
+    func decodeScrubPreviewFrame(
+        for asset: PhotoAsset,
+        maxPixelSize: Int,
+        allowNetworkAccess: Bool
+    ) async throws -> RenderedFrame {
+        if let hit = cachedFrame(for: asset, minimumTier: .fastScrub) {
+            return hit
+        }
+
+        try Task.checkCancellation()
+        let targetMax = max(256, maxPixelSize)
+        let scrubKey = "\(asset.id)#scrub"
+
+        let (task, joinedLocalOnlyTask): (Task<RenderedFrame, Error>, Bool) = inFlightScrubTasks.withLock { tasks in
+            if let existing = tasks[scrubKey], !existing.isCancelled {
+                let existingAllowsNetwork = inFlightScrubNetworkFlags.withLock { $0[existing] ?? true }
+                inFlightScrubWaiterCounts.withLock { $0[existing, default: 0] += 1 }
+                return (existing, allowNetworkAccess && !existingAllowsNetwork)
+            }
+            let created = Task<RenderedFrame, Error> { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.performScrubPreviewDecode(
+                    for: asset,
+                    targetMax: targetMax,
+                    allowNetworkAccess: allowNetworkAccess
+                )
+            }
+            tasks[scrubKey] = created
+            inFlightScrubNetworkFlags.withLock { $0[created] = allowNetworkAccess }
+            inFlightScrubWaiterCounts.withLock { $0[created] = 1 }
+            return (created, false)
+        }
+
+        let didRelease = OSAllocatedUnfairLock(initialState: false)
+        let releaseWaiter: @Sendable (Bool) -> Void = { [weak self] cancelIfLast in
+            let claimed = didRelease.withLock { released -> Bool in
+                if released { return false }
+                released = true
+                return true
+            }
+            guard claimed, let self else { return }
+            let shouldCancel = self.inFlightScrubTasks.withLock { tasks -> Bool in
+                let remaining = self.inFlightScrubWaiterCounts.withLock { counts -> Int in
+                    let next = (counts[task] ?? 1) - 1
+                    if next <= 0 {
+                        counts.removeValue(forKey: task)
+                        return 0
+                    }
+                    counts[task] = next
+                    return next
+                }
+                if remaining == 0 {
+                    if tasks[scrubKey] == task {
+                        tasks.removeValue(forKey: scrubKey)
+                    }
+                    _ = self.inFlightScrubNetworkFlags.withLock { $0.removeValue(forKey: task) }
+                    return cancelIfLast
+                }
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        do {
+            let frame = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                releaseWaiter(true)
+            }
+            releaseWaiter(false)
+            return frame
+        } catch is CancellationError {
+            releaseWaiter(false)
+            throw CancellationError()
+        } catch {
+            releaseWaiter(false)
+            // If an interactive caller (`allowNetworkAccess: true`) joined a local-only prefetch task
+            // that failed due to an uncached iCloud thumbnail, retry immediately with network access permitted.
+            if joinedLocalOnlyTask, !Task.isCancelled {
+                return try await performScrubPreviewDecode(
+                    for: asset,
+                    targetMax: targetMax,
+                    allowNetworkAccess: true
+                )
+            }
+            throw error
+        }
+    }
+
+    private func performScrubPreviewDecode(
+        for asset: PhotoAsset,
+        targetMax: Int,
+        allowNetworkAccess: Bool
+    ) async throws -> RenderedFrame {
+        if let hit = cachedFrame(for: asset, minimumTier: .fastScrub) {
+            return hit
+        }
+        try Task.checkCancellation()
+
+        switch asset.origin {
+        case let .localFile(url):
+            if let metalContext {
+                let tex = try await rawDecoder.decodeFastScrubTexture(
+                    from: url,
+                    maxPixelSize: targetMax,
+                    metalContext: metalContext
+                )
+                textureCache.insert(tex, for: "\(asset.id)#scrub")
+                return RenderedFrame(
+                    backendObject: tex.texture,
+                    pixelWidth: tex.width,
+                    pixelHeight: tex.height,
+                    isFullSensor: false,
+                    tier: .fastScrub
+                )
+            }
+            let cgImage = try await rawDecoder.decodePreview(from: url, maxPixelSize: targetMax)
+            return RenderedFrame(
+                backendObject: cgImage,
+                previewCGImage: cgImage,
+                pixelWidth: cgImage.width,
+                pixelHeight: cgImage.height,
+                isFullSensor: false,
+                tier: .fastScrub
+            )
+
+        case let .photoLibrary(localID):
+            // Use `fastFormat: true` with `min(targetMax, 1600)` so `PhotosLibraryService.loadThumbnail`
+            // delivers sub-8 ms `.opportunistic` (`>= 768 px` degraded or `1600 px` preheated hit) frames.
+            let photoTarget = min(targetMax, 1600)
+            let cgImage = try await photosService.loadThumbnail(
+                localIdentifier: localID,
+                targetSize: CGSize(width: photoTarget, height: photoTarget),
+                fastFormat: true,
+                allowNetworkAccess: allowNetworkAccess
+            )
+            try Task.checkCancellation()
+            if let metalContext {
+                let tex: SendableTexture
+                if let zeroCopy = try? await Task.detached(priority: .userInitiated, operation: { [rawDecoder] in
+                    try rawDecoder.uploadFastPreview(cgImage: cgImage, metalContext: metalContext)
+                }).value {
+                    tex = zeroCopy
+                } else {
+                    tex = try await rawDecoder.upload(cgImage: cgImage, metalContext: metalContext)
+                }
+                textureCache.insert(tex, for: "\(asset.id)#scrub")
+                return RenderedFrame(
+                    backendObject: tex.texture,
+                    pixelWidth: tex.width,
+                    pixelHeight: tex.height,
+                    isFullSensor: false,
+                    tier: .fastScrub
+                )
+            }
+            return RenderedFrame(
+                backendObject: cgImage,
+                previewCGImage: cgImage,
+                pixelWidth: cgImage.width,
+                pixelHeight: cgImage.height,
+                isFullSensor: false,
+                tier: .fastScrub
+            )
+        }
+    }
+
+    /// Demosaics or decodes Tier 2 working 4K (`.working4K`) or native 1:1 sensor (`.fullSensor`) frames,
+    /// coalescing concurrent requests for the same `(asset.id, fullSensor)` tier so interactive Loupe loads
+    /// join an already-running `prefetchNeighbors` RAW demosaic instead of spawning a duplicate GPU render.
+    ///
+    /// Args:
+    ///   asset: Target `PhotoAsset` to decode.
+    ///   fullSensor: When `true`, decodes full `1:1` native sensor pixels; otherwise caps at `4096 px`.
+    ///   onDownloadProgress: Optional progress callback for iCloud PhotoKit transfers.
+    ///
+    /// Returns:
+    ///   Tuple of decoded `RenderedFrame` (tagged `.fullSensor` or `.working4K`) plus any hydrated PhotoKit EXIF/filename.
+    ///
+    /// Throws:
+    ///   `RAWDecodeError`, `PhotosServiceError`, or `CancellationError`.
     func decodeFrame(
         for asset: PhotoAsset,
         fullSensor: Bool,
         onDownloadProgress: (@Sendable (Double) -> Void)?
     ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
+        let resolvedTier: FrameQualityTier = fullSensor ? .fullSensor : .working4K
         let cacheKey = fullSensor ? "\(asset.id)#full" : "\(asset.id)#4k"
+
+        if let hit = cachedFrame(for: asset, minimumTier: resolvedTier) {
+            return (hit, nil, nil)
+        }
+
+        try Task.checkCancellation()
+
+        typealias DecodeOutput = (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?)
+
+        let task: Task<DecodeOutput, Error> = inFlightDecodeTasks.withLock { tasks in
+            if let existing = tasks[cacheKey], !existing.isCancelled {
+                inFlightDecodeWaiterCounts.withLock { $0[existing, default: 0] += 1 }
+                return existing
+            }
+            let created = Task<DecodeOutput, Error> { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.performFullDecodeFrame(
+                    for: asset,
+                    fullSensor: fullSensor,
+                    resolvedTier: resolvedTier,
+                    cacheKey: cacheKey,
+                    onDownloadProgress: onDownloadProgress
+                )
+            }
+            tasks[cacheKey] = created
+            inFlightDecodeWaiterCounts.withLock { $0[created] = 1 }
+            return created
+        }
+
+        let didRelease = OSAllocatedUnfairLock(initialState: false)
+        let releaseWaiter: @Sendable (Bool) -> Void = { [weak self] cancelIfLast in
+            let claimed = didRelease.withLock { released -> Bool in
+                if released { return false }
+                released = true
+                return true
+            }
+            guard claimed, let self else { return }
+            let shouldCancel = self.inFlightDecodeTasks.withLock { tasks -> Bool in
+                let remaining = self.inFlightDecodeWaiterCounts.withLock { counts -> Int in
+                    let next = (counts[task] ?? 1) - 1
+                    if next <= 0 {
+                        counts.removeValue(forKey: task)
+                        return 0
+                    }
+                    counts[task] = next
+                    return next
+                }
+                if remaining == 0 {
+                    if tasks[cacheKey] == task {
+                        tasks.removeValue(forKey: cacheKey)
+                    }
+                    return cancelIfLast
+                }
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        do {
+            let output = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                releaseWaiter(true)
+            }
+            releaseWaiter(false)
+            return output
+        } catch {
+            releaseWaiter(false)
+            throw error
+        }
+    }
+
+    private func performFullDecodeFrame(
+        for asset: PhotoAsset,
+        fullSensor: Bool,
+        resolvedTier: FrameQualityTier,
+        cacheKey: String,
+        onDownloadProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
         let maxDim: Int? = fullSensor ? nil : 4096
 
-        if metalContext != nil, let cached = textureCache.texture(for: cacheKey) {
-            let frame = RenderedFrame(
-                backendObject: cached.texture,
-                pixelWidth: cached.width,
-                pixelHeight: cached.height,
-                isFullSensor: fullSensor
-            )
-            return (frame, nil, nil)
+        if let hit = cachedFrame(for: asset, minimumTier: resolvedTier) {
+            return (hit, nil, nil)
         }
 
         switch asset.origin {
@@ -415,14 +830,34 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
             if let metalContext {
                 let tex = try await rawDecoder.decodeGPU(from: url, maxDimension: maxDim, metalContext: metalContext)
                 textureCache.insert(tex, for: cacheKey)
-                return (RenderedFrame(backendObject: tex.texture, pixelWidth: tex.width, pixelHeight: tex.height, isFullSensor: fullSensor), nil, nil)
+                let frame = RenderedFrame(
+                    backendObject: tex.texture,
+                    pixelWidth: tex.width,
+                    pixelHeight: tex.height,
+                    isFullSensor: fullSensor,
+                    tier: resolvedTier
+                )
+                return (frame, nil, nil)
             } else {
                 let cg = try await rawDecoder.decodePreview(from: url, maxPixelSize: maxDim ?? 4096)
-                return (RenderedFrame(backendObject: cg, previewCGImage: cg, pixelWidth: cg.width, pixelHeight: cg.height, isFullSensor: fullSensor), nil, nil)
+                let frame = RenderedFrame(
+                    backendObject: cg,
+                    previewCGImage: cg,
+                    pixelWidth: cg.width,
+                    pixelHeight: cg.height,
+                    isFullSensor: fullSensor,
+                    tier: resolvedTier
+                )
+                return (frame, nil, nil)
             }
 
         case let .photoLibrary(localID):
-            let payload = try await photosService.loadOriginalPayload(localIdentifier: localID, onProgress: onDownloadProgress)
+            // Loupe browsing honors Apple Photos user edits (`preferRenderedEdits: true`) when present.
+            let payload = try await photosService.loadOriginalPayload(
+                localIdentifier: localID,
+                preferRenderedEdits: true,
+                onProgress: onDownloadProgress
+            )
             defer {
                 if case let .rawFile(tempURL, _, _, _) = payload {
                     try? FileManager.default.removeItem(at: tempURL)
@@ -445,7 +880,13 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                     )
                 }
                 textureCache.insert(tex, for: cacheKey)
-                let frame = RenderedFrame(backendObject: tex.texture, pixelWidth: tex.width, pixelHeight: tex.height, isFullSensor: fullSensor)
+                let frame = RenderedFrame(
+                    backendObject: tex.texture,
+                    pixelWidth: tex.width,
+                    pixelHeight: tex.height,
+                    isFullSensor: fullSensor,
+                    tier: resolvedTier
+                )
                 return (frame, payload.metadata, payload.filename)
             } else {
                 let cg: CGImage
@@ -455,13 +896,144 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                 case let .imageData(data, _, _, _, _, _):
                     cg = try await rawDecoder.decodePreview(from: data, maxPixelSize: maxDim ?? 4096)
                 }
-                let frame = RenderedFrame(backendObject: cg, previewCGImage: cg, pixelWidth: cg.width, pixelHeight: cg.height, isFullSensor: fullSensor)
+                let frame = RenderedFrame(
+                    backendObject: cg,
+                    previewCGImage: cg,
+                    pixelWidth: cg.width,
+                    pixelHeight: cg.height,
+                    isFullSensor: fullSensor,
+                    tier: resolvedTier
+                )
                 return (frame, payload.metadata, payload.filename)
             }
         }
     }
 
+    /// Pre-populates `TextureCache` with directional `±3` (`<= 6`) `#scrub` neighbor textures and
+    /// optional `#4k` promotion for the immediate leading neighbor while cancelling stale tasks.
+    ///
+    /// Args:
+    ///   center: Currently displayed `PhotoAsset`.
+    ///   orderedNeighbors: Directionally ordered neighbor assets (up to `6` retained).
+    ///   scrubPixelSize: Longest-edge pixel cap for `#scrub` textures.
+    ///   promoteAdjacentTo4K: When `true`, also warms `orderedNeighbors[0]` at `.working4K` in `.utility` priority.
+    func prefetchNeighbors(
+        center: PhotoAsset,
+        orderedNeighbors: [PhotoAsset],
+        scrubPixelSize: Int,
+        promoteAdjacentTo4K: Bool
+    ) {
+        guard metalContext != nil else { return }
+
+        var seenIDs = Set<String>([center.id])
+        var dedupedNeighbors: [PhotoAsset] = []
+        dedupedNeighbors.reserveCapacity(6)
+        for neighbor in orderedNeighbors where dedupedNeighbors.count < 6 {
+            if seenIDs.insert(neighbor.id).inserted {
+                dedupedNeighbors.append(neighbor)
+            }
+        }
+
+        let keepAssetIDs = seenIDs
+        let windowNeighbors = dedupedNeighbors
+        let targetScrubSize = max(256, scrubPixelSize)
+
+        prefetchTasks.withLock { tasks in
+            let staleKeys = tasks.keys.filter { key in
+                !keepAssetIDs.contains(Self.assetID(fromPrefetchKey: key))
+            }
+            for key in staleKeys {
+                if let task = tasks.removeValue(forKey: key) {
+                    task.cancel()
+                }
+            }
+
+            for (index, neighbor) in windowNeighbors.enumerated() {
+                if cachedFrame(for: neighbor, minimumTier: .fastScrub) == nil {
+                    let scrubKey = "\(neighbor.id)#scrub"
+                    if tasks[scrubKey] == nil {
+                        let priority: TaskPriority = index < 2 ? .userInitiated : .utility
+                        tasks[scrubKey] = Task.detached(priority: priority) { [weak self] in
+                            guard let self, !Task.isCancelled else { return }
+                            _ = try? await self.decodeScrubPreviewFrame(
+                                for: neighbor,
+                                maxPixelSize: targetScrubSize,
+                                allowNetworkAccess: false
+                            )
+                            self.finishPrefetchTask(forKey: scrubKey)
+                        }
+                    }
+                }
+            }
+
+            if promoteAdjacentTo4K, let adjacent = windowNeighbors.first {
+                if cachedFrame(for: adjacent, minimumTier: .working4K) == nil {
+                    let workKey = "\(adjacent.id)#4k"
+                    if tasks[workKey] == nil {
+                        tasks[workKey] = Task.detached(priority: .utility) { [weak self] in
+                            guard let self, !Task.isCancelled else { return }
+                            _ = try? await self.decodeFrame(
+                                for: adjacent,
+                                fullSensor: false,
+                                onDownloadProgress: nil
+                            )
+                            self.finishPrefetchTask(forKey: workKey)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func clearCaches() {
+        cancelAllInFlightWork()
         textureCache.removeAll()
+    }
+
+    private func cancelAllInFlightWork() {
+        let activePrefetch = prefetchTasks.withLock { tasks -> [Task<Void, Never>] in
+            let all = Array(tasks.values)
+            tasks.removeAll()
+            return all
+        }
+        for task in activePrefetch {
+            task.cancel()
+        }
+
+        let activeScrub = inFlightScrubTasks.withLock { tasks -> [Task<RenderedFrame, Error>] in
+            let all = Array(tasks.values)
+            tasks.removeAll()
+            inFlightScrubNetworkFlags.withLock { $0.removeAll() }
+            inFlightScrubWaiterCounts.withLock { $0.removeAll() }
+            return all
+        }
+        for task in activeScrub {
+            task.cancel()
+        }
+
+        let activeDecodes = inFlightDecodeTasks.withLock { tasks
+            -> [Task<(frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?), Error>] in
+            let all = Array(tasks.values)
+            tasks.removeAll()
+            inFlightDecodeWaiterCounts.withLock { $0.removeAll() }
+            return all
+        }
+        for task in activeDecodes {
+            task.cancel()
+        }
+    }
+
+    private func finishPrefetchTask(forKey key: String) {
+        prefetchTasks.withLock { tasks in
+            guard !Task.isCancelled else { return }
+            tasks.removeValue(forKey: key)
+        }
+    }
+
+    private static func assetID(fromPrefetchKey key: String) -> String {
+        if let hashIdx = key.lastIndex(of: "#") {
+            return String(key[..<hashIdx])
+        }
+        return key
     }
 }

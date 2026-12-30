@@ -62,7 +62,22 @@ public final class KestrelAppState {
 
     // MARK: - Workspace Mode & Source State
 
-    public var workspaceMode: WorkspaceMode = .loupe
+    public var workspaceMode: WorkspaceMode = .loupe {
+        didSet {
+            guard workspaceMode != oldValue else { return }
+            if workspaceMode == .loupe, let id = selectedAssetID {
+                if activeFrameAssetID != id || (activeFrame?.tier ?? .thumbnail) < .working4K {
+                    loadFullResolution(
+                        for: id,
+                        fullSensorResolution: zoomScale > 1.5,
+                        isRapidScrub: false
+                    )
+                }
+                ensureSelectedGroupScoredIfNeeded()
+                updateNeighborPrefetch(around: id, isRapidScrub: false)
+            }
+        }
+    }
     public var isBootstrapped: Bool = false
     public var isRefreshingAlbums: Bool = false
     public var photosAccess: LibraryAccessState = .notDetermined
@@ -77,7 +92,9 @@ public final class KestrelAppState {
 
     public var assets: [PhotoAsset] = [] {
         didSet {
-            rebuildAssetIndexes()
+            if !isInPlaceAssetPropertyMutation {
+                rebuildAssetIndexes()
+            }
         }
     }
     public var groups: [PhotoGroup] = [] {
@@ -85,10 +102,43 @@ public final class KestrelAppState {
             rebuildGroupIndexes()
         }
     }
-    public var groupFilter: GroupFilter = .all
-    public var insightsDrilldownFilter: InsightsDrilldownFilter?
-    public var speciesFilterLabel: String?
-    public var speciesFamilyFilterLabel: String?
+    public var groupFilter: GroupFilter = .all {
+        didSet {
+            if groupFilter != oldValue {
+                invalidateFilterAndNavigationCaches()
+            }
+        }
+    }
+    public var searchQuery: String = "" {
+        didSet {
+            if searchQuery != oldValue {
+                invalidateFilterAndNavigationCaches()
+            }
+        }
+    }
+    public var isSearchFieldFocused: Bool = false
+    public var searchFocusTrigger: UInt64 = 0
+    public var insightsDrilldownFilter: InsightsDrilldownFilter? {
+        didSet {
+            if insightsDrilldownFilter != oldValue {
+                invalidateFilterAndNavigationCaches()
+            }
+        }
+    }
+    public var speciesFilterLabel: String? {
+        didSet {
+            if speciesFilterLabel != oldValue {
+                invalidateFilterAndNavigationCaches()
+            }
+        }
+    }
+    public var speciesFamilyFilterLabel: String? {
+        didSet {
+            if speciesFamilyFilterLabel != oldValue {
+                invalidateFilterAndNavigationCaches()
+            }
+        }
+    }
     public var selectedGroupID: String?
     public var selectedAssetID: String?
 
@@ -96,14 +146,83 @@ public final class KestrelAppState {
 
     public var isCompareModeActive: Bool = false
     public var compareCandidateAssetID: String?
-    public var focusStackResults: [String: FocusStackResult] = [:]
+    public var focusStackResults: [String: FocusStackResult] = [:] {
+        didSet {
+            guard !isPruningBoundedResultCache else { return }
+            syncAndBoundMasterCache(keys: Array(focusStackResults.keys), order: &focusStackLRUOrder) { evicted in
+                focusStackResults.removeValue(forKey: evicted)
+            }
+        }
+    }
     public var excludedFocusSliceIDs: [String: Set<String>] = [:]
-    public var panoramaResults: [String: PanoramaResult] = [:]
-    public var speciesPredictions: [String: SpeciesPrediction] = [:]
+    public var panoramaResults: [String: PanoramaResult] = [:] {
+        didSet {
+            guard !isPruningBoundedResultCache else { return }
+            syncAndBoundMasterCache(keys: Array(panoramaResults.keys), order: &panoramaLRUOrder) { evicted in
+                panoramaResults.removeValue(forKey: evicted)
+            }
+        }
+    }
+    public var speciesPredictions: [String: SpeciesPrediction] = [:] {
+        didSet {
+            guard !isBatchMutatingSpeciesPredictions else { return }
+            if speciesPredictions.isEmpty {
+                speciesPredictionLRUOrder.removeAll()
+            } else if speciesPredictions.count > maxCachedSpeciesPredictions {
+                isBatchMutatingSpeciesPredictions = true
+                defer { isBatchMutatingSpeciesPredictions = false }
+                speciesPredictionLRUOrder.removeAll { speciesPredictions[$0] == nil }
+                let tracked = Set(speciesPredictionLRUOrder)
+                for key in speciesPredictions.keys where !tracked.contains(key) {
+                    speciesPredictionLRUOrder.append(key)
+                }
+                while speciesPredictions.count > maxCachedSpeciesPredictions, !speciesPredictionLRUOrder.isEmpty {
+                    let evicted = speciesPredictionLRUOrder.removeFirst()
+                    speciesPredictions.removeValue(forKey: evicted)
+                }
+            }
+            invalidateFilterAndNavigationCaches()
+        }
+    }
     public var modelPackStatus: ModelPackStatus = .notInstalled
     public var isScanningWildlife: Bool = false
     public var wildlifeScanCompletedCount: Int = 0
     public var wildlifeScanTotalCount: Int = 0
+    public var wildlifeScanEstimatedSecondsRemaining: Double?
+    public var wildlifeScanSightingsFoundCount: Int = 0
+    public var showWildlifeProgressPopover: Bool = false {
+        didSet {
+            refreshModalPopoverState()
+        }
+    }
+
+    /// Fraction (`0.0 ... 1.0`) of groups analyzed in the active wildlife identification run.
+    public var wildlifeScanProgressFraction: Double {
+        guard wildlifeScanTotalCount > 0 else { return 0.0 }
+        return min(1.0, max(0.0, Double(wildlifeScanCompletedCount) / Double(wildlifeScanTotalCount)))
+    }
+
+    /// Human-readable rolling time estimate for the active wildlife scan (e.g., `"~35s left"`).
+    public var formattedWildlifeScanETA: String? {
+        guard wildlifeScanCompletedCount > 0,
+              let remaining = wildlifeScanEstimatedSecondsRemaining,
+              remaining.isFinite else {
+            return nil
+        }
+        if remaining < 5.0 {
+            return "< 5s left"
+        }
+        let roundedSeconds = Int(remaining.rounded())
+        if roundedSeconds < 60 {
+            return "~\(roundedSeconds)s left"
+        }
+        let minutes = roundedSeconds / 60
+        let secs = roundedSeconds % 60
+        if secs == 0 {
+            return "~\(minutes)m left"
+        }
+        return "~\(minutes)m \(secs)s left"
+    }
 
     // MARK: - Progressive Image & Opaque Frame State
 
@@ -115,10 +234,6 @@ public final class KestrelAppState {
     // MARK: - Calm Progress, HUD & Diagnostics State
 
     public var isLoadingSource: Bool = false
-    public var isDecodingFullImage: Bool = false
-    public var isRankingBursts: Bool = false
-    public var activeOperationLabel: String?
-    public var activeOperationProgress: Double?
     public var downloadProgress: Double?
     public var transientHUDMessage: String?
     public var errorMessage: String?
@@ -128,14 +243,21 @@ public final class KestrelAppState {
     public var showInspector: Bool = false
     public var showExportPopover: Bool = false {
         didSet {
-            if showExportPopover {
-                isAnyModalPopoverOpen = true
-            } else {
-                isAnyModalPopoverOpen = InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented
-            }
+            refreshModalPopoverState()
         }
     }
     public var isAnyModalPopoverOpen: Bool = false
+
+    func refreshModalPopoverState() {
+        isAnyModalPopoverOpen = showExportPopover
+            || showWildlifeProgressPopover
+            || InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented
+    }
+
+    /// Requests keyboard focus in the top-toolbar `NSSearchField` (`⌘F`).
+    public func focusSearchField() {
+        searchFocusTrigger &+= 1
+    }
     public var galleryTileSize: Double = 210
     public var gallerySquareAspect: Bool = false
     public var zoomScale: Float = 1.0
@@ -200,15 +322,36 @@ public final class KestrelAppState {
     @ObservationIgnored private var cachedAssetsByIDStorage: [String: PhotoAsset]?
     @ObservationIgnored private var groupIndexByID: [String: Int] = [:]
     @ObservationIgnored private var owningGroupIDByAssetID: [String: String] = [:]
+    @ObservationIgnored private var isInPlaceAssetPropertyMutation: Bool = false
+    @ObservationIgnored private var isPruningBoundedResultCache: Bool = false
+    @ObservationIgnored private var isBatchMutatingSpeciesPredictions: Bool = false
+    @ObservationIgnored private var lastNavigationOffset: Int = 1
+    @ObservationIgnored private var cachedToolbarAndSpeciesGroups: [PhotoGroup]?
+    @ObservationIgnored private var cachedFilteredGroups: [PhotoGroup]?
+    @ObservationIgnored private var cachedFilteredGroupIndexByID: [String: Int]?
+    @ObservationIgnored private var cachedFlatAssetIDs: [String]?
+    @ObservationIgnored private var cachedFlatIndexByID: [String: Int]?
+    @ObservationIgnored private var cachedGroupCountsByFilter: [GroupFilter: Int]?
+    @ObservationIgnored private var cachedSuggestionChips: [SearchSuggestionChip]?
+    @ObservationIgnored private var cachedSummaryCounts: (picked: Int, rejected: Int, favorite: Int, hasMixedFormats: Bool)?
+    @ObservationIgnored private var cachedUnscannedWildlifeGroupCount: Int?
+    @ObservationIgnored private var cachedInsightsSnapshot: ShootInsightsSnapshot?
+    @ObservationIgnored private var focusStackLRUOrder: [String] = []
+    @ObservationIgnored private var panoramaLRUOrder: [String] = []
+    @ObservationIgnored private var speciesPredictionLRUOrder: [String] = []
 
-    private var sourceGeneration: UInt64 = 0
+    private let maxCachedMergedMasters = 4
+    private let maxCachedSpeciesPredictions = 1_024
+
+    private(set) var sourceGeneration: UInt64 = 0
     private var sourceLoadTask: Task<Void, Never>?
     private var groupRefinementTask: Task<Void, Never>?
+    private var sceneTagIndexingTask: Task<Void, Never>?
     private var activeGroupScoringTask: Task<Void, Never>?
     private var wildlifeScanTask: Task<Void, Never>?
+    private var wildlifeResetPersistenceTask: Task<Void, Never>?
     private var activeWildlifeScanID: UUID?
     private var decodeTask: Task<Void, Never>?
-    private var burstScoringTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
     private var keyMonitor: Any?
     private var thumbnailTasks: [String: Task<Void, Never>] = [:]
@@ -218,8 +361,163 @@ public final class KestrelAppState {
     private let maxPendingThumbnails = 96
     private var pendingThumbnailQueue: [PhotoAsset] = []
 
+    private func invalidateFilterAndNavigationCaches() {
+        cachedToolbarAndSpeciesGroups = nil
+        cachedFilteredGroups = nil
+        cachedFilteredGroupIndexByID = nil
+        cachedFlatAssetIDs = nil
+        cachedFlatIndexByID = nil
+        cachedGroupCountsByFilter = nil
+        cachedSuggestionChips = nil
+        cachedUnscannedWildlifeGroupCount = nil
+        cachedInsightsSnapshot = nil
+    }
+
+    private func invalidateSummaryCaches() {
+        cachedSummaryCounts = nil
+        cachedUnscannedWildlifeGroupCount = nil
+    }
+
+    /// Mutates one or more `PhotoAsset` records in place in `O(|ids|)`, updating `cachedAssetsByIDStorage`
+    /// incrementally in `O(1)` per asset without rebuilding 100,000-element indexes.
+    ///
+    /// Args:
+    ///   ids: Target `PhotoAsset.id` values to mutate.
+    ///   invalidatesFilters: When `true` (default), invalidates filter & navigation caches; when `false`,
+    ///     preserves active filter/navigation caches and invalidates only summary, suggestion-chip, and insights caches.
+    ///   mutate: In-place mutation closure applied to each matching `PhotoAsset`.
+    func mutateAssetsInPlace(
+        ids: [String],
+        invalidatesFilters: Bool = true,
+        _ mutate: (inout PhotoAsset) -> Void
+    ) {
+        guard !ids.isEmpty else { return }
+        isInPlaceAssetPropertyMutation = true
+        defer { isInPlaceAssetPropertyMutation = false }
+
+        var didMutateAny = false
+        for id in ids {
+            guard let idx = assetIndexByID[id], assets.indices.contains(idx) else { continue }
+            mutate(&assets[idx])
+            cachedAssetsByIDStorage?[id] = assets[idx]
+            didMutateAny = true
+        }
+        guard didMutateAny else { return }
+        invalidateSummaryCaches()
+        if invalidatesFilters {
+            invalidateFilterAndNavigationCaches()
+        } else {
+            cachedSuggestionChips = nil
+            cachedInsightsSnapshot = nil
+        }
+    }
+
+    private func mutateAssetInPlace(
+        id: String,
+        invalidatesFilters: Bool = true,
+        _ mutate: (inout PhotoAsset) -> Void
+    ) {
+        mutateAssetsInPlace(ids: [id], invalidatesFilters: invalidatesFilters, mutate)
+    }
+
+    private func mutateAssetInPlace(
+        at index: Int,
+        invalidatesFilters: Bool = true,
+        _ mutate: (inout PhotoAsset) -> Void
+    ) {
+        guard assets.indices.contains(index) else { return }
+        mutateAssetsInPlace(ids: [assets[index].id], invalidatesFilters: invalidatesFilters, mutate)
+    }
+
+    private func syncAndBoundMasterCache(
+        keys: [String],
+        order: inout [String],
+        evict: (String) -> Void
+    ) {
+        if keys.isEmpty {
+            order.removeAll()
+            return
+        }
+        let keySet = Set(keys)
+        order.removeAll { !keySet.contains($0) }
+        for key in keys where !order.contains(key) {
+            order.append(key)
+        }
+        guard order.count > maxCachedMergedMasters else { return }
+        isPruningBoundedResultCache = true
+        defer { isPruningBoundedResultCache = false }
+        while order.count > maxCachedMergedMasters {
+            let oldest = order.removeFirst()
+            evict(oldest)
+        }
+    }
+
+    /// Stores a merged `FocusStackResult` under `groupID`, evicting the least-recently stored master beyond `4` entries.
+    func storeFocusStackResult(_ result: FocusStackResult, for groupID: String) {
+        isPruningBoundedResultCache = true
+        defer { isPruningBoundedResultCache = false }
+        if let pos = focusStackLRUOrder.firstIndex(of: groupID) {
+            focusStackLRUOrder.remove(at: pos)
+        }
+        focusStackLRUOrder.append(groupID)
+        focusStackResults[groupID] = result
+        while focusStackLRUOrder.count > maxCachedMergedMasters {
+            let evicted = focusStackLRUOrder.removeFirst()
+            focusStackResults.removeValue(forKey: evicted)
+        }
+    }
+
+    /// Stores a stitched `PanoramaResult` under `groupID`, evicting the least-recently stored master beyond `4` entries.
+    func storePanoramaResult(_ result: PanoramaResult, for groupID: String) {
+        isPruningBoundedResultCache = true
+        defer { isPruningBoundedResultCache = false }
+        if let pos = panoramaLRUOrder.firstIndex(of: groupID) {
+            panoramaLRUOrder.remove(at: pos)
+        }
+        panoramaLRUOrder.append(groupID)
+        panoramaResults[groupID] = result
+        while panoramaLRUOrder.count > maxCachedMergedMasters {
+            let evicted = panoramaLRUOrder.removeFirst()
+            panoramaResults.removeValue(forKey: evicted)
+        }
+    }
+
+    /// Applies batch updates or removals to `speciesPredictions`, enforcing the `1,024`-entry LRU cap with a single cache invalidation.
+    func applySpeciesPredictionUpdates(_ updates: [String: SpeciesPrediction?]) {
+        guard !updates.isEmpty else { return }
+        isBatchMutatingSpeciesPredictions = true
+        defer {
+            isBatchMutatingSpeciesPredictions = false
+            invalidateFilterAndNavigationCaches()
+        }
+        var removedIDs = Set<String>()
+        for (id, maybePred) in updates {
+            if let pred = maybePred {
+                let existed = (speciesPredictions[id] != nil)
+                speciesPredictions[id] = pred
+                if existed, let pos = speciesPredictionLRUOrder.firstIndex(of: id) {
+                    speciesPredictionLRUOrder.remove(at: pos)
+                }
+                speciesPredictionLRUOrder.append(id)
+            } else {
+                if speciesPredictions.removeValue(forKey: id) != nil {
+                    removedIDs.insert(id)
+                }
+            }
+        }
+        if !removedIDs.isEmpty {
+            speciesPredictionLRUOrder.removeAll { removedIDs.contains($0) }
+        }
+        while speciesPredictions.count > maxCachedSpeciesPredictions, !speciesPredictionLRUOrder.isEmpty {
+            let evicted = speciesPredictionLRUOrder.removeFirst()
+            speciesPredictions.removeValue(forKey: evicted)
+        }
+    }
+
     private func rebuildAssetIndexes() {
         cachedAssetsByIDStorage = nil
+        invalidateSummaryCaches()
+        invalidateFilterAndNavigationCaches()
         var idxMap: [String: Int] = [:]
         idxMap.reserveCapacity(assets.count)
         for (i, item) in assets.enumerated() where idxMap[item.id] == nil {
@@ -229,6 +527,8 @@ public final class KestrelAppState {
     }
 
     private func rebuildGroupIndexes() {
+        invalidateSummaryCaches()
+        invalidateFilterAndNavigationCaches()
         var gIdx: [String: Int] = [:]
         gIdx.reserveCapacity(groups.count)
         var ownerMap: [String: String] = [:]
@@ -377,6 +677,7 @@ public final class KestrelAppState {
 
     private func handleKeyDownEvent(_ event: NSEvent) -> Bool {
         if showExportPopover
+            || showWildlifeProgressPopover
             || isAnyModalPopoverOpen
             || InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented {
             return false
@@ -436,14 +737,14 @@ public final class KestrelAppState {
             if workspaceMode == .gallery {
                 selectAdjacentGroup(offset: -1)
             } else {
-                selectAdjacentAsset(offset: -1)
+                selectAdjacentAsset(offset: -1, isRapidScrub: event.isARepeat)
             }
             return true
         case 124: // Right Arrow
             if workspaceMode == .gallery {
                 selectAdjacentGroup(offset: 1)
             } else {
-                selectAdjacentAsset(offset: 1)
+                selectAdjacentAsset(offset: 1, isRapidScrub: event.isARepeat)
             }
             return true
         case 126: // Up Arrow
@@ -471,7 +772,8 @@ public final class KestrelAppState {
                 if groupFilter != .all
                     || speciesFilterLabel != nil
                     || speciesFamilyFilterLabel != nil
-                    || insightsDrilldownFilter != nil {
+                    || insightsDrilldownFilter != nil
+                    || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     clearAllFilters()
                     return true
                 }
@@ -537,6 +839,41 @@ public final class KestrelAppState {
 
     // MARK: - Derived Window Chrome, Insights & Collections
 
+    private func resolvedSummaryCounts() -> (picked: Int, rejected: Int, favorite: Int, hasMixedFormats: Bool) {
+        _ = (assets.count, groups.count)
+        if let cached = cachedSummaryCounts {
+            return cached
+        }
+        var picked = 0
+        var rejected = 0
+        var favorite = 0
+        var sawRAW = false
+        var sawStandard = false
+        for item in assets {
+            switch item.pickState {
+            case .picked: picked &+= 1
+            case .rejected: rejected &+= 1
+            case .undecided: break
+            }
+            if item.isFavorite {
+                favorite &+= 1
+            }
+            if item.metadata.isRAW {
+                sawRAW = true
+            } else {
+                sawStandard = true
+            }
+        }
+        let built = (
+            picked: picked,
+            rejected: rejected,
+            favorite: favorite,
+            hasMixedFormats: sawRAW && sawStandard
+        )
+        cachedSummaryCounts = built
+        return built
+    }
+
     /// Active window title (`"Kestrel"` when no source is open).
     public var windowTitle: String {
         activeSource?.displayTitle ?? "Kestrel"
@@ -545,10 +882,9 @@ public final class KestrelAppState {
     /// Calm human-readable window subtitle (`"18 Picked · 412 Photos · 68 Groups"`).
     public var windowSubtitle: String {
         if isLoadingSource { return "Scanning photos…" }
+        _ = (assets.count, groups.count)
         guard !assets.isEmpty else { return "" }
-        let pickedCount = assets.reduce(into: 0) { count, item in
-            if item.pickState == .picked { count += 1 }
-        }
+        let pickedCount = resolvedSummaryCounts().picked
         var parts: [String] = []
         if pickedCount > 0 { parts.append("\(pickedCount) Picked") }
         parts.append("\(assets.count) \(assets.count == 1 ? "Photo" : "Photos")")
@@ -556,15 +892,9 @@ public final class KestrelAppState {
         return parts.joined(separator: " · ")
     }
 
-    /// Whether the active shoot mixes RAW and non-RAW images.
+    /// Whether the active shoot mixes RAW and non-RAW images (`O(1)` memoized).
     public var hasMixedFormats: Bool {
-        var sawRAW = false
-        var sawStandard = false
-        for item in assets {
-            if item.metadata.isRAW { sawRAW = true } else { sawStandard = true }
-            if sawRAW && sawStandard { return true }
-        }
-        return false
+        resolvedSummaryCounts().hasMixedFormats
     }
 
     /// Sorted unique wildlife species names discovered across the active shoot (powers sidebar `Wildlife` filter).
@@ -603,18 +933,19 @@ public final class KestrelAppState {
         return families.sorted()
     }
 
-    /// Number of assets currently flagged as `.rejected` in the active source.
-    public var rejectedAssetCount: Int {
-        assets.reduce(into: 0) { count, item in
-            if item.pickState == .rejected { count += 1 }
-        }
+    /// Number of assets currently flagged as `.picked` in the active source (`O(1)` memoized).
+    public var pickedAssetCount: Int {
+        resolvedSummaryCounts().picked
     }
 
-    /// Number of assets currently marked as favorite (`isFavorite == true`) in the active source.
+    /// Number of assets currently flagged as `.rejected` in the active source (`O(1)` memoized).
+    public var rejectedAssetCount: Int {
+        resolvedSummaryCounts().rejected
+    }
+
+    /// Number of assets currently marked as favorite (`isFavorite == true`) in the active source (`O(1)` memoized).
     public var favoriteAssetCount: Int {
-        assets.reduce(into: 0) { count, item in
-            if item.isFavorite { count += 1 }
-        }
+        resolvedSummaryCounts().favorite
     }
 
     /// Live group count for a smart `GroupFilter` row in the sidebar `Media Groups` section.
@@ -625,41 +956,59 @@ public final class KestrelAppState {
     /// Returns:
     ///   Number of `PhotoGroup` instances matching `filter`.
     public func groupCount(for filter: GroupFilter) -> Int {
-        switch filter {
-        case .all:
-            return groups.count
-        case .favorites:
-            let favSet = Set(assets.filter(\.isFavorite).map(\.id))
-            guard !favSet.isEmpty else { return 0 }
-            return groups.reduce(into: 0) { count, grp in
-                if grp.assetIDs.contains(where: { favSet.contains($0) }) { count += 1 }
-            }
-        case .picked:
-            let pickedSet = Set(assets.filter { $0.pickState == .picked }.map(\.id))
-            guard !pickedSet.isEmpty else { return 0 }
-            return groups.reduce(into: 0) { count, grp in
-                if grp.assetIDs.contains(where: { pickedSet.contains($0) }) { count += 1 }
-            }
-        case .bursts:
-            return groups.reduce(into: 0) { if $1.kind == .burst { $0 += 1 } }
-        case .focusStacks:
-            return groups.reduce(into: 0) { if $1.kind == .focusBracket { $0 += 1 } }
-        case .panoramas:
-            return groups.reduce(into: 0) { if $1.kind == .panorama { $0 += 1 } }
-        case .singles:
-            return groups.reduce(into: 0) { if $1.kind == .single { $0 += 1 } }
-        case .rejected:
-            let rejSet = Set(assets.filter { $0.pickState == .rejected }.map(\.id))
-            guard !rejSet.isEmpty else { return 0 }
-            return groups.reduce(into: 0) { count, grp in
-                if grp.assetIDs.contains(where: { rejSet.contains($0) }) { count += 1 }
-            }
+        _ = (assets.count, groups.count)
+        if let counts = cachedGroupCountsByFilter {
+            return counts[filter] ?? 0
         }
+        let lookup = assetsByIDSnapshot
+        var favCount = 0
+        var pickedCount = 0
+        var burstsCount = 0
+        var stacksCount = 0
+        var panosCount = 0
+        var singlesCount = 0
+        var rejectedCount = 0
+
+        for grp in groups {
+            switch grp.kind {
+            case .burst: burstsCount += 1
+            case .focusBracket: stacksCount += 1
+            case .panorama: panosCount += 1
+            case .single: singlesCount += 1
+            }
+            var sawFav = false
+            var sawPicked = false
+            var sawRejected = false
+            for assetID in grp.assetIDs {
+                guard let item = lookup[assetID] else { continue }
+                if !sawFav && item.isFavorite { sawFav = true }
+                if !sawPicked && item.pickState == .picked { sawPicked = true }
+                if !sawRejected && item.pickState == .rejected { sawRejected = true }
+                if sawFav && sawPicked && sawRejected { break }
+            }
+            if sawFav { favCount += 1 }
+            if sawPicked { pickedCount += 1 }
+            if sawRejected { rejectedCount += 1 }
+        }
+
+        let built: [GroupFilter: Int] = [
+            .all: groups.count,
+            .favorites: favCount,
+            .picked: pickedCount,
+            .bursts: burstsCount,
+            .focusStacks: stacksCount,
+            .panoramas: panosCount,
+            .singles: singlesCount,
+            .rejected: rejectedCount
+        ]
+        cachedGroupCountsByFilter = built
+        return built[filter] ?? 0
     }
 
-    /// Resets all active Media Group, Wildlife Family/Species, and Insights drill-down filters.
+    /// Resets all active Media Group, Search, Wildlife Family/Species, and Insights drill-down filters.
     public func clearAllFilters() {
         groupFilter = .all
+        searchQuery = ""
         speciesFilterLabel = nil
         speciesFamilyFilterLabel = nil
         insightsDrilldownFilter = nil
@@ -670,7 +1019,8 @@ public final class KestrelAppState {
         if groupFilter != .all
             || speciesFilterLabel != nil
             || speciesFamilyFilterLabel != nil
-            || insightsDrilldownFilter != nil {
+            || insightsDrilldownFilter != nil
+            || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return true
         }
         if case let .photosAlbum(album) = activeSource,
@@ -681,7 +1031,7 @@ public final class KestrelAppState {
         return false
     }
 
-    /// Concise human-readable description of the active subset scope (e.g., `"RAW · Picked"`, `"Family: Falconidae"`).
+    /// Concise human-readable description of the active subset scope (e.g., `"RAW · Picked"`, `"Search: \"bird\""`).
     public var activeScopeSummary: String {
         var parts: [String] = []
         if case let .photosAlbum(album) = activeSource,
@@ -691,6 +1041,10 @@ public final class KestrelAppState {
         }
         if groupFilter != .all {
             parts.append(groupFilter.rawValue)
+        }
+        let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSearch.isEmpty {
+            parts.append("Search: \"\(trimmedSearch)\"")
         }
         if let family = speciesFamilyFilterLabel {
             parts.append("Family: \(family)")
@@ -714,18 +1068,39 @@ public final class KestrelAppState {
         }
     }
 
-    /// Groups matching the active sidebar `groupFilter`, `speciesFamilyFilterLabel`, and `speciesFilterLabel`.
+    /// Quick-filter suggestion chips (`Birds`, `Plants`, `Mammals`, `Favorites`, etc.) for the active library.
+    public var searchSuggestionChips: [SearchSuggestionChip] {
+        _ = (assets.count, groups.count, speciesPredictions.count)
+        if let cached = cachedSuggestionChips {
+            return cached
+        }
+        let built = PhotoSearchEngine.buildSuggestionChips(
+            groups: groups,
+            assetsByID: assetsByIDSnapshot,
+            predictionsByAssetID: speciesPredictions
+        )
+        cachedSuggestionChips = built
+        return built
+    }
+
+    /// Groups matching the active sidebar `groupFilter`, `searchQuery`, `speciesFamilyFilterLabel`, and `speciesFilterLabel`.
     private func groupsMatchingToolbarAndSpeciesFilters() -> [PhotoGroup] {
+        if let cached = cachedToolbarAndSpeciesGroups {
+            return cached
+        }
+        let lookup = assetsByIDSnapshot
         var base: [PhotoGroup]
         switch groupFilter {
         case .all:
             base = groups
         case .favorites:
-            let favSet = Set(assets.filter(\.isFavorite).map(\.id))
-            base = groups.filter { $0.assetIDs.contains(where: { favSet.contains($0) }) }
+            base = groups.filter { grp in
+                grp.assetIDs.contains { lookup[$0]?.isFavorite == true }
+            }
         case .picked:
-            let pickedSet = Set(assets.filter { $0.pickState == .picked }.map(\.id))
-            base = groups.filter { $0.assetIDs.contains(where: { pickedSet.contains($0) }) }
+            base = groups.filter { grp in
+                grp.assetIDs.contains { lookup[$0]?.pickState == .picked }
+            }
         case .bursts:
             base = groups.filter { $0.kind == .burst }
         case .focusStacks:
@@ -735,56 +1110,101 @@ public final class KestrelAppState {
         case .singles:
             base = groups.filter { $0.kind == .single }
         case .rejected:
-            let rejectedSet = Set(assets.filter { $0.pickState == .rejected }.map(\.id))
-            base = groups.filter { $0.assetIDs.contains(where: { rejectedSet.contains($0) }) }
+            base = groups.filter { grp in
+                grp.assetIDs.contains { lookup[$0]?.pickState == .rejected }
+            }
         }
 
         if let family = speciesFamilyFilterLabel {
-            let matchingFamilyAssets = Set(assets.filter { asset in
-                if asset.speciesFamily == family { return true }
-                if let pred = speciesPredictions[asset.id], pred.primary.isWildlife {
-                    if pred.primary.familyName == family { return true }
-                    if pred.primary.rank == .family {
-                        let fam = pred.primary.scientificName.isEmpty ? pred.primary.commonName : pred.primary.scientificName
-                        if fam == family { return true }
+            base = base.filter { grp in
+                grp.assetIDs.contains { assetID in
+                    guard let asset = lookup[assetID] else { return false }
+                    if asset.speciesFamily == family { return true }
+                    if let pred = speciesPredictions[asset.id], pred.primary.isWildlife {
+                        if pred.primary.familyName == family { return true }
+                        if pred.primary.rank == .family {
+                            let fam = pred.primary.scientificName.isEmpty ? pred.primary.commonName : pred.primary.scientificName
+                            if fam == family { return true }
+                        }
                     }
+                    return false
                 }
-                return false
-            }.map(\.id))
-            base = base.filter { $0.assetIDs.contains(where: { matchingFamilyAssets.contains($0) }) }
+            }
         }
 
         if let species = speciesFilterLabel {
-            let matchingAssets = Set(assets.filter { asset in
-                if asset.speciesLabel == species { return true }
-                if let pred = speciesPredictions[asset.id], pred.primary.isWildlife {
-                    return pred.primary.commonName == species
+            base = base.filter { grp in
+                grp.assetIDs.contains { assetID in
+                    guard let asset = lookup[assetID] else { return false }
+                    if asset.speciesLabel == species { return true }
+                    if let pred = speciesPredictions[asset.id], pred.primary.isWildlife {
+                        return pred.primary.commonName == species
+                    }
+                    return false
                 }
-                return false
-            }.map(\.id))
-            base = base.filter { $0.assetIDs.contains(where: { matchingAssets.contains($0) }) }
+            }
         }
+
+        let trimmedSearch = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSearch.isEmpty {
+            base = PhotoSearchEngine.filterGroups(
+                query: trimmedSearch,
+                groups: base,
+                assetsByID: lookup,
+                predictionsByAssetID: speciesPredictions
+            )
+        }
+
+        cachedToolbarAndSpeciesGroups = base
         return base
     }
 
-    /// Groups matching the active toolbar `groupFilter`, `speciesFilterLabel`, and `insightsDrilldownFilter`.
+    /// Groups matching the active toolbar `groupFilter`, `searchQuery`, `speciesFilterLabel`, and `insightsDrilldownFilter`.
     public var filteredGroups: [PhotoGroup] {
+        _ = (
+            assets.count,
+            groups.count,
+            groupFilter,
+            searchQuery,
+            speciesFilterLabel,
+            speciesFamilyFilterLabel,
+            insightsDrilldownFilter,
+            speciesPredictions.count
+        )
+        if let cached = cachedFilteredGroups {
+            return cached
+        }
         var base = groupsMatchingToolbarAndSpeciesFilters()
         if let drill = insightsDrilldownFilter {
             base = base.filter { drill.matchingGroupIDs.contains($0.id) }
         }
+        cachedFilteredGroups = base
         return base
     }
 
-    /// Aggregated `ShootInsightsSnapshot` computed dynamically over currently filtered groups.
+    /// Aggregated `ShootInsightsSnapshot` computed dynamically over currently filtered groups (`O(1)` memoized).
     public var currentInsightsSnapshot: ShootInsightsSnapshot {
+        _ = (
+            assets.count,
+            groups.count,
+            groupFilter,
+            searchQuery,
+            speciesFilterLabel,
+            speciesFamilyFilterLabel,
+            speciesPredictions.count
+        )
+        if let cached = cachedInsightsSnapshot {
+            return cached
+        }
         let lookup = assetsByIDSnapshot
         let targetGroups = groupsMatchingToolbarAndSpeciesFilters()
-        return ShootInsightsAggregator.aggregate(
+        let built = ShootInsightsAggregator.aggregate(
             groups: targetGroups,
             assetsByID: lookup,
             predictionsByAssetID: speciesPredictions
         )
+        cachedInsightsSnapshot = built
+        return built
     }
 
     /// Applies an interactive filter from a clicked `Insights` map pin or chart bar and opens `Gallery`.
@@ -828,6 +1248,18 @@ public final class KestrelAppState {
         _ = groups.count
         guard let idx = groupIndexByID[id], groups.indices.contains(idx) else { return nil }
         return groups[idx]
+    }
+
+    /// Returns the `O(1)` index of `id` inside `groups`, or `nil` when not present.
+    ///
+    /// Args:
+    ///   id: Target `PhotoGroup.id` identifier.
+    ///
+    /// Returns:
+    ///   Zero-based index in `groups`, or `nil` if no group matches `id`.
+    public func groupIndex(forID id: String) -> Int? {
+        _ = groups.count
+        return groupIndexByID[id]
     }
 
     public func showTransientHUD(_ message: String) {
@@ -879,11 +1311,15 @@ public final class KestrelAppState {
         }
     }
 
+    /// Loads all photos in the given Apple Photos `LibraryAlbum`, merging persisted `SidecarCatalog` triage
+    /// and wildlife metadata asynchronously and streaming multi-signal group refinement off `@MainActor`.
+    ///
+    /// Args:
+    ///   album: Target `LibraryAlbum` selected in the sidebar or opened on launch.
     public func openPhotosAlbum(_ album: LibraryAlbum) {
         sourceGeneration &+= 1
         let gen = sourceGeneration
         sourceLoadTask?.cancel()
-        burstScoringTask?.cancel()
 
         activeSource = .photosAlbum(album)
         isFoldersSectionExpanded = false
@@ -923,6 +1359,11 @@ public final class KestrelAppState {
         }
     }
 
+    /// Scans a local filesystem directory or SD card folder for RAW and standard images, merging persisted
+    /// `SidecarCatalog` state and progressively refining bursts, focus brackets, and panoramas.
+    ///
+    /// Args:
+    ///   url: Local directory `URL` to index.
     public func openFolder(_ url: URL) {
         if !recentFolders.contains(url) {
             recentFolders.insert(url, at: 0)
@@ -930,7 +1371,6 @@ public final class KestrelAppState {
         sourceGeneration &+= 1
         let gen = sourceGeneration
         sourceLoadTask?.cancel()
-        burstScoringTask?.cancel()
 
         activeSource = .localFolder(url)
         isPhotosSectionExpanded = false
@@ -962,6 +1402,41 @@ public final class KestrelAppState {
 
     // MARK: - Selection, Continuous Cross-Group Navigation & Triage
 
+    private func resolvedFlatNavigation() -> (ids: [String], indexByID: [String: Int]) {
+        let visibleGroups = filteredGroups
+        if let ids = cachedFlatAssetIDs, let indexByID = cachedFlatIndexByID {
+            return (ids, indexByID)
+        }
+        let ids: [String] = !visibleGroups.isEmpty
+            ? visibleGroups.flatMap(\.assetIDs)
+            : assets.map(\.id)
+        var indexMap: [String: Int] = [:]
+        indexMap.reserveCapacity(ids.count)
+        for (idx, assetID) in ids.enumerated() where indexMap[assetID] == nil {
+            indexMap[assetID] = idx
+        }
+        cachedFlatAssetIDs = ids
+        cachedFlatIndexByID = indexMap
+        return (ids, indexMap)
+    }
+
+    private func resolvedFilteredGroupIndexMap(for visibleGroups: [PhotoGroup]) -> [String: Int] {
+        if let existing = cachedFilteredGroupIndexByID {
+            return existing
+        }
+        var map: [String: Int] = [:]
+        map.reserveCapacity(visibleGroups.count)
+        for (idx, grp) in visibleGroups.enumerated() where map[grp.id] == nil {
+            map[grp.id] = idx
+        }
+        cachedFilteredGroupIndexByID = map
+        return map
+    }
+
+    /// Selects `group` as the active `PhotoGroup` and focuses its primary keyframe asset.
+    ///
+    /// Args:
+    ///   group: Target `PhotoGroup` to select, or `nil` to clear group selection.
     public func selectGroup(_ group: PhotoGroup?) {
         selectedGroupID = group?.id
         if let targetID = group?.primaryAssetID {
@@ -972,8 +1447,12 @@ public final class KestrelAppState {
     public func selectAdjacentGroup(offset: Int) {
         let visibleGroups = filteredGroups
         guard !visibleGroups.isEmpty else { return }
+        if offset != 0 {
+            lastNavigationOffset = offset > 0 ? 1 : -1
+        }
+        let indexMap = resolvedFilteredGroupIndexMap(for: visibleGroups)
         guard let currentGroupID = selectedGroupID,
-              let gIdx = visibleGroups.firstIndex(where: { $0.id == currentGroupID }) else {
+              let gIdx = indexMap[currentGroupID] else {
             selectGroup(visibleGroups[0])
             return
         }
@@ -983,8 +1462,25 @@ public final class KestrelAppState {
         }
     }
 
-    public func selectAsset(id: String, forceReload: Bool = false) {
+    /// Selects the photo identified by `id`, synchronously probing `ImageRenderService.cachedFrame` for `< 20 µs`
+    /// warm neighbor display, updating directional `±N` neighbor prefetching, and scheduling progressive decode in `Loupe`.
+    ///
+    /// Args:
+    ///   id: Target `PhotoAsset.id` to display.
+    ///   forceReload: When `true`, reloads the frame even if `selectedAssetID == id`.
+    ///   isRapidScrub: When `true` (held arrow key `NSEvent.isARepeat`), displays Tier 1.5 scrub textures immediately
+    ///     while debouncing heavy Tier 2 16-bit 4K RAW demosaicing until key repeat settles.
+    public func selectAsset(id: String, forceReload: Bool = false, isRapidScrub: Bool = false) {
         guard forceReload || selectedAssetID != id else { return }
+        let nav = resolvedFlatNavigation()
+        if let prevID = selectedAssetID,
+           prevID != id,
+           let prevIdx = nav.indexByID[prevID],
+           let newIdx = nav.indexByID[id],
+           newIdx != prevIdx {
+            lastNavigationOffset = newIdx > prevIdx ? 1 : -1
+        }
+
         selectedAssetID = id
         if let owningGroupID = owningGroupIDByAssetID[id],
            selectedGroupID != owningGroupID {
@@ -994,20 +1490,103 @@ public final class KestrelAppState {
             resetViewportTransform()
         }
 
-        // Immediately clear any prior asset's rendered frame so Photo A never stays visible under Photo B.
-        if activeFrameAssetID != id {
+        // Synchronous < 20 µs GPU cache lookup: display warm prefetched neighbor immediately,
+        // or clear prior asset's rendered frame synchronously on cache miss so Photo A never lingers under Photo B.
+        if let targetAsset = asset(forID: id),
+           let cached = services.imageRenderer.cachedFrame(for: targetAsset, minimumTier: .fastScrub) {
+            activeFrame = cached
+            activeFrameAssetID = id
+            activeFallbackImage = nil
+        } else {
             activeFrame = nil
             activeFrameAssetID = nil
+            activeFallbackImage = thumbnails[id]
         }
-        activeFallbackImage = thumbnails[id]
         downloadProgress = nil
         errorMessage = nil
 
-        loadFullResolution(for: id, fullSensorResolution: isCompareModeActive && zoomScale > 1.5)
+        updateNeighborPrefetch(around: id, isRapidScrub: isRapidScrub)
+
+        // Gallery Guard: do not run heavy 4K RAW decode or on-demand burst scoring while browsing the Grid.
+        guard workspaceMode != .gallery else {
+            decodeTask?.cancel()
+            return
+        }
+
+        loadFullResolution(
+            for: id,
+            fullSensorResolution: isCompareModeActive && zoomScale > 1.5,
+            isRapidScrub: isRapidScrub
+        )
         ensureSelectedGroupScoredIfNeeded()
     }
 
-    public func selectAdjacentAsset(offset: Int) {
+    private func updateNeighborPrefetch(around centerID: String, isRapidScrub: Bool) {
+        guard let centerAsset = asset(forID: centerID) else { return }
+        let nav = resolvedFlatNavigation()
+        guard let i = nav.indexByID[centerID] else { return }
+        let count = nav.ids.count
+        let dir = lastNavigationOffset >= 0 ? 1 : -1
+
+        let directionalOffsets = [dir, 2 * dir, 3 * dir, -dir, 4 * dir, -2 * dir]
+        var directionalNeighbors: [PhotoAsset] = []
+        directionalNeighbors.reserveCapacity(directionalOffsets.count)
+        for delta in directionalOffsets {
+            let idx = i + delta
+            if idx >= 0 && idx < count, let neighbor = asset(forID: nav.ids[idx]) {
+                directionalNeighbors.append(neighbor)
+            }
+        }
+
+        var preheatAssets: [PhotoAsset] = [centerAsset]
+        preheatAssets.reserveCapacity(17)
+        for radius in 1...8 {
+            let forwardIdx = i + radius * dir
+            if forwardIdx >= 0 && forwardIdx < count, let fwd = asset(forID: nav.ids[forwardIdx]) {
+                preheatAssets.append(fwd)
+            }
+            let backwardIdx = i - radius * dir
+            if backwardIdx >= 0 && backwardIdx < count, let bwd = asset(forID: nav.ids[backwardIdx]) {
+                preheatAssets.append(bwd)
+            }
+        }
+
+        services.photoSource.updatePreheatWindow(
+            focused: preheatAssets,
+            targetPixelSize: workspaceMode == .gallery ? 360 : 1600
+        )
+
+        if workspaceMode == .loupe {
+            services.imageRenderer.prefetchNeighbors(
+                center: centerAsset,
+                orderedNeighbors: directionalNeighbors,
+                scrubPixelSize: 2048,
+                promoteAdjacentTo4K: !isRapidScrub
+            )
+            for radius in 1...4 {
+                let fwdIdx = i + radius * dir
+                if fwdIdx >= 0 && fwdIdx < count, let fwd = asset(forID: nav.ids[fwdIdx]) {
+                    requestThumbnailIfNeeded(for: fwd)
+                }
+                let bwdIdx = i - radius * dir
+                if bwdIdx >= 0 && bwdIdx < count, let bwd = asset(forID: nav.ids[bwdIdx]) {
+                    requestThumbnailIfNeeded(for: bwd)
+                }
+            }
+        }
+    }
+
+    /// Steps selection forward or backward along the flattened visible photo list (or across unpinned challengers
+    /// inside the active burst when `isCompareModeActive` is `true`).
+    ///
+    /// Args:
+    ///   offset: Signed step delta (`1` for next photo, `-1` for previous photo).
+    ///   isRapidScrub: Whether this step originated from an auto-repeating held arrow key (`NSEvent.isARepeat`).
+    public func selectAdjacentAsset(offset: Int, isRapidScrub: Bool = false) {
+        if offset != 0 {
+            lastNavigationOffset = offset > 0 ? 1 : -1
+        }
+
         if isCompareModeActive,
            let groupAssetIDs = selectedGroup?.assetIDs,
            groupAssetIDs.count > 1 {
@@ -1017,33 +1596,37 @@ public final class KestrelAppState {
 
             guard let currentID = selectedAssetID,
                   let idx = challengers.firstIndex(of: currentID) else {
-                selectAsset(id: challengers[0])
+                selectAsset(id: challengers[0], isRapidScrub: isRapidScrub)
                 return
             }
             let nextIdx = max(0, min(challengers.count - 1, idx + offset))
             if nextIdx != idx {
-                selectAsset(id: challengers[nextIdx])
+                selectAsset(id: challengers[nextIdx], isRapidScrub: isRapidScrub)
             }
             return
         }
 
-        let visibleGroups = filteredGroups
-        let flatAssetIDs: [String] = !visibleGroups.isEmpty
-            ? visibleGroups.flatMap(\.assetIDs)
-            : assets.map(\.id)
-        guard !flatAssetIDs.isEmpty else { return }
+        let nav = resolvedFlatNavigation()
+        guard !nav.ids.isEmpty else { return }
 
         guard let currentID = selectedAssetID,
-              let idx = flatAssetIDs.firstIndex(of: currentID) else {
-            selectAsset(id: flatAssetIDs[0])
+              let idx = nav.indexByID[currentID] else {
+            selectAsset(id: nav.ids[0], isRapidScrub: isRapidScrub)
             return
         }
-        let nextIdx = max(0, min(flatAssetIDs.count - 1, idx + offset))
+        let nextIdx = max(0, min(nav.ids.count - 1, idx + offset))
         if nextIdx != idx {
-            selectAsset(id: flatAssetIDs[nextIdx])
+            selectAsset(id: nav.ids[nextIdx], isRapidScrub: isRapidScrub)
         }
     }
 
+    /// Updates the non-destructive culling `PickState` (`.picked`, `.rejected`, or `.undecided`) on a photo
+    /// with full `UndoManager` support and `SidecarCatalog` WAL SQLite persistence.
+    ///
+    /// Args:
+    ///   state: Desired `PickState` flag.
+    ///   targetID: Optional specific `PhotoAsset.id` (defaults to `selectedAssetID`).
+    ///   advance: When `true`, automatically advances to the next visible photo after applying the flag.
     public func setPickState(_ state: PickState, forAssetID targetID: String? = nil, advance: Bool = false) {
         guard let id = targetID ?? selectedAssetID,
               let idx = assetIndexByID[id],
@@ -1058,7 +1641,7 @@ public final class KestrelAppState {
             target.setPickState(previousState, forAssetID: id, advance: false)
         }
 
-        assets[idx].pickState = state
+        mutateAssetInPlace(at: idx) { $0.pickState = state }
         let asset = assets[idx]
         let activeCatalog = catalog
 
@@ -1118,7 +1701,7 @@ public final class KestrelAppState {
             target.setFavorite(previousFavorite, forAssetID: id)
         }
 
-        assets[idx].isFavorite = isFavorite
+        mutateAssetInPlace(at: idx) { $0.isFavorite = isFavorite }
         let asset = assets[idx]
         let activeCatalog = catalog
         let exporter = services.exporter
@@ -1145,9 +1728,7 @@ public final class KestrelAppState {
                     try await exporter.setApplePhotosFavorite(localIdentifier: localID, isFavorite: isFavorite)
                 } catch {
                     Self.logger.error("Failed to sync Apple Photos favorite for \(localID): \(error.localizedDescription)")
-                    if let revertIdx = self.assetIndexByID[asset.id], self.assets.indices.contains(revertIdx) {
-                        self.assets[revertIdx].isFavorite = previousFavorite
-                    }
+                    self.mutateAssetInPlace(id: asset.id) { $0.isFavorite = previousFavorite }
                     if let activeCatalog {
                         try? await activeCatalog.saveState(
                             assetID: asset.id,
@@ -1259,11 +1840,17 @@ public final class KestrelAppState {
 
         try? await catalog?.removeStates(for: deletedIDs)
 
+        var removals: [String: SpeciesPrediction?] = [:]
         for id in deletedIDs {
             thumbnailTasks[id]?.cancel()
             thumbnailTasks.removeValue(forKey: id)
             thumbnails.removeValue(forKey: id)
-            speciesPredictions.removeValue(forKey: id)
+            if speciesPredictions[id] != nil {
+                removals[id] = nil
+            }
+        }
+        if !removals.isEmpty {
+            applySpeciesPredictionUpdates(removals)
         }
         thumbnailLRUOrder.removeAll { deletedSet.contains($0) }
         pendingThumbnailQueue.removeAll { deletedSet.contains($0.id) }
@@ -1273,7 +1860,6 @@ public final class KestrelAppState {
             activeFrame = nil
             activeFrameAssetID = nil
             activeFallbackImage = nil
-            isDecodingFullImage = false
         }
 
         for grp in groups where grp.assetIDs.contains(where: { deletedSet.contains($0) }) {
@@ -1403,19 +1989,36 @@ public final class KestrelAppState {
         return false
     }
 
-    /// Number of unscanned photo groups eligible for batch wildlife identification.
+    /// Number of unscanned photo groups eligible for batch wildlife identification (`O(1)` memoized).
     public var unscannedWildlifeGroupCount: Int {
+        _ = (
+            assets.count,
+            groups.count,
+            groupFilter,
+            searchQuery,
+            speciesFilterLabel,
+            speciesFamilyFilterLabel,
+            insightsDrilldownFilter,
+            speciesPredictions.count
+        )
+        if let cached = cachedUnscannedWildlifeGroupCount {
+            return cached
+        }
         let lookup = assetsByIDSnapshot
         let filteredPool = filteredGroups
         let filteredUnscanned = filteredPool.reduce(into: 0) { count, grp in
             if !isGroupWildlifeScanned(grp, lookup: lookup) { count += 1 }
         }
+        let resolved: Int
         if filteredUnscanned > 0 || (speciesFilterLabel == nil && speciesFamilyFilterLabel == nil) {
-            return filteredUnscanned
+            resolved = filteredUnscanned
+        } else {
+            resolved = groups.reduce(into: 0) { count, grp in
+                if !isGroupWildlifeScanned(grp, lookup: lookup) { count += 1 }
+            }
         }
-        return groups.reduce(into: 0) { count, grp in
-            if !isGroupWildlifeScanned(grp, lookup: lookup) { count += 1 }
-        }
+        cachedUnscannedWildlifeGroupCount = resolved
+        return resolved
     }
 
     /// Cancels any active batch wildlife identification scan.
@@ -1424,6 +2027,8 @@ public final class KestrelAppState {
         wildlifeScanTask = nil
         activeWildlifeScanID = nil
         isScanningWildlife = false
+        wildlifeScanEstimatedSecondsRemaining = nil
+        showWildlifeProgressPopover = false
     }
 
     /// Runs wildlife identification on the currently selected photo (in `Loupe`) or selected group (in `Gallery`).
@@ -1453,14 +2058,43 @@ public final class KestrelAppState {
     public func rescanAllWildlife() {
         cancelWildlifeScan()
         let targetGroups = !filteredGroups.isEmpty ? filteredGroups : groups
-        let targetAssetIDs = Set(targetGroups.flatMap(\.assetIDs))
+        let targetAssetIDs = Array(Set(targetGroups.flatMap(\.assetIDs)))
         guard !targetAssetIDs.isEmpty else { return }
 
-        for idx in assets.indices where targetAssetIDs.contains(assets[idx].id) {
-            assets[idx].wildlifeScanCompleted = false
-            assets[idx].speciesLabel = nil
-            assets[idx].speciesFamily = nil
-            speciesPredictions.removeValue(forKey: assets[idx].id)
+        var resetWrites: [CatalogBatchWrite] = []
+        resetWrites.reserveCapacity(targetAssetIDs.count)
+        var predictionClears: [String: SpeciesPrediction?] = [:]
+
+        mutateAssetsInPlace(ids: targetAssetIDs, invalidatesFilters: true) { asset in
+            asset.wildlifeScanCompleted = false
+            asset.speciesLabel = nil
+            asset.speciesFamily = nil
+            resetWrites.append(
+                CatalogBatchWrite(
+                    assetID: asset.id,
+                    pickState: asset.pickState,
+                    speciesUpdate: .set(nil),
+                    familyUpdate: .set(nil),
+                    wildlifeScannedUpdate: .set(false)
+                )
+            )
+            if speciesPredictions[asset.id] != nil {
+                predictionClears[asset.id] = nil
+            }
+        }
+        if !predictionClears.isEmpty {
+            applySpeciesPredictionUpdates(predictionClears)
+        }
+
+        if !resetWrites.isEmpty {
+            let previousResetTask = wildlifeResetPersistenceTask
+            wildlifeResetPersistenceTask = Task { [weak self] in
+                _ = await previousResetTask?.value
+                guard let self else { return }
+                if let activeCatalog = try? await self.resolveCatalog() {
+                    try? await activeCatalog.saveStatesBatch(resetWrites)
+                }
+            }
         }
         scanUnscannedWildlife(automaticBackground: false)
     }
@@ -1502,6 +2136,8 @@ public final class KestrelAppState {
         isScanningWildlife = true
         wildlifeScanTotalCount = targets.count
         wildlifeScanCompletedCount = 0
+        wildlifeScanEstimatedSecondsRemaining = nil
+        wildlifeScanSightingsFoundCount = 0
 
         let photoSource = services.photoSource
         let speciesService = services.speciesID
@@ -1512,25 +2148,41 @@ public final class KestrelAppState {
                 if self.activeWildlifeScanID == scanID {
                     self.isScanningWildlife = false
                     self.activeWildlifeScanID = nil
+                    self.wildlifeScanEstimatedSecondsRemaining = nil
+                    self.showWildlifeProgressPopover = false
                 }
             }
 
+            _ = await self.wildlifeResetPersistenceTask?.value
             let activeCatalog = try? await self.resolveCatalog()
+            var emaSeconds: Double?
 
             for targetGroup in targets {
                 guard self.sourceGeneration == gen, !Task.isCancelled else { break }
 
                 let currentGroup = self.group(forID: targetGroup.id) ?? targetGroup
                 if self.isGroupWildlifeScanned(currentGroup, lookup: self.assetsByIDSnapshot) {
-                    self.wildlifeScanCompletedCount += 1
+                    emaSeconds = self.recordWildlifeScanStep(
+                        totalTargets: targets.count,
+                        emaSeconds: emaSeconds,
+                        stepStart: nil,
+                        measured: false
+                    )
                     continue
                 }
 
                 guard let keyAssetID = currentGroup.primaryAssetID ?? currentGroup.assetIDs.first,
                       let keyAsset = self.asset(forID: keyAssetID) else {
-                    self.wildlifeScanCompletedCount += 1
+                    emaSeconds = self.recordWildlifeScanStep(
+                        totalTargets: targets.count,
+                        emaSeconds: emaSeconds,
+                        stepStart: nil,
+                        measured: false
+                    )
                     continue
                 }
+
+                let stepStart = CFAbsoluteTimeGetCurrent()
 
                 let preview: CGImage
                 do {
@@ -1545,13 +2197,23 @@ public final class KestrelAppState {
                 } catch {
                     if automaticBackground {
                         // Cloud-evicted asset during automatic local-only scan: leave unscanned for manual scan.
-                        self.wildlifeScanCompletedCount += 1
+                        emaSeconds = self.recordWildlifeScanStep(
+                            totalTargets: targets.count,
+                            emaSeconds: emaSeconds,
+                            stepStart: nil,
+                            measured: false
+                        )
                         await Task.yield()
                         continue
                     } else if let cached = self.thumbnails[keyAsset.id] {
                         preview = cached
                     } else {
-                        self.wildlifeScanCompletedCount += 1
+                        emaSeconds = self.recordWildlifeScanStep(
+                            totalTargets: targets.count,
+                            emaSeconds: emaSeconds,
+                            stepStart: nil,
+                            measured: false
+                        )
                         await Task.yield()
                         continue
                     }
@@ -1575,7 +2237,12 @@ public final class KestrelAppState {
                     break
                 } catch {
                     Self.logger.error("Wildlife scan failed for group \(currentGroup.id): \(error.localizedDescription)")
-                    self.wildlifeScanCompletedCount += 1
+                    emaSeconds = self.recordWildlifeScanStep(
+                        totalTargets: targets.count,
+                        emaSeconds: emaSeconds,
+                        stepStart: stepStart,
+                        measured: true
+                    )
                     await Task.yield()
                     continue
                 }
@@ -1583,6 +2250,9 @@ public final class KestrelAppState {
                 guard self.sourceGeneration == gen, !Task.isCancelled else { break }
 
                 let isWildlife = prediction.primary.isWildlife
+                if isWildlife {
+                    self.wildlifeScanSightingsFoundCount += 1
+                }
                 let resolvedFamily: String?
                 if isWildlife {
                     if let fam = prediction.primary.familyName, !fam.isEmpty {
@@ -1599,40 +2269,51 @@ public final class KestrelAppState {
                     resolvedFamily = nil
                 }
 
-                var persistItems: [(id: String, pickState: PickState)] = []
-                for memberID in currentGroup.assetIDs {
-                    if let aIdx = self.assetIndexByID[memberID], self.assets.indices.contains(aIdx) {
-                        self.assets[aIdx].wildlifeScanCompleted = true
-                        if isWildlife {
-                            self.assets[aIdx].speciesLabel = prediction.primary.commonName
-                            self.assets[aIdx].speciesFamily = resolvedFamily
-                            self.speciesPredictions[memberID] = prediction
-                        }
-                        persistItems.append((memberID, self.assets[aIdx].pickState))
-                    }
-                }
+                var batchWrites: [CatalogBatchWrite] = []
+                batchWrites.reserveCapacity(currentGroup.assetIDs.count)
+                let speciesUpdate: CatalogFieldUpdate<String> = isWildlife
+                    ? .set(prediction.primary.commonName)
+                    : .unchanged
+                let familyUpdate: CatalogFieldUpdate<String> = isWildlife
+                    ? .set(resolvedFamily)
+                    : .unchanged
 
-                if let activeCatalog, !persistItems.isEmpty {
-                    let speciesUpdate: CatalogFieldUpdate<String> = isWildlife
-                        ? .set(prediction.primary.commonName)
-                        : .unchanged
-                    let familyUpdate: CatalogFieldUpdate<String> = isWildlife
-                        ? .set(resolvedFamily)
-                        : .unchanged
-                    for item in persistItems {
-                        try? await activeCatalog.saveState(
-                            assetID: item.id,
-                            pickState: item.pickState,
-                            sharpnessUpdate: .unchanged,
+                self.mutateAssetsInPlace(ids: currentGroup.assetIDs, invalidatesFilters: true) { asset in
+                    asset.wildlifeScanCompleted = true
+                    if isWildlife {
+                        asset.speciesLabel = prediction.primary.commonName
+                        asset.speciesFamily = resolvedFamily
+                    }
+                    batchWrites.append(
+                        CatalogBatchWrite(
+                            assetID: asset.id,
+                            pickState: asset.pickState,
                             speciesUpdate: speciesUpdate,
-                            favoriteUpdate: .unchanged,
                             familyUpdate: familyUpdate,
                             wildlifeScannedUpdate: .set(true)
                         )
-                    }
+                    )
                 }
 
-                self.wildlifeScanCompletedCount += 1
+                if isWildlife {
+                    var predUpdates: [String: SpeciesPrediction?] = [:]
+                    predUpdates.reserveCapacity(currentGroup.assetIDs.count)
+                    for memberID in currentGroup.assetIDs where self.assetIndexByID[memberID] != nil {
+                        predUpdates[memberID] = prediction
+                    }
+                    self.applySpeciesPredictionUpdates(predUpdates)
+                }
+
+                if let activeCatalog, !batchWrites.isEmpty {
+                    try? await activeCatalog.saveStatesBatch(batchWrites)
+                }
+
+                emaSeconds = self.recordWildlifeScanStep(
+                    totalTargets: targets.count,
+                    emaSeconds: emaSeconds,
+                    stepStart: stepStart,
+                    measured: true
+                )
                 await Task.yield()
             }
 
@@ -1640,6 +2321,29 @@ public final class KestrelAppState {
                 self.showTransientHUD("Wildlife Identification Complete")
             }
         }
+    }
+
+    private func recordWildlifeScanStep(
+        totalTargets: Int,
+        emaSeconds: Double?,
+        stepStart: CFAbsoluteTime?,
+        measured: Bool
+    ) -> Double? {
+        wildlifeScanCompletedCount += 1
+        var updatedEMA = emaSeconds
+        if measured, let stepStart {
+            let stepSeconds = max(0.001, CFAbsoluteTimeGetCurrent() - stepStart)
+            if let prev = updatedEMA {
+                updatedEMA = 0.25 * stepSeconds + 0.75 * prev
+            } else {
+                updatedEMA = stepSeconds
+            }
+        }
+        if let ema = updatedEMA {
+            let remainingGroups = max(0, totalTargets - wildlifeScanCompletedCount)
+            wildlifeScanEstimatedSecondsRemaining = ema * Double(remainingGroups)
+        }
+        return updatedEMA
     }
 
     // MARK: - True 1:1 Zoom Math
@@ -1723,6 +2427,11 @@ public final class KestrelAppState {
 
     // MARK: - Bounded Thumbnail Pipeline (LIFO Viewport Prioritization)
 
+    /// Enqueues a bounded LIFO thumbnail fetch (`320 px`) for `asset` if not already cached or in flight,
+    /// touching LRU recency when cached and dropping stale off-screen requests beyond `maxPendingThumbnails`.
+    ///
+    /// Args:
+    ///   asset: `PhotoAsset` requiring a gallery, filmstrip, or map-pin thumbnail.
     public func requestThumbnailIfNeeded(for asset: PhotoAsset) {
         if thumbnails[asset.id] != nil {
             touchThumbnailLRU(asset.id)
@@ -1787,38 +2496,79 @@ public final class KestrelAppState {
 
     // MARK: - Decoupled Progressive Frame Decode
 
-    private func loadFullResolution(for assetID: String, fullSensorResolution: Bool) {
+    private func loadFullResolution(
+        for assetID: String,
+        fullSensorResolution: Bool,
+        isRapidScrub: Bool = false
+    ) {
         decodeTask?.cancel()
         guard let asset = asset(forID: assetID) else { return }
 
-        isDecodingFullImage = true
+        let targetTier: FrameQualityTier = fullSensorResolution ? .fullSensor : .working4K
+        if activeFrameAssetID == assetID,
+           let current = activeFrame,
+           current.tier >= targetTier {
+            downloadProgress = nil
+            return
+        }
+
         let renderer = services.imageRenderer
         let photoSource = services.photoSource
 
         decodeTask = Task {
             do {
-                // Stage 1 (<15 ms): Display fast preview immediately so canvas never shows a stale photo.
-                if self.activeFrameAssetID != assetID {
-                    if let existingThumb = self.thumbnails[assetID] {
-                        self.activeFallbackImage = existingThumb
-                        if let previewFrame = try? await renderer.uploadPreview(existingThumb),
-                           !Task.isCancelled, self.selectedAssetID == assetID, self.activeFrameAssetID != assetID {
-                            self.activeFrame = previewFrame
+                // Stage 0 (< 0.4 ms): On scrub cache miss, upload any in-memory 320px thumbnail to GPU immediately
+                // so MetalImageViewport renders without waiting for cold disk / PhotoKit scrub decode.
+                if self.activeFrameAssetID != assetID,
+                   let existingThumb = self.thumbnails[assetID] {
+                    self.activeFallbackImage = existingThumb
+                    if let previewFrame = try? await renderer.uploadPreview(existingThumb),
+                       !Task.isCancelled,
+                       self.selectedAssetID == assetID,
+                       self.activeFrameAssetID != assetID {
+                        self.activeFrame = previewFrame
+                        self.activeFrameAssetID = assetID
+                    }
+                }
+
+                // Stage 1 (< 8 ms): Display Tier 1.5 embedded-JPEG / preheated-PhotoKit scrub texture immediately.
+                if self.activeFrameAssetID != assetID || (self.activeFrame?.tier ?? .thumbnail) < .fastScrub {
+                    if let scrubFrame = try? await renderer.decodeScrubPreviewFrame(for: asset, maxPixelSize: 2048),
+                       !Task.isCancelled,
+                       self.selectedAssetID == assetID {
+                        if self.activeFrameAssetID != assetID || (self.activeFrame?.tier ?? .thumbnail) < scrubFrame.tier {
+                            self.activeFrame = scrubFrame
                             self.activeFrameAssetID = assetID
                         }
-                    } else if let fastThumb = try? await photoSource.loadThumbnail(for: asset, maxPixelSize: 640, fastFormat: true),
-                              !Task.isCancelled, self.selectedAssetID == assetID {
-                        self.activeFallbackImage = fastThumb
-                        if self.activeFrameAssetID != assetID,
-                           let previewFrame = try? await renderer.uploadPreview(fastThumb),
+                    } else if !Task.isCancelled, self.selectedAssetID == assetID, self.activeFrameAssetID != assetID {
+                        if let fastThumb = try? await photoSource.loadThumbnail(for: asset, maxPixelSize: 640, fastFormat: true),
                            !Task.isCancelled, self.selectedAssetID == assetID {
-                            self.activeFrame = previewFrame
-                            self.activeFrameAssetID = assetID
+                            self.activeFallbackImage = fastThumb
+                            if self.activeFrameAssetID != assetID,
+                               let previewFrame = try? await renderer.uploadPreview(fastThumb),
+                               !Task.isCancelled, self.selectedAssetID == assetID {
+                                self.activeFrame = previewFrame
+                                self.activeFrameAssetID = assetID
+                            }
                         }
                     }
                 }
 
                 try Task.checkCancellation()
+
+                // Settle gate: debounce heavy Tier-2 16-bit 4K CIRAWFilter demosaicing while arrow key is held down.
+                if isRapidScrub {
+                    try await Task.sleep(for: .milliseconds(120))
+                    try Task.checkCancellation()
+                }
+
+                guard self.selectedAssetID == assetID else { return }
+                if self.activeFrameAssetID == assetID,
+                   let current = self.activeFrame,
+                   current.tier >= targetTier {
+                    self.downloadProgress = nil
+                    return
+                }
 
                 // Stage 2: Full Tier 2 decode through decoupled `ImageRenderService`.
                 let decoded = try await renderer.decodeFrame(for: asset, fullSensor: fullSensorResolution) { progress in
@@ -1833,18 +2583,24 @@ public final class KestrelAppState {
                 guard self.selectedAssetID == assetID else { return }
 
                 if let idx = self.assetIndexByID[assetID], self.assets.indices.contains(idx) {
-                    if let updatedMeta = decoded.updatedMetadata {
-                        self.assets[idx].metadata = updatedMeta
-                    }
-                    if let resolvedName = decoded.resolvedFilename {
-                        self.assets[idx].filename = resolvedName
+                    let metaChanged = decoded.updatedMetadata != nil && self.assets[idx].metadata != decoded.updatedMetadata
+                    let nameChanged = decoded.resolvedFilename != nil && self.assets[idx].filename != decoded.resolvedFilename
+                    if metaChanged || nameChanged {
+                        let hasSearch = !self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        self.mutateAssetInPlace(id: assetID, invalidatesFilters: hasSearch) { target in
+                            if let updatedMeta = decoded.updatedMetadata {
+                                target.metadata = updatedMeta
+                            }
+                            if let resolvedName = decoded.resolvedFilename {
+                                target.filename = resolvedName
+                            }
+                        }
                     }
                 }
 
                 self.activeFrame = decoded.frame
                 self.activeFrameAssetID = assetID
                 self.downloadProgress = nil
-                self.isDecodingFullImage = false
             } catch is CancellationError {
                 return
             } catch {
@@ -1853,7 +2609,6 @@ public final class KestrelAppState {
                     self.activeFrame = nil
                 }
                 self.downloadProgress = nil
-                self.isDecodingFullImage = false
                 self.errorMessage = error.localizedDescription
                 Self.logger.error("Full-res decode failed for \(assetID): \(error.localizedDescription)")
             }
@@ -1896,8 +2651,8 @@ public final class KestrelAppState {
 
     private func applyLoadedAssets(_ loaded: [PhotoAsset], generation: UInt64) async {
         groupRefinementTask?.cancel()
+        sceneTagIndexingTask?.cancel()
         activeGroupScoringTask?.cancel()
-        burstScoringTask?.cancel()
         cancelWildlifeScan()
         self.assets = loaded
         self.insightsDrilldownFilter = nil
@@ -1986,6 +2741,7 @@ public final class KestrelAppState {
 
         let multiFrameChunkIndices = chunks.indices.filter { chunks[$0].hasMultiFrameEpisode }
         guard !multiFrameChunkIndices.isEmpty else {
+            self.startBackgroundSceneTagIndexing(generation: generation)
             if self.autoIdentifyWildlifeOnOpen {
                 self.scanUnscannedWildlife(automaticBackground: true)
             }
@@ -2004,27 +2760,28 @@ public final class KestrelAppState {
 
         let photoSource = services.photoSource
         let activeCatalog = catalog
-        isRankingBursts = true
 
         groupRefinementTask = Task { [weak self] in
             guard let self else { return }
-            defer {
-                if self.sourceGeneration == generation {
-                    self.isRankingBursts = false
+
+            // Single linear O(Groups) monotonic cursor pass (< 2 ms at 100k scale) mapping baseline groups into chunks.
+            var groupsByChunk = Array(repeating: [PhotoGroup](), count: chunks.count)
+            var chunkCursor = 0
+            for grp in baselineGroups {
+                guard let firstID = grp.assetIDs.first,
+                      let assetIdx = self.assetIndexByID[firstID] else { continue }
+                while chunkCursor + 1 < chunks.count && assetIdx >= chunks[chunkCursor].assetRange.upperBound {
+                    chunkCursor += 1
+                }
+                if chunkCursor < chunks.count && chunks[chunkCursor].assetRange.contains(assetIdx) {
+                    groupsByChunk[chunkCursor].append(grp)
                 }
             }
 
-            // Initialize per-chunk group segments from Stage 1 baseline groups so refined chunks splice cleanly in O(chunks).
-            var groupsByChunk: [[PhotoGroup]] = chunks.map { chunk in
-                let chunkAssets = Array(loaded[chunk.assetRange])
-                let idSet = Set(chunkAssets.map(\.id))
-                return baselineGroups.filter { grp in
-                    guard let firstID = grp.assetIDs.first else { return false }
-                    return idSet.contains(firstID)
-                }
-            }
+            var lastPublishTime = CFAbsoluteTimeGetCurrent()
+            var hasUnpublishedGroupChanges = false
 
-            for chunkIndex in executionOrder {
+            for (orderPos, chunkIndex) in executionOrder.enumerated() {
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
                 let chunk = chunks[chunkIndex]
                 // Pull latest asset metadata/scores (in case catalog or on-demand scoring already populated scores).
@@ -2082,21 +2839,21 @@ public final class KestrelAppState {
                     }
 
                     if let activeCatalog, !newChunkScores.isEmpty {
-                        let scoresToPersist = newChunkScores
                         let chunkLookup = Dictionary(
                             chunkAssets.map { ($0.id, $0) },
                             uniquingKeysWith: { first, _ in first }
                         )
-                        Task.detached(priority: .background) {
-                            for (assetID, score) in scoresToPersist {
-                                if let existing = chunkLookup[assetID] {
-                                    try? await activeCatalog.saveState(
-                                        assetID: assetID,
-                                        pickState: existing.pickState,
-                                        sharpnessScore: score,
-                                        speciesLabel: existing.speciesLabel
-                                    )
-                                }
+                        let writes: [CatalogBatchWrite] = newChunkScores.compactMap { assetID, score in
+                            guard let existing = chunkLookup[assetID] else { return nil }
+                            return CatalogBatchWrite(
+                                assetID: assetID,
+                                pickState: existing.pickState,
+                                sharpnessUpdate: .set(score)
+                            )
+                        }
+                        if !writes.isEmpty {
+                            Task.detached(priority: .background) {
+                                try? await activeCatalog.saveStatesBatch(writes)
                             }
                         }
                     }
@@ -2104,27 +2861,158 @@ public final class KestrelAppState {
 
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
 
-                for (assetID, score) in newChunkScores {
-                    if let aIdx = self.assetIndexByID[assetID], self.assets.indices.contains(aIdx) {
-                        self.assets[aIdx].sharpnessScore = score
+                if !newChunkScores.isEmpty {
+                    self.mutateAssetsInPlace(ids: Array(newChunkScores.keys), invalidatesFilters: false) { asset in
+                        if let score = newChunkScores[asset.id] {
+                            asset.sharpnessScore = score
+                        }
                     }
                 }
 
                 groupsByChunk[chunkIndex] = finalChunkGroups
-                let currentAssetID = self.selectedAssetID
-                self.groups = groupsByChunk.flatMap { $0 }
-
-                if let currentAssetID,
-                   let ownerGroupID = self.owningGroupIDByAssetID[currentAssetID] {
-                    self.selectedGroupID = ownerGroupID
+                let now = CFAbsoluteTimeGetCurrent()
+                if orderPos == 0 || (now - lastPublishTime) >= 0.30 {
+                    let currentAssetID = self.selectedAssetID
+                    self.groups = groupsByChunk.flatMap { $0 }
+                    if let currentAssetID,
+                       let ownerGroupID = self.owningGroupIDByAssetID[currentAssetID] {
+                        self.selectedGroupID = ownerGroupID
+                    }
+                    lastPublishTime = now
+                    hasUnpublishedGroupChanges = false
+                } else {
+                    hasUnpublishedGroupChanges = true
                 }
 
                 await Task.yield()
             }
 
-            if self.sourceGeneration == generation, !Task.isCancelled, self.autoIdentifyWildlifeOnOpen {
-                self.scanUnscannedWildlife(automaticBackground: true)
+            if hasUnpublishedGroupChanges, self.sourceGeneration == generation, !Task.isCancelled {
+                let currentAssetID = self.selectedAssetID
+                self.groups = groupsByChunk.flatMap { $0 }
+                if let currentAssetID,
+                   let ownerGroupID = self.owningGroupIDByAssetID[currentAssetID] {
+                    self.selectedGroupID = ownerGroupID
+                }
+                hasUnpublishedGroupChanges = false
             }
+
+            if self.sourceGeneration == generation, !Task.isCancelled {
+                self.startBackgroundSceneTagIndexing(generation: generation)
+                if self.autoIdentifyWildlifeOnOpen {
+                    self.scanUnscannedWildlife(automaticBackground: true)
+                }
+            }
+        }
+    }
+
+    /// Indexes coarse biological & scene tags (`"bird"`, `"plant"`, `"flower"`, `"mountain"`, etc.)
+    /// in the background using fast local `384px` thumbnails (`allowNetworkAccess: false`, `~2 ms/group` on ANE)
+    /// and persists them to `SidecarCatalog` so `⌘F` search works immediately across the library.
+    private func startBackgroundSceneTagIndexing(generation: UInt64) {
+        sceneTagIndexingTask?.cancel()
+        let snapshotGroups = Array(groups.reversed())
+        guard !snapshotGroups.isEmpty else { return }
+
+        let photoSource = services.photoSource
+        let speciesService = services.speciesID
+
+        sceneTagIndexingTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let activeCatalog = try? await self.resolveCatalog()
+            var pendingUpdates: [(memberIDs: [String], tags: [String])] = []
+            var lastFlushTime = CFAbsoluteTimeGetCurrent()
+
+            for grp in snapshotGroups {
+                guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+                let currentGroup = self.group(forID: grp.id) ?? grp
+                guard let keyID = currentGroup.primaryAssetID ?? currentGroup.assetIDs.first,
+                      let keyAsset = self.asset(forID: keyID),
+                      !keyAsset.sceneTagsIndexed else {
+                    continue
+                }
+
+                let thumb: CGImage
+                do {
+                    thumb = try await photoSource.loadThumbnail(
+                        for: keyAsset,
+                        maxPixelSize: 384,
+                        fastFormat: true,
+                        allowNetworkAccess: false
+                    )
+                } catch is CancellationError {
+                    return
+                } catch {
+                    continue
+                }
+
+                guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+                let tags = await speciesService.extractCoarseSceneTags(from: thumb)
+                guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+
+                pendingUpdates.append((currentGroup.assetIDs, tags))
+                let now = CFAbsoluteTimeGetCurrent()
+                if pendingUpdates.count >= 64 || (now - lastFlushTime) >= 0.35 {
+                    let batch = pendingUpdates
+                    pendingUpdates.removeAll(keepingCapacity: true)
+                    lastFlushTime = now
+                    await self.applyAndPersistSceneTagBatch(
+                        batch,
+                        generation: generation,
+                        catalog: activeCatalog
+                    )
+                    await Task.yield()
+                }
+            }
+
+            if !pendingUpdates.isEmpty {
+                await self.applyAndPersistSceneTagBatch(
+                    pendingUpdates,
+                    generation: generation,
+                    catalog: activeCatalog
+                )
+            }
+        }
+    }
+
+    private func applyAndPersistSceneTagBatch(
+        _ batch: [(memberIDs: [String], tags: [String])],
+        generation: UInt64,
+        catalog activeCatalog: SidecarCatalog?
+    ) async {
+        guard !batch.isEmpty, sourceGeneration == generation, !Task.isCancelled else { return }
+
+        var tagsByID: [String: [String]] = [:]
+        var targetIDs: [String] = []
+        for entry in batch {
+            for memberID in entry.memberIDs where tagsByID[memberID] == nil {
+                tagsByID[memberID] = entry.tags
+                targetIDs.append(memberID)
+            }
+        }
+        guard !targetIDs.isEmpty else { return }
+
+        var catalogWrites: [CatalogBatchWrite] = []
+        catalogWrites.reserveCapacity(targetIDs.count)
+        let hasActiveSearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        mutateAssetsInPlace(ids: targetIDs, invalidatesFilters: hasActiveSearch) { asset in
+            guard let tags = tagsByID[asset.id] else { return }
+            if !asset.sceneTagsIndexed || asset.sceneTags != tags {
+                asset.sceneTags = tags
+                asset.sceneTagsIndexed = true
+                catalogWrites.append(
+                    CatalogBatchWrite(
+                        assetID: asset.id,
+                        pickState: asset.pickState,
+                        sceneTagsUpdate: CatalogBatchWrite.makeSceneTagsUpdate(tags)
+                    )
+                )
+            }
+        }
+
+        if let activeCatalog, !catalogWrites.isEmpty, !Task.isCancelled {
+            try? await activeCatalog.saveStatesBatch(catalogWrites)
         }
     }
 
@@ -2165,9 +3053,9 @@ public final class KestrelAppState {
             }.value
 
             guard self.sourceGeneration == generation, !Task.isCancelled else { return }
-            for (assetID, score) in ranked.scores {
-                if let aIdx = self.assetIndexByID[assetID], self.assets.indices.contains(aIdx) {
-                    self.assets[aIdx].sharpnessScore = score
+            self.mutateAssetsInPlace(ids: Array(ranked.scores.keys), invalidatesFilters: false) { asset in
+                if let score = ranked.scores[asset.id] {
+                    asset.sharpnessScore = score
                 }
             }
             if let recommended = ranked.groups.first?.recommendedAssetID,
@@ -2178,16 +3066,17 @@ public final class KestrelAppState {
 
             if let activeCatalog, !ranked.scores.isEmpty {
                 let lookup = Dictionary(memberAssets.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-                Task.detached(priority: .utility) {
-                    for (assetID, score) in ranked.scores {
-                        if let existing = lookup[assetID] {
-                            try? await activeCatalog.saveState(
-                                assetID: assetID,
-                                pickState: existing.pickState,
-                                sharpnessScore: score,
-                                speciesLabel: existing.speciesLabel
-                            )
-                        }
+                let writes: [CatalogBatchWrite] = ranked.scores.compactMap { assetID, score in
+                    guard let existing = lookup[assetID] else { return nil }
+                    return CatalogBatchWrite(
+                        assetID: assetID,
+                        pickState: existing.pickState,
+                        sharpnessUpdate: .set(score)
+                    )
+                }
+                if !writes.isEmpty {
+                    Task.detached(priority: .utility) {
+                        try? await activeCatalog.saveStatesBatch(writes)
                     }
                 }
             }
@@ -2218,6 +3107,12 @@ public final class KestrelAppState {
                     if let fav = state.isFavorite {
                         copy.isFavorite = fav
                     }
+                    if !state.sceneTags.isEmpty {
+                        copy.sceneTags = state.sceneTags
+                    }
+                    if state.sceneTagsIndexed {
+                        copy.sceneTagsIndexed = state.sceneTagsIndexed
+                    }
                 }
                 return copy
             }
@@ -2231,21 +3126,28 @@ public final class KestrelAppState {
     private func clearCurrentImages() {
         groupRefinementTask?.cancel()
         groupRefinementTask = nil
+        sceneTagIndexingTask?.cancel()
+        sceneTagIndexingTask = nil
         activeGroupScoringTask?.cancel()
         activeGroupScoringTask = nil
         cancelWildlifeScan()
+        wildlifeScanSightingsFoundCount = 0
         decodeTask?.cancel()
-        burstScoringTask?.cancel()
         ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)
+        InspectorSpeciesController.shared(for: self).cancelActiveTasks()
         LoupeCompareController.shared(for: self).teardown()
         thumbnailTasks.values.forEach { $0.cancel() }
         thumbnailTasks.removeAll()
         pendingThumbnailQueue.removeAll()
         thumbnails.removeAll()
         thumbnailLRUOrder.removeAll()
+        services.photoSource.clearSourceCaches()
         services.imageRenderer.clearCaches()
         assets = []
         groups = []
+        focusStackLRUOrder.removeAll()
+        panoramaLRUOrder.removeAll()
+        speciesPredictionLRUOrder.removeAll()
         focusStackResults.removeAll()
         excludedFocusSliceIDs.removeAll()
         panoramaResults.removeAll()
@@ -2257,7 +3159,6 @@ public final class KestrelAppState {
         activeFrameAssetID = nil
         activeFallbackImage = nil
         downloadProgress = nil
-        isRankingBursts = false
         isCompareModeActive = false
         compareCandidateAssetID = nil
         selectedGroupID = nil

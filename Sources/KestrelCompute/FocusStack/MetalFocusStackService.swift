@@ -68,7 +68,8 @@ private struct AccumulateUniforms {
 }
 
 private struct CoverageUniforms {
-    var size: SIMD2<UInt32>
+    var dstSize: SIMD2<UInt32>
+    var srcSize: SIMD2<UInt32>
     var sliceCount: UInt32
     var pad: UInt32 = 0
 }
@@ -146,6 +147,8 @@ private final class FocusStackMetalPipelines: @unchecked Sendable {
 /// Automatically falls back to an equivalent Accelerate/CPU streaming Laplacian pyramid engine
 /// when `MTLCreateSystemDefaultDevice() == nil` (e.g., headless CI).
 public final class MetalFocusStackService: FocusStackService, @unchecked Sendable {
+    private static let maxDiagnosticOverlayDimension: Int = 4096
+
     private let providedMetalContext: MetalContext?
     private let rawDecoder: any RAWDecoder
     private let customSliceLoader: FocusStackSliceLoader?
@@ -153,6 +156,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
 
     private let lock = NSLock()
     private var cachedPipelines: FocusStackMetalPipelines?
+    private var cachedFallbackCIContext: CIContext?
     private var didAttemptMetalInit: Bool = false
 
     /// Creates an Apple Silicon Metal focus-stacking service.
@@ -287,6 +291,11 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         rawDecoder: any RAWDecoder = AppleRAWDecoder()
     ) -> FocusStackSliceLoader {
         let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let sharedCIContext = CIContext(options: [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? p3,
+            .outputColorSpace: p3,
+            .cacheIntermediates: false
+        ])
         return { asset, maxDimension in
             try Task.checkCancellation()
             switch asset.origin {
@@ -296,7 +305,8 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                     assetID: asset.id,
                     maxDimension: maxDimension,
                     rawDecoder: rawDecoder,
-                    colorSpace: p3
+                    colorSpace: p3,
+                    ciContext: sharedCIContext
                 )
             case .photoLibrary:
                 throw FocusStackError.photoLibraryLoaderRequired(assetID: asset.id)
@@ -433,22 +443,31 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             )
             workW = decoded.texture.width
             workH = decoded.texture.height
-            // Produce reference preview CGImage from anchor texture for Before/After Split UI.
+            // Produce <= 4096 px reference preview CGImage from anchor texture for Before/After Split UI.
             referencePreview = try await readback8BitPreview(
                 from: decoded.texture,
-                pipelines: pipelines
+                pipelines: pipelines,
+                maxDimension: Self.maxDiagnosticOverlayDimension
             )
             anchorDecoded = decoded
         }
         let dims = Self.pyramidDimensions(width: workW, height: workH)
 
-        // Build ~0.5 MB grayscale proxy for anchor alignment.
-        guard let anchorProxy = AlignmentProxy.make(from: referencePreview, maxDimension: 640) else {
+        // Build ~0.5 MB grayscale proxy for anchor alignment while preserving true full working dimensions.
+        guard let rawAnchorProxy = AlignmentProxy.make(from: referencePreview, maxDimension: 640) else {
             throw FocusStackError.imageDecodeFailed(
                 assetID: anchorAsset.id,
                 reason: "Unable to create anchor alignment proxy."
             )
         }
+        let anchorProxy = AlignmentProxy(
+            width: rawAnchorProxy.width,
+            height: rawAnchorProxy.height,
+            fullWidth: workW,
+            fullHeight: workH,
+            luma: rawAnchorProxy.luma,
+            cgImage: rawAnchorProxy.cgImage
+        )
 
         // Allocate streaming GPU pyramid accumulators and single reusable scratch pyramid (O(1) w.r.t. N).
         var accumBand: [MTLTexture] = []
@@ -490,8 +509,8 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             usage: [.shaderRead, .shaderWrite]
         )
 
-        // Clear accumulators and winner buffers on GPU.
-        try await encodeAndCommit(queue: context.commandQueue) { cb in
+        // Clear accumulators and winner buffers on isolated background GPU queue.
+        try await encodeAndCommit(queue: context.decodeCommandQueue) { cb in
             guard let enc = cb.makeComputeCommandEncoder() else {
                 throw FocusStackError.metalPipelineError("Failed creating clear compute encoder.")
             }
@@ -612,7 +631,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             try Task.checkCancellation()
             onProgress(.fusing, baseProgress + 0.65 * sliceSpan)
 
-            try await encodeAndCommit(queue: context.commandQueue) { cb in
+            try await encodeAndCommit(queue: context.decodeCommandQueue) { cb in
                 guard let enc = cb.makeComputeCommandEncoder() else {
                     throw FocusStackError.metalPipelineError("Failed creating fusion compute encoder.")
                 }
@@ -726,7 +745,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         if dims.count == 1 {
             fusedTexture = accumBand[0]
         } else {
-            try await encodeAndCommit(queue: context.commandQueue) { cb in
+            try await encodeAndCommit(queue: context.decodeCommandQueue) { cb in
                 guard let enc = cb.makeComputeCommandEncoder() else {
                     throw FocusStackError.metalPipelineError("Failed creating pyramid collapse encoder.")
                 }
@@ -749,7 +768,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             fusedTexture = sliceGaussian[0]
         }
 
-        // Stage 5: Finalize 16-bit Display P3 fused master + color-coded Source Coverage Map.
+        // Stage 5: Finalize full-resolution 16-bit Display P3 fused master + <= 4096 px Source Coverage Map.
         try Task.checkCancellation()
         onProgress(.encoding, 0.94)
 
@@ -765,10 +784,15 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             throw FocusStackError.metalPipelineError("Unable to allocate 16-bit output texture.")
         }
 
-        let sharedMapDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
+        let (covW, covH) = Self.cappedDimensions(
             width: workW,
             height: workH,
+            maxDimension: Self.maxDiagnosticOverlayDimension
+        )
+        let sharedMapDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: covW,
+            height: covH,
             mipmapped: false
         )
         sharedMapDesc.usage = [.shaderWrite, .shaderRead]
@@ -777,7 +801,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             throw FocusStackError.metalPipelineError("Unable to allocate coverage map texture.")
         }
 
-        try await encodeAndCommit(queue: context.commandQueue) { cb in
+        try await encodeAndCommit(queue: context.decodeCommandQueue) { cb in
             guard let enc = cb.makeComputeCommandEncoder() else {
                 throw FocusStackError.metalPipelineError("Failed creating finalization encoder.")
             }
@@ -793,7 +817,8 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             Self.dispatch2D(encoder: enc, pipeline: pipelines.finalize16Bit, width: workW, height: workH)
 
             var mapU = CoverageUniforms(
-                size: SIMD2<UInt32>(UInt32(workW), UInt32(workH)),
+                dstSize: SIMD2<UInt32>(UInt32(covW), UInt32(covH)),
+                srcSize: SIMD2<UInt32>(UInt32(workW), UInt32(workH)),
                 sliceCount: UInt32(sliceCount)
             )
             enc.setComputePipelineState(pipelines.renderCoverageMap)
@@ -801,7 +826,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             enc.setTexture(fusedTexture, index: 1)
             enc.setTexture(coverageTex, index: 2)
             enc.setBytes(&mapU, length: MemoryLayout<CoverageUniforms>.stride, index: 0)
-            Self.dispatch2D(encoder: enc, pipeline: pipelines.renderCoverageMap, width: workW, height: workH)
+            Self.dispatch2D(encoder: enc, pipeline: pipelines.renderCoverageMap, width: covW, height: covH)
 
             enc.endEncoding()
         }
@@ -1008,7 +1033,8 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                     assetID: asset.id,
                     maxDimension: maxDimension,
                     rawDecoder: rawDecoder,
-                    colorSpace: metalContext.displayP3ColorSpace
+                    colorSpace: metalContext.displayP3ColorSpace,
+                    ciContext: metalContext.ciContext
                 )
                 return try await uploadCGImageToNonMipTexture(
                     cgImage: cg,
@@ -1046,10 +1072,32 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                 assetID: asset.id,
                 maxDimension: maxDimension,
                 rawDecoder: rawDecoder,
-                colorSpace: displayP3ColorSpace
+                colorSpace: displayP3ColorSpace,
+                ciContext: resolveDecodeCIContext()
             )
         case .photoLibrary:
             throw FocusStackError.photoLibraryLoaderRequired(assetID: asset.id)
+        }
+    }
+
+    private func resolveDecodeCIContext() -> CIContext {
+        if let ctx = providedMetalContext?.ciContext {
+            return ctx
+        }
+        return lock.withLock {
+            if let pipelineCtx = cachedPipelines?.context.ciContext {
+                return pipelineCtx
+            }
+            if let existing = cachedFallbackCIContext {
+                return existing
+            }
+            let created = CIContext(options: [
+                .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? displayP3ColorSpace,
+                .outputColorSpace: displayP3ColorSpace,
+                .cacheIntermediates: false
+            ])
+            cachedFallbackCIContext = created
+            return created
         }
     }
 
@@ -1058,16 +1106,12 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         assetID: String,
         maxDimension: Int?,
         rawDecoder: any RAWDecoder,
-        colorSpace: CGColorSpace
+        colorSpace: CGColorSpace,
+        ciContext: CIContext
     ) async throws -> CGImage {
         try Task.checkCancellation()
         return try await Task.detached(priority: .userInitiated) {
             let isRAW = EXIFExtractor.isRAWURL(url)
-            let ciContext = CIContext(options: [
-                .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? colorSpace,
-                .outputColorSpace: colorSpace,
-                .cacheIntermediates: false
-            ])
 
             var ciImage: CIImage?
             if isRAW, let rawFilter = CIRAWFilter(imageURL: url) {
@@ -1248,7 +1292,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             throw FocusStackError.metalPipelineError("Unable to allocate alignment proxy texture.")
         }
 
-        try await encodeAndCommit(queue: pipelines.context.commandQueue) { cb in
+        try await encodeAndCommit(queue: pipelines.context.decodeCommandQueue) { cb in
             guard let enc = cb.makeComputeCommandEncoder() else {
                 throw FocusStackError.metalPipelineError("Failed creating alignment proxy encoder.")
             }
@@ -1278,16 +1322,30 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         )
     }
 
+    private static func cappedDimensions(width: Int, height: Int, maxDimension: Int) -> (width: Int, height: Int) {
+        let maxSide = max(width, height)
+        guard maxDimension > 0, maxSide > maxDimension else {
+            return (max(1, width), max(1, height))
+        }
+        let scale = Double(maxDimension) / Double(maxSide)
+        return (
+            max(1, Int((Double(width) * scale).rounded())),
+            max(1, Int((Double(height) * scale).rounded()))
+        )
+    }
+
     private func readback8BitPreview(
         from sourceTexture: MTLTexture,
-        pipelines: FocusStackMetalPipelines
+        pipelines: FocusStackMetalPipelines,
+        maxDimension: Int = maxDiagnosticOverlayDimension
     ) async throws -> CGImage {
-        let w = sourceTexture.width
-        let h = sourceTexture.height
+        let srcW = sourceTexture.width
+        let srcH = sourceTexture.height
+        let (outW, outH) = Self.cappedDimensions(width: srcW, height: srcH, maxDimension: maxDimension)
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm,
-            width: w,
-            height: h,
+            width: outW,
+            height: outH,
             mipmapped: false
         )
         desc.usage = [.shaderWrite, .shaderRead]
@@ -1296,19 +1354,20 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             throw FocusStackError.metalPipelineError("Unable to allocate 8-bit preview texture.")
         }
 
-        try await encodeAndCommit(queue: pipelines.context.commandQueue) { cb in
+        try await encodeAndCommit(queue: pipelines.context.decodeCommandQueue) { cb in
             guard let enc = cb.makeComputeCommandEncoder() else {
                 throw FocusStackError.metalPipelineError("Failed creating preview encoder.")
             }
             var u = LevelSizeUniforms(
-                levelSize: SIMD2<UInt32>(UInt32(w), UInt32(h)),
-                coarseSize: .zero
+                levelSize: SIMD2<UInt32>(UInt32(outW), UInt32(outH)),
+                coarseSize: SIMD2<UInt32>(UInt32(srcW), UInt32(srcH))
             )
-            enc.setComputePipelineState(pipelines.finalize8Bit)
+            let pipeline = (outW == srcW && outH == srcH) ? pipelines.finalize8Bit : pipelines.makeProxy8Bit
+            enc.setComputePipelineState(pipeline)
             enc.setTexture(sourceTexture, index: 0)
             enc.setTexture(sharedTex, index: 1)
             enc.setBytes(&u, length: MemoryLayout<LevelSizeUniforms>.stride, index: 0)
-            Self.dispatch2D(encoder: enc, pipeline: pipelines.finalize8Bit, width: w, height: h)
+            Self.dispatch2D(encoder: enc, pipeline: pipeline, width: outW, height: outH)
             enc.endEncoding()
         }
 

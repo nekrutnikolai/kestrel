@@ -144,6 +144,8 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     public var speciesLabel: String?
     public var speciesFamily: String?
     public var wildlifeScanCompleted: Bool
+    public var sceneTags: [String]
+    public var sceneTagsIndexed: Bool
 
     /// Creates a tracked photographic asset.
     ///
@@ -158,6 +160,8 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     ///   speciesLabel: Optional wildlife species label.
     ///   speciesFamily: Optional taxonomic family name (e.g., `"Falconidae"`).
     ///   wildlifeScanCompleted: Whether automatic/manual wildlife detection has already evaluated this asset.
+    ///   sceneTags: Optional coarse Apple Vision biological & scene tags (e.g., `["bird", "animal"]`, `["plant", "flower"]`).
+    ///   sceneTagsIndexed: Optional flag indicating coarse Apple Vision scene tagging has already run (even if 0 tags matched).
     public init(
         id: String,
         filename: String,
@@ -168,7 +172,9 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         sharpnessScore: Double? = nil,
         speciesLabel: String? = nil,
         speciesFamily: String? = nil,
-        wildlifeScanCompleted: Bool = false
+        wildlifeScanCompleted: Bool = false,
+        sceneTags: [String] = [],
+        sceneTagsIndexed: Bool? = nil
     ) {
         self.id = id
         self.filename = filename
@@ -180,6 +186,8 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         self.speciesLabel = speciesLabel
         self.speciesFamily = speciesFamily
         self.wildlifeScanCompleted = wildlifeScanCompleted
+        self.sceneTags = sceneTags
+        self.sceneTagsIndexed = sceneTagsIndexed ?? !sceneTags.isEmpty
     }
 
     /// Local filesystem URL when `origin` is `.localFile`; otherwise `nil`.

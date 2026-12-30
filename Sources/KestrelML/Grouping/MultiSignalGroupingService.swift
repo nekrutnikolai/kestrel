@@ -174,8 +174,23 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                 guard let preview = try? await loadPreview(member) else { continue }
                 if Task.isCancelled { break }
 
-                let rawSharpness = visionAnalyzer.scoreSubjectSharpness(of: preview)
                 let subjectBounds = signalExtractor.extractSubjectBounds(from: preview)
+                let rawSharpness: Double
+                if let bounds = subjectBounds {
+                    let minX = max(0.0, bounds.minX - 0.03)
+                    let minY = max(0.0, bounds.minY - 0.03)
+                    let maxX = min(1.0, bounds.maxX + 0.03)
+                    let maxY = min(1.0, bounds.maxY + 0.03)
+                    let paddedROI = CGRect(
+                        x: minX,
+                        y: minY,
+                        width: max(0.01, maxX - minX),
+                        height: max(0.01, maxY - minY)
+                    )
+                    rawSharpness = visionAnalyzer.estimateSharpness(of: preview, roiNormalized: paddedROI)
+                } else {
+                    rawSharpness = visionAnalyzer.estimateSharpness(of: preview)
+                }
                 let exposureHealth = signalExtractor.computeExposureHealth(of: preview, subjectBounds: subjectBounds)
                 let framingAesthetics = await signalExtractor.computeFramingAndAestheticsScore(
                     of: preview,
@@ -750,6 +765,21 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         }
     }
 
+    /// Determines whether `range` is an unambiguous `>= 3`-slice locked-frame focus-bracket sweep.
+    ///
+    /// Note:
+    ///   Follows a strict burst-first policy: 2-frame pairs and any sequence with motion-blurred global
+    ///   sharpness collapse or incomplete depth-zone trade-offs always fall through to `.burst`.
+    ///
+    /// Args:
+    ///   range: Candidate contiguous index range inside `episode`.
+    ///   episode: Chronologically ordered assets in the optical episode.
+    ///   profiles: Spatial tile sharpness profiles aligned with `episode`.
+    ///   edges: Consecutive pairwise registration, feature distance, and focus-shift signals.
+    ///
+    /// Returns:
+    ///   `true` only when all `>= 3` frames are locked (`< focusBracketMaxTranslation`) and exhibit
+    ///   global sharpness stability plus every spatial focus-plane sweep criterion.
     private func isFocusBracketRange(
         _ range: Range<Int>,
         episode: [PhotoAsset],
@@ -757,7 +787,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         edges: [ConsecutiveEdgeSignals]
     ) -> Bool {
         let len = range.count
-        guard len >= 2 else { return false }
+        guard len >= 3 else { return false }
         guard focalLengthsConsistentAcrossRange(range, episode: episode) else { return false }
 
         for edgeIdx in range.lowerBound..<(range.upperBound - 1) {
@@ -769,26 +799,22 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         let runProfiles = range.compactMap { profiles[$0] }
         guard runProfiles.count == len else { return false }
 
+        // Reject sequences where one frame is globally motion-blurred rather than trading focus planes.
+        let meanSharpnesses = runProfiles.map(\.meanSharpness)
+        guard let minMeanSharpness = meanSharpnesses.min(),
+              let maxMeanSharpness = meanSharpnesses.max(),
+              maxMeanSharpness > 1e-6,
+              minMeanSharpness >= 0.35 * maxMeanSharpness else {
+            return false
+        }
+
         let summary = signalExtractor.analyzeRunFocusShift(profiles: runProfiles)
 
-        if len >= 3 {
-            let hasMultiFrameProgression = summary.distinctWinningFrames >= 2
-                && summary.modulatedTileFraction >= 0.12
-                && summary.meanDistributionDelta >= configuration.focusShiftMinDistributionDelta
-            let hasStrongSequentialFlips = summary.bidirectionalPairCount >= max(1, len - 2)
-                && summary.meanDistributionDelta >= configuration.focusShiftMinDistributionDelta
-                && summary.maxCentroidExcursion >= 0.06
-            return hasMultiFrameProgression || hasStrongSequentialFlips
-        } else {
-            // 2-frame focus bracket requires a strong, unambiguous spatial focus-plane shift.
-            guard let pair = edges[range.lowerBound].focusShift else { return false }
-            let strongFlip = pair.hasBidirectionalFlip
-                && pair.gainingTileFraction >= 0.10
-                && pair.losingTileFraction >= 0.10
-            let strongShift = pair.distributionL1Delta >= configuration.strongFocusShiftMinDistributionDelta
-                && (pair.centroidShift >= 0.08 || runProfiles[0].peakTileIndex != runProfiles[1].peakTileIndex)
-            return strongFlip && strongShift
-        }
+        return summary.distinctWinningFrames >= min(3, len)
+            && summary.modulatedTileFraction >= 0.26
+            && summary.meanDistributionDelta >= configuration.focusShiftMinDistributionDelta
+            && summary.bidirectionalPairCount >= len - 1
+            && summary.maxCentroidExcursion >= 0.10
     }
 
     private func isPanoramaRange(

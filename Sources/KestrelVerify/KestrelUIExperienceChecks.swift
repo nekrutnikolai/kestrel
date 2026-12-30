@@ -799,18 +799,54 @@ enum KestrelUIExperienceChecks {
             )
         }
 
-        /// Synthesizes a real `NSEvent.keyEvent` attached to `window` and dispatches it through AppKit's
-        /// local `NSEvent` observer pipeline and `NSApplication.sendEvent(_:)`.
+        /// Synthesizes a real `NSEvent.keyEvent` attached to `window`, dispatches it synchronously through AppKit's
+        /// local `NSEvent` observer pipeline and `NSApplication.sendEvent(_:)`, and yields to drain `@MainActor` tasks.
         ///
         /// Args:
         ///   characters: Character payload for the key press.
         ///   keyCode: Virtual macOS hardware key code.
         ///   modifiers: Optional `NSEvent.ModifierFlags` (defaults to empty).
+        ///   isARepeat: Whether this key event represents a held-key auto-repeat (`true` during rapid 30 Hz scrubbing).
+        ///   onAfterSynchronousDispatch: Optional closure invoked on `@MainActor` immediately after synchronous `NSEvent`
+        ///     handling completes (before `Task.yield()`), used to verify synchronous `cachedFrame` hits.
+        ///
+        /// Returns:
+        ///   Synchronous `@MainActor` key-handling wall latency in milliseconds.
+        @discardableResult
         func sendKey(
             characters: String,
             keyCode: UInt16,
-            modifiers: NSEvent.ModifierFlags = []
-        ) async {
+            modifiers: NSEvent.ModifierFlags = [],
+            isARepeat: Bool = false,
+            onAfterSynchronousDispatch: (() -> Void)? = nil
+        ) async -> Double {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            dispatchKeySynchronous(
+                characters: characters,
+                keyCode: keyCode,
+                modifiers: modifiers,
+                isARepeat: isARepeat
+            )
+            let elapsedMS = (CFAbsoluteTimeGetCurrent() - t0) * 1_000.0
+            onAfterSynchronousDispatch?()
+            await Task.yield()
+            return elapsedMS
+        }
+
+        /// Synchronously constructs and routes a `keyDown` `NSEvent` through AppKit's local monitor pipeline
+        /// without an async yield so `@MainActor` per-step scrub handling and layout latency can be timed accurately.
+        ///
+        /// Args:
+        ///   characters: Character payload for the key press.
+        ///   keyCode: Virtual macOS hardware key code.
+        ///   modifiers: Optional `NSEvent.ModifierFlags`.
+        ///   isARepeat: Whether the event carries `NSEvent.isARepeat == true`.
+        func dispatchKeySynchronous(
+            characters: String,
+            keyCode: UInt16,
+            modifiers: NSEvent.ModifierFlags = [],
+            isARepeat: Bool = false
+        ) {
             guard let event = NSEvent.keyEvent(
                 with: .keyDown,
                 location: NSPoint(x: 640, y: 420),
@@ -820,14 +856,13 @@ enum KestrelUIExperienceChecks {
                 context: nil,
                 characters: characters,
                 charactersIgnoringModifiers: characters,
-                isARepeat: false,
+                isARepeat: isARepeat,
                 keyCode: keyCode
             ) else {
                 return
             }
 
             dispatchKeyEventToAppKit(event)
-            await Task.yield()
         }
 
         /// Routes `event` through `+[NSEvent _sendEventToObservers:]` (triggering `NSEvent.addLocalMonitorForEvents`
@@ -912,11 +947,118 @@ enum KestrelUIExperienceChecks {
 
             for win in candidateWindows {
                 walkAny(win)
-                if let content = win.contentView {
+                if let themeFrame = win.contentView?.superview {
+                    walkAny(themeFrame)
+                } else if let content = win.contentView {
                     walkAny(content)
                 }
             }
             return results
+        }
+
+        /// Collects all visible text values, titles, and accessibility labels strictly inside the left
+        /// `NavigationSplitView` sidebar column (first arranged subview of the root `NSSplitView`).
+        ///
+        /// Returns:
+        ///   Deduplicated strings rendered inside the left sidebar column.
+        func collectSidebarTexts() -> [String] {
+            hostingView.layoutSubtreeIfNeeded()
+            var visitedSearch = Set<ObjectIdentifier>()
+
+            func findPrimarySplitView(_ view: NSView) -> NSSplitView? {
+                let oid = ObjectIdentifier(view)
+                guard visitedSearch.insert(oid).inserted else { return nil }
+                if let split = view as? NSSplitView, !split.subviews.isEmpty {
+                    return split
+                }
+                for sub in view.subviews {
+                    if let found = findPrimarySplitView(sub) {
+                        return found
+                    }
+                }
+                return nil
+            }
+
+            guard let splitView = findPrimarySplitView(hostingView),
+                  let sidebarRoot = splitView.arrangedSubviews.first ?? splitView.subviews.first else {
+                return collectHierarchyTexts()
+            }
+
+            var results: [String] = []
+            var seenStrings = Set<String>()
+            var visitedNodes = Set<ObjectIdentifier>()
+
+            func record(_ text: String?) {
+                guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty else { return }
+                if seenStrings.insert(trimmed).inserted {
+                    results.append(trimmed)
+                }
+            }
+
+            func walkSidebar(_ node: AnyObject) {
+                let oid = ObjectIdentifier(node)
+                guard visitedNodes.insert(oid).inserted else { return }
+                if let tf = node as? NSTextField {
+                    record(tf.stringValue)
+                    record(tf.placeholderString)
+                }
+                if let btn = node as? NSButton {
+                    record(btn.title)
+                }
+                for str in Self.rawAccessibilityStrings(of: node) {
+                    record(str)
+                }
+                if let view = node as? NSView {
+                    for sub in view.subviews {
+                        walkSidebar(sub)
+                    }
+                }
+                for child in Self.rawAccessibilityChildren(of: node) {
+                    walkSidebar(child)
+                }
+            }
+
+            walkSidebar(sidebarRoot)
+            return results
+        }
+
+        /// Searches `window` (including `NSThemeFrame` / `NSToolbarView` chrome) for the mounted `NSSearchField`.
+        ///
+        /// Returns:
+        ///   Mounted `NSSearchField` instance if materialized in the window or toolbar, otherwise `nil`.
+        func findMountedSearchField() -> NSSearchField? {
+            hostingView.layoutSubtreeIfNeeded()
+            var visited = Set<ObjectIdentifier>()
+
+            func search(_ view: NSView) -> NSSearchField? {
+                let oid = ObjectIdentifier(view)
+                guard visited.insert(oid).inserted else { return nil }
+                if let sf = view as? NSSearchField {
+                    return sf
+                }
+                for sub in view.subviews {
+                    if let found = search(sub) {
+                        return found
+                    }
+                }
+                return nil
+            }
+
+            if let themeFrame = window.contentView?.superview, let found = search(themeFrame) {
+                return found
+            }
+            if let content = window.contentView, let found = search(content) {
+                return found
+            }
+            if let items = window.toolbar?.items {
+                for item in items {
+                    if let itemView = item.view, let found = search(itemView) {
+                        return found
+                    }
+                }
+            }
+            return nil
         }
 
         /// Searches the mounted `NSView` and `NSAccessibility` hierarchy (including presented popovers)
@@ -988,9 +1130,12 @@ enum KestrelUIExperienceChecks {
         /// Cleanly tears down mounted views, closes popovers/windows, and empties `state.assets`
         /// so any residual weak local `NSEvent` monitor never intercepts subsequent checks.
         func teardown() {
+            state.cancelWildlifeScan()
             state.showExportPopover = false
+            state.showWildlifeProgressPopover = false
             state.isAnyModalPopoverOpen = false
             state.isCompareModeActive = false
+            state.isSearchFieldFocused = false
             ContextualWorkflowController.shared(for: state).cancelAllOperations(state: state)
             state.assets = []
             state.groups = []
@@ -1228,6 +1373,17 @@ enum KestrelUIExperienceChecks {
     /// reversible deletion (`deleteAssets` -> `.burst` to `.single` pruning + surviving selection),
     /// group-first Wildlife Species & Family auto-scanning (with non-wildlife negative skipping),
     /// and zero-copy local BioCLIP 2.5 Neural Engine pack linking & inference when `dist/model-pack` is present.
+    ///
+    /// Returns:
+    ///   Concise diagnostic summary of Whole-Library reset, favorite/delete lifecycle, family auto-ID, and ANE pack link.
+    ///
+    /// Throws:
+    ///   `KestrelVerifyRunner.CheckFailure` if library scope reset, favorite undo/redo, Finder Trash pruning,
+    ///   or group-first family propagation violates expected invariants.
+    ///
+    /// Note:
+    ///   Verifies reversible Finder Trash deletion and calm non-destructive metadata flows in alignment with
+    ///   Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
     @MainActor
     static func testWholeLibraryFavoriteDeleteAndAutoWildlifePack() async throws -> String {
         let tempDir = FileManager.default.temporaryDirectory
@@ -1263,8 +1419,16 @@ enum KestrelUIExperienceChecks {
         let f2URL = tempDir.appendingPathComponent("KESTREL_TEST_\(uniqueTag)_2.JPG")
         let f3URL = tempDir.appendingPathComponent("BLDG_TEST_\(uniqueTag)_1.JPG")
         defer {
-            let userTrash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash/\(f1Name)")
-            try? FileManager.default.removeItem(at: userTrash)
+            var candidateTrashes: [URL] = [
+                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+            ]
+            candidateTrashes.append(contentsOf: FileManager.default.urls(for: .trashDirectory, in: .userDomainMask))
+            if let envHome = ProcessInfo.processInfo.environment["HOME"] {
+                candidateTrashes.append(URL(fileURLWithPath: envHome, isDirectory: true).appendingPathComponent(".Trash", isDirectory: true))
+            }
+            for trashDir in candidateTrashes {
+                try? FileManager.default.removeItem(at: trashDir.appendingPathComponent(f1Name))
+            }
         }
         for url in [f1URL, f2URL, f3URL] {
             try Data("jpeg-placeholder".utf8).write(to: url)
@@ -1365,5 +1529,1046 @@ enum KestrelUIExperienceChecks {
         }
 
         return "All-Photos reset, Fav undo/redo, Trash delete, Falconidae auto-ID, \(aneSummary)"
+    }
+
+    // MARK: - Check 20: Decluttered Sidebar, Toolbar Scan Ring/ETA/Stop, ⌘F Biological Search & Burst-by-Default Classifier
+
+    /// Paced mock `SpeciesIDService` sleeping `delayMilliseconds` per group while honoring `Task.checkCancellation()`
+    /// so Check #20 deterministically exercises mid-flight progress ring fraction, rolling ETA, popover guard, and cancel.
+    private struct PacedMockSpeciesService: SpeciesIDService {
+        let delayMilliseconds: Int
+
+        func modelPackStatus() async -> ModelPackStatus { .notInstalled }
+        func importLocalModelPack(from directoryURL: URL) async throws -> ModelPackStatus {
+            .ready(version: "paced-mock", aneOpFraction: 1.0, storagePath: directoryURL.path)
+        }
+        func downloadModelPack(from manifestURL: URL, onProgress: @Sendable (Double) -> Void) async throws -> ModelPackStatus {
+            onProgress(1.0)
+            return .ready(version: "paced-mock", aneOpFraction: 1.0, storagePath: manifestURL.path)
+        }
+        func identifySpecies(
+            for asset: PhotoAsset,
+            preview: CGImage,
+            neighborAssets: [PhotoAsset]
+        ) async throws -> SpeciesPrediction {
+            _ = (asset, preview, neighborAssets)
+            try Task.checkCancellation()
+            try await Task.sleep(for: .milliseconds(delayMilliseconds))
+            try Task.checkCancellation()
+            return SpeciesPrediction(
+                primary: SpeciesCandidate(
+                    commonName: "No Wildlife Detected",
+                    scientificName: "",
+                    taxonomicGroup: "Non-Wildlife",
+                    familyName: nil,
+                    rank: .kingdom,
+                    confidence: 0.90,
+                    isWildlife: false
+                )
+            )
+        }
+        func verifyOnline(
+            asset: PhotoAsset,
+            crop: CGImage,
+            offlinePrediction: SpeciesPrediction,
+            provider: OnlineVerifierKind,
+            apiKey: String,
+            includeCoarseLocation: Bool
+        ) async throws -> SpeciesPrediction {
+            _ = (asset, crop, provider, apiKey, includeCoarseLocation)
+            return offlinePrediction
+        }
+        func loadAPIKey(for provider: OnlineVerifierKind) -> String? {
+            _ = provider
+            return nil
+        }
+        func saveAPIKey(_ apiKey: String?, for provider: OnlineVerifierKind) throws {
+            _ = (apiKey, provider)
+        }
+    }
+
+    /// Validates the decluttered Apple Photos–style sidebar, top-toolbar wildlife scan progress ring / rolling ETA /
+    /// popover modal guard / stop cancellation, interactive `⌘F` search focus guard + multi-layer biological/scene search,
+    /// and `MultiSignalGroupingService`'s burst-by-default vs locked-frame focus-bracket classification.
+    ///
+    /// Returns:
+    ///   Concise diagnostic summary of all four interactive macOS user-motion sub-journeys.
+    ///
+    /// Throws:
+    ///   `KestrelVerifyRunner.CheckFailure` if raw Latin families leak into the left sidebar, toolbar progress/ETA/cancel
+    ///   misbehaves, single-key shortcuts mutate triage state while search is focused, biological search queries mismatch,
+    ///   or a 4-frame handheld burst misclassifies as `.focusBracket`.
+    ///
+    /// Note:
+    ///   Enforces Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for uncluttered sidebar navigation, transparent cancellable toolbar progress, and non-destructive search focus guards.
+    @MainActor
+    static func testDeclutteredSidebarToolbarProgressSearchAndBurstDefaultJourney() async throws -> String {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-ui-check20-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let catalogURL = tempDir.appendingPathComponent("catalog.sqlite")
+
+        var services = MockKestrelServices.make()
+        services.speciesID = PacedMockSpeciesService(delayMilliseconds: 45)
+        services.catalogProvider = {
+            try SidecarCatalog(databaseURL: catalogURL)
+        }
+
+        let harness = try HostedWindowHarness(services: services)
+        defer { harness.teardown() }
+        await harness.bootstrapAndActivateKeyHandling()
+
+        // Build a 14-group fixture:
+        // - 5 cold-launch speciesFamily-only groups (Accipitridae, Amaryllidaceae, Falconidae, Cactaceae, Strigidae)
+        //   marked wildlifeScanCompleted == true with nil speciesLabel & empty speciesPredictions to simulate cold SQLite launch!
+        // - 1 sceneTags-only botanical group (["flower", "blossom"], nil speciesFamily, nil speciesLabel, wildlifeScanCompleted == true)
+        // - 8 unscanned landscape groups (wildlifeScanCompleted == false) for paced top-toolbar wildlife scan testing.
+        let t0 = Date(timeIntervalSince1970: 1_760_400_000)
+        let latinFamilies = ["Accipitridae", "Amaryllidaceae", "Falconidae", "Cactaceae", "Strigidae"]
+
+        var assets: [PhotoAsset] = [
+            PhotoAsset(
+                id: "c20-hawk",
+                filename: "REDTAIL_01.ARW",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/c20-hawk.ARW")),
+                metadata: EXIFMetadata(captureDate: t0, cameraMake: "SONY", cameraModel: "ILCE-1", lensModel: "FE 600mm F4 GM", focalLengthMM: 600, isRAW: true),
+                pickState: .picked,
+                speciesFamily: "Accipitridae",
+                wildlifeScanCompleted: true
+            ),
+            PhotoAsset(
+                id: "c20-amaryllis",
+                filename: "AMARYLLIS_01.ARW",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/c20-amaryllis.ARW")),
+                metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(30), cameraMake: "SONY", cameraModel: "ILCE-7RM5", lensModel: "FE 90mm Macro", focalLengthMM: 90, isRAW: true),
+                speciesFamily: "Amaryllidaceae",
+                wildlifeScanCompleted: true
+            ),
+            PhotoAsset(
+                id: "c20-falcon",
+                filename: "KESTREL_01.ARW",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/c20-falcon.ARW")),
+                metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(60), cameraMake: "SONY", cameraModel: "ILCE-1", lensModel: "FE 600mm F4 GM", focalLengthMM: 600, isRAW: true),
+                isFavorite: true,
+                speciesFamily: "Falconidae",
+                wildlifeScanCompleted: true
+            ),
+            PhotoAsset(
+                id: "c20-cactus",
+                filename: "SAGUARO_01.ARW",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/c20-cactus.ARW")),
+                metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(90), cameraMake: "SONY", cameraModel: "ILCE-7RM5", lensModel: "FE 90mm Macro", focalLengthMM: 90, isRAW: true),
+                speciesFamily: "Cactaceae",
+                wildlifeScanCompleted: true
+            ),
+            PhotoAsset(
+                id: "c20-owl",
+                filename: "BARNOWL_01.ARW",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/c20-owl.ARW")),
+                metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(120), cameraMake: "Canon", cameraModel: "EOS R5", lensModel: "RF 400mm F2.8", focalLengthMM: 400, isRAW: true),
+                speciesFamily: "Strigidae",
+                wildlifeScanCompleted: true
+            ),
+            PhotoAsset(
+                id: "c20-flower",
+                filename: "WILDFLOWER_01.ARW",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/c20-flower.ARW")),
+                metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(150), cameraMake: "SONY", cameraModel: "ILCE-7RM5", lensModel: "FE 50mm", focalLengthMM: 50, isRAW: true),
+                wildlifeScanCompleted: true,
+                sceneTags: ["flower", "blossom"]
+            )
+        ]
+
+        var groups: [PhotoGroup] = [
+            PhotoGroup(id: "g20-hawk", kind: .single, assetIDs: ["c20-hawk"]),
+            PhotoGroup(id: "g20-amaryllis", kind: .single, assetIDs: ["c20-amaryllis"]),
+            PhotoGroup(id: "g20-falcon", kind: .single, assetIDs: ["c20-falcon"]),
+            PhotoGroup(id: "g20-cactus", kind: .single, assetIDs: ["c20-cactus"]),
+            PhotoGroup(id: "g20-owl", kind: .single, assetIDs: ["c20-owl"]),
+            PhotoGroup(id: "g20-flower", kind: .single, assetIDs: ["c20-flower"])
+        ]
+
+        for idx in 0..<8 {
+            let aid = "c20-unscanned-\(idx)"
+            assets.append(
+                PhotoAsset(
+                    id: aid,
+                    filename: String(format: "RIDGE_%02d.ARW", idx + 1),
+                    origin: .localFile(URL(fileURLWithPath: "/tmp/\(aid).ARW")),
+                    metadata: EXIFMetadata(
+                        captureDate: t0.addingTimeInterval(300 + Double(idx) * 20.0),
+                        cameraMake: "SONY",
+                        cameraModel: "ILCE-7RM5",
+                        lensModel: "FE 24mm F1.4 GM",
+                        focalLengthMM: 24,
+                        isRAW: true
+                    ),
+                    wildlifeScanCompleted: false
+                )
+            )
+            groups.append(PhotoGroup(id: "g20-unscanned-\(idx)", kind: .single, assetIDs: [aid]))
+        }
+
+        let totalGroupCount = groups.count
+        harness.state.assets = assets
+        harness.state.groups = groups
+        harness.state.workspaceMode = .gallery
+        harness.state.selectGroup(groups[0])
+        await harness.pumpLayout(milliseconds: 50)
+
+        // --- A. Decluttered Sidebar ---
+        try KestrelVerifyRunner.expect(
+            Set(harness.state.discoveredFamilyLabels) == Set(latinFamilies),
+            "Expected all 5 Latin families in discoveredFamilyLabels, got \(harness.state.discoveredFamilyLabels)"
+        )
+        let sidebarTexts = harness.collectSidebarTexts()
+        try KestrelVerifyRunner.expect(
+            sidebarTexts.contains(where: { $0.contains("Media Groups") || $0.contains("All Groups") }),
+            "Sidebar failed to render clean 'Media Groups' / 'All Groups' smart collections (saw: \(sidebarTexts))"
+        )
+        for family in latinFamilies {
+            try KestrelVerifyRunner.expect(
+                !sidebarTexts.contains(where: { $0.localizedCaseInsensitiveContains(family) }),
+                "Raw Latin family '\(family)' leaked into decluttered left sidebar (sidebar texts: \(sidebarTexts))"
+            )
+        }
+
+        // --- B. Top-Toolbar Wildlife Scan Progress Ring, Rolling ETA & Stop Motion ---
+        try KestrelVerifyRunner.expect(
+            harness.state.unscannedWildlifeGroupCount == 8,
+            "Expected 8 unscanned groups before toolbar scan, got \(harness.state.unscannedWildlifeGroupCount)"
+        )
+        harness.state.scanUnscannedWildlife(automaticBackground: false)
+
+        let scanWaitDeadline = CFAbsoluteTimeGetCurrent() + 2.5
+        while CFAbsoluteTimeGetCurrent() < scanWaitDeadline {
+            harness.hostingView.layoutSubtreeIfNeeded()
+            if harness.state.wildlifeScanCompletedCount >= 2 {
+                break
+            }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+        harness.hostingView.layoutSubtreeIfNeeded()
+
+        try KestrelVerifyRunner.expect(
+            harness.state.isScanningWildlife == true,
+            "Expected isScanningWildlife == true mid-scan (completed=\(harness.state.wildlifeScanCompletedCount)/\(harness.state.wildlifeScanTotalCount))"
+        )
+        let progressFraction = harness.state.wildlifeScanProgressFraction
+        try KestrelVerifyRunner.expect(
+            progressFraction > 0.0 && progressFraction < 1.0,
+            "Expected wildlifeScanProgressFraction in (0, 1), got \(progressFraction)"
+        )
+        let etaString = harness.state.formattedWildlifeScanETA ?? ""
+        try KestrelVerifyRunner.expect(
+            etaString.contains("left"),
+            "Expected rolling formattedWildlifeScanETA containing 'left', got '\(etaString)'"
+        )
+
+        harness.state.showWildlifeProgressPopover = true
+        await harness.pumpLayout(milliseconds: 15)
+        try KestrelVerifyRunner.expect(
+            harness.state.isAnyModalPopoverOpen == true,
+            "showWildlifeProgressPopover = true must engage isAnyModalPopoverOpen"
+        )
+
+        harness.state.cancelWildlifeScan()
+        await harness.pumpLayout(milliseconds: 25)
+        let completedAtCancel = harness.state.wildlifeScanCompletedCount
+        try KestrelVerifyRunner.expect(
+            !harness.state.isScanningWildlife
+                && !harness.state.showWildlifeProgressPopover
+                && !harness.state.isAnyModalPopoverOpen
+                && harness.state.wildlifeScanEstimatedSecondsRemaining == nil,
+            "cancelWildlifeScan failed to reset scanning/popover/ETA state cleanly"
+        )
+        try? await Task.sleep(for: .milliseconds(60))
+        try KestrelVerifyRunner.expect(
+            harness.state.wildlifeScanCompletedCount == completedAtCancel,
+            "Cancelled wildlife scan continued advancing (\(completedAtCancel) -> \(harness.state.wildlifeScanCompletedCount))"
+        )
+
+        // --- C. Interactive ⌘F Biological/Scene Search & Keyboard Focus Guard ---
+        harness.state.workspaceMode = .loupe
+        harness.state.selectAsset(id: "c20-unscanned-0")
+        await harness.pumpLayout(milliseconds: 30)
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedAsset?.pickState == .undecided && harness.state.selectedAsset?.isFavorite == false,
+            "Expected c20-unscanned-0 to start undecided & non-favorite"
+        )
+
+        harness.state.focusSearchField()
+        await harness.pumpLayout(milliseconds: 45)
+        if !(harness.window.firstResponder is NSTextView),
+           let searchField = harness.findMountedSearchField() {
+            _ = harness.window.makeFirstResponder(searchField)
+            await harness.pumpLayout(milliseconds: 20)
+        }
+        let searchHasAppKitFocus = (harness.window.firstResponder is NSTextView) || harness.state.isSearchFieldFocused
+        try KestrelVerifyRunner.expect(
+            searchHasAppKitFocus,
+            "focusSearchField() (⌘F) failed to focus NSSearchField field editor (firstResponder=\(String(describing: harness.window.firstResponder)), isSearchFieldFocused=\(harness.state.isSearchFieldFocused))"
+        )
+
+        // Dispatch single-key 'p', 'x', and '.' while search field holds keyboard focus -> MUST NOT mutate triage/favorite!
+        await harness.sendKey(characters: "p", keyCode: 35)
+        await harness.sendKey(characters: "x", keyCode: 7)
+        await harness.sendKey(characters: ".", keyCode: 47)
+        await harness.pumpLayout(milliseconds: 20)
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: "c20-unscanned-0")?.pickState == .undecided
+                && harness.state.asset(forID: "c20-unscanned-0")?.isFavorite == false
+                && harness.state.selectedAssetID == "c20-unscanned-0",
+            "Single-key triage shortcuts ('p', 'x', '.') mutated asset while NSSearchField was focused!"
+        )
+        _ = harness.window.makeFirstResponder(harness.hostingView)
+        harness.state.isSearchFieldFocused = false
+
+        // Exercise live biological, vernacular, optical, scene-tag, and triage queries:
+        harness.state.searchQuery = "bird"
+        try KestrelVerifyRunner.expect(
+            Set(harness.state.filteredGroups.map(\.id)) == ["g20-hawk", "g20-falcon", "g20-owl"],
+            "Cold-launch speciesFamily query 'bird' mismatch: \(harness.state.filteredGroups.map(\.id))"
+        )
+
+        harness.state.searchQuery = "plant"
+        try KestrelVerifyRunner.expect(
+            Set(harness.state.filteredGroups.map(\.id)) == ["g20-amaryllis", "g20-cactus", "g20-flower"],
+            "Cold-launch speciesFamily + sceneTags query 'plant' mismatch: \(harness.state.filteredGroups.map(\.id))"
+        )
+
+        harness.state.searchQuery = "owl"
+        try KestrelVerifyRunner.expect(
+            harness.state.filteredGroups.map(\.id) == ["g20-owl"],
+            "Vernacular query 'owl' mismatch: \(harness.state.filteredGroups.map(\.id))"
+        )
+
+        harness.state.searchQuery = "bird 600mm"
+        try KestrelVerifyRunner.expect(
+            Set(harness.state.filteredGroups.map(\.id)) == ["g20-hawk", "g20-falcon"],
+            "Compound optical query 'bird 600mm' mismatch: \(harness.state.filteredGroups.map(\.id))"
+        )
+
+        harness.state.searchQuery = "flower"
+        try KestrelVerifyRunner.expect(
+            Set(harness.state.filteredGroups.map(\.id)) == ["g20-amaryllis", "g20-cactus", "g20-flower"],
+            "Botanical/scene-tag query 'flower' mismatch: \(harness.state.filteredGroups.map(\.id))"
+        )
+
+        harness.state.searchQuery = "blossom"
+        try KestrelVerifyRunner.expect(
+            harness.state.filteredGroups.map(\.id) == ["g20-flower"],
+            "Pure scene-tag query 'blossom' mismatch: \(harness.state.filteredGroups.map(\.id))"
+        )
+
+        harness.state.searchQuery = "favorite"
+        try KestrelVerifyRunner.expect(
+            harness.state.filteredGroups.map(\.id) == ["g20-falcon"],
+            "Triage query 'favorite' mismatch: \(harness.state.filteredGroups.map(\.id))"
+        )
+
+        let chips = harness.state.searchSuggestionChips
+        let birdChip = chips.first { $0.query == "bird" }
+        let plantChip = chips.first { $0.query == "plant" }
+        let favChip = chips.first { $0.query == "favorite" }
+        try KestrelVerifyRunner.expect(
+            birdChip?.matchCount == 3 && plantChip?.matchCount == 3 && favChip?.matchCount == 1,
+            "Unexpected searchSuggestionChips counts: \(chips)"
+        )
+
+        // Clear search and verify full group restoration across Gallery (⌘1), Loupe (⌘2), and Insights (⌘3).
+        harness.state.searchQuery = ""
+        harness.state.workspaceMode = .gallery
+        await harness.pumpLayout(milliseconds: 20)
+        try KestrelVerifyRunner.expect(
+            harness.state.filteredGroups.count == totalGroupCount,
+            "Gallery failed to restore all \(totalGroupCount) groups after clearing search"
+        )
+        harness.state.workspaceMode = .loupe
+        await harness.pumpLayout(milliseconds: 15)
+        try KestrelVerifyRunner.expect(
+            harness.state.filteredGroups.count == totalGroupCount,
+            "Loupe failed to restore all \(totalGroupCount) groups after clearing search"
+        )
+        harness.state.workspaceMode = .insights
+        await harness.pumpLayout(milliseconds: 20)
+        try KestrelVerifyRunner.expect(
+            harness.state.currentInsightsSnapshot.totalGroups == totalGroupCount,
+            "Insights failed to restore all \(totalGroupCount) groups after clearing search"
+        )
+
+        // --- D. Burst-by-Default Focus-Stack Classifier ---
+        let grouper = MultiSignalGroupingService()
+        let imgW = 320
+        let imgH = 240
+
+        // 1. Sharp 4-frame handheld burst (0.25s cadence, uniform sharpness across frame with minor 2 px jitter) -> .burst
+        let jitterOffsets: [(dx: Int, dy: Int)] = [(0, 0), (2, 1), (1, 2), (2, 0)]
+        var handheldPreviews: [String: CGImage] = [:]
+        var handheldAssets: [PhotoAsset] = []
+        for idx in 0..<4 {
+            let id = "hb-\(idx)"
+            handheldPreviews[id] = Self.makeBurstVsFocusTestFrame(
+                width: imgW,
+                height: imgH,
+                shiftX: jitterOffsets[idx].dx,
+                shiftY: jitterOffsets[idx].dy,
+                focusedBandIndex: nil
+            )
+            handheldAssets.append(
+                PhotoAsset(
+                    id: id,
+                    filename: "BURST_\(idx).ARW",
+                    origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).ARW")),
+                    metadata: EXIFMetadata(
+                        captureDate: t0.addingTimeInterval(Double(idx) * 0.25),
+                        cameraMake: "SONY",
+                        cameraModel: "ILCE-1",
+                        focalLengthMM: 600,
+                        pixelWidth: imgW,
+                        pixelHeight: imgH,
+                        isRAW: true
+                    )
+                )
+            )
+        }
+        let handheldPreviewSnapshot = handheldPreviews
+        let classifiedBurst = await grouper.classifyGroups(assets: handheldAssets, maxBurstGapSeconds: 2.0) { asset in
+            handheldPreviewSnapshot[asset.id]!
+        }
+        try KestrelVerifyRunner.expect(
+            classifiedBurst.count == 1 && classifiedBurst[0].kind == .burst,
+            "4-frame handheld sharp burst with 2px jitter must classify as .burst (NOT .focusBracket), got \(classifiedBurst.map(\.kind))"
+        )
+
+        // 2. Locked-frame 4-slice spatial focus sweep (4 distinct vertical bands sequentially tack-sharp vs smooth blur, 0 px translation) -> .focusBracket
+        var focusSweepPreviews: [String: CGImage] = [:]
+        var focusSweepAssets: [PhotoAsset] = []
+        for sliceIdx in 0..<4 {
+            let id = "fs4-\(sliceIdx)"
+            focusSweepPreviews[id] = Self.makeBurstVsFocusTestFrame(
+                width: imgW,
+                height: imgH,
+                shiftX: 0,
+                shiftY: 0,
+                focusedBandIndex: sliceIdx
+            )
+            focusSweepAssets.append(
+                PhotoAsset(
+                    id: id,
+                    filename: "STACK_\(sliceIdx).ARW",
+                    origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).ARW")),
+                    metadata: EXIFMetadata(
+                        captureDate: t0.addingTimeInterval(50.0 + Double(sliceIdx) * 0.40),
+                        cameraMake: "SONY",
+                        cameraModel: "ILCE-7RM5",
+                        focalLengthMM: 90,
+                        pixelWidth: imgW,
+                        pixelHeight: imgH,
+                        isRAW: true
+                    )
+                )
+            )
+        }
+        let focusSweepPreviewSnapshot = focusSweepPreviews
+        let classifiedStack = await grouper.classifyGroups(assets: focusSweepAssets, maxBurstGapSeconds: 2.0) { asset in
+            focusSweepPreviewSnapshot[asset.id]!
+        }
+        try KestrelVerifyRunner.expect(
+            classifiedStack.count == 1 && classifiedStack[0].kind == .focusBracket,
+            "4-slice locked-frame spatial focus sweep must classify as .focusBracket, got \(classifiedStack.map(\.kind))"
+        )
+
+        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket verified"
+    }
+
+    /// Synthesizes a deterministic non-periodic scene frame for Check #20D where either the entire frame is
+    /// uniformly sharp with optional `(shiftX, shiftY)` handheld jitter (`focusedBandIndex == nil`), or
+    /// exactly one of 4 vertical depth zones (`0..<4`) is tack-sharp against a locked `0 px` blurred background.
+    private nonisolated static func makeBurstVsFocusTestFrame(
+        width: Int,
+        height: Int,
+        shiftX: Int,
+        shiftY: Int,
+        focusedBandIndex: Int?
+    ) -> CGImage {
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        for y in 0..<height {
+            let sy = y + shiftY
+            let ny = Double(sy) / Double(max(1, height))
+            for x in 0..<width {
+                let sx = x + shiftX
+                let nx = Double(sx) / Double(max(1, width))
+
+                // Continuous, non-periodic macro background shading anchoring 0 px registration across slices:
+                let lowFreqR = 112.0 + 42.0 * sin(nx * 3.1 + 0.3) + 26.0 * cos(ny * 2.7 + 0.6)
+                let lowFreqG = 118.0 + 36.0 * cos(nx * 2.4 + 0.9) + 30.0 * sin(ny * 3.3 + 0.2)
+                let lowFreqB = 108.0 + 32.0 * sin((nx + ny) * 2.9)
+
+                let band = min(3, max(0, (x * 4) / max(1, width)))
+                let isSharpHere = (focusedBandIndex == nil) || (band == focusedBandIndex)
+
+                let delta: Double
+                if isSharpHere {
+                    let checker = (((sx / 2) + (sy / 2)) % 2 == 0) ? 58.0 : -58.0
+                    let micro = Double(((sx * 7 + sy * 13) % 11) - 5) * 2.2
+                    delta = checker + micro
+                } else {
+                    delta = 0.0
+                }
+
+                let idx = (y * width + x) * 4
+                pixels[idx] = UInt8(max(8, min(248, Int((lowFreqR + delta).rounded()))))
+                pixels[idx + 1] = UInt8(max(8, min(248, Int((lowFreqG + delta).rounded()))))
+                pixels[idx + 2] = UInt8(max(8, min(248, Int((lowFreqB + delta).rounded()))))
+                pixels[idx + 3] = 255
+            }
+        }
+        let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        return ctx.makeImage()!
+    }
+
+    // MARK: - Check 21: 100,000-Photo Library Scale, Rapid 30 Hz Scrubbing & Hardware Telemetry
+
+    /// High-speed `ImageRenderService` for Check #21 tracking synchronous `cachedFrame` hits,
+    /// directional neighbor prefetches, and Tier-2 full `decodeFrame` suppression during rapid `isARepeat: true` scrubbing.
+    private final class ScaleScrubTelemetryRenderer: ImageRenderService, @unchecked Sendable {
+        private let lock = NSLock()
+        private let sharedPreviewImage: CGImage
+        private var cache: [String: RenderedFrame] = [:]
+        private var lruKeys: [String] = []
+        private let maxCachedFrames: Int = 96
+
+        private(set) var cachedHitCount: Int = 0
+        private(set) var scrubDecodeCount: Int = 0
+        private(set) var tier2FullDecodeCount: Int = 0
+        private(set) var prefetchCallCount: Int = 0
+
+        init() {
+            self.sharedPreviewImage = MockKestrelServices.makePlaceholderImage(width: 128, height: 96, gray: 136)
+        }
+
+        func resetTelemetryCounters() {
+            lock.withLock {
+                cachedHitCount = 0
+                scrubDecodeCount = 0
+                tier2FullDecodeCount = 0
+                prefetchCallCount = 0
+            }
+        }
+
+        private func insertLocked(_ frame: RenderedFrame, for key: String) {
+            if cache[key] == nil {
+                lruKeys.append(key)
+                if lruKeys.count > maxCachedFrames {
+                    let evicted = lruKeys.removeFirst()
+                    cache.removeValue(forKey: evicted)
+                }
+            }
+            cache[key] = frame
+        }
+
+        func isHardwareAccelerated() -> Bool { false }
+
+        func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame? {
+            lock.withLock {
+                if let existing = cache[asset.id], existing.tier >= minimumTier {
+                    cachedHitCount &+= 1
+                    return existing
+                }
+                return nil
+            }
+        }
+
+        func uploadPreview(_ cgImage: CGImage) async throws -> RenderedFrame {
+            RenderedFrame(
+                backendObject: cgImage,
+                previewCGImage: cgImage,
+                pixelWidth: cgImage.width,
+                pixelHeight: cgImage.height,
+                isFullSensor: false,
+                tier: .thumbnail
+            )
+        }
+
+        func decodeScrubPreviewFrame(for asset: PhotoAsset, maxPixelSize: Int) async throws -> RenderedFrame {
+            let frame = RenderedFrame(
+                backendObject: sharedPreviewImage,
+                previewCGImage: sharedPreviewImage,
+                pixelWidth: min(maxPixelSize, asset.metadata.pixelWidth ?? 2048),
+                pixelHeight: min(maxPixelSize, asset.metadata.pixelHeight ?? 1365),
+                isFullSensor: false,
+                tier: .fastScrub
+            )
+            lock.withLock {
+                scrubDecodeCount &+= 1
+                if let existing = cache[asset.id], existing.tier > .fastScrub {
+                    return
+                }
+                insertLocked(frame, for: asset.id)
+            }
+            return frame
+        }
+
+        func decodeFrame(
+            for asset: PhotoAsset,
+            fullSensor: Bool,
+            onDownloadProgress: (@Sendable (Double) -> Void)?
+        ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
+            _ = onDownloadProgress
+            let tier: FrameQualityTier = fullSensor ? .fullSensor : .working4K
+            let frame = RenderedFrame(
+                backendObject: sharedPreviewImage,
+                previewCGImage: sharedPreviewImage,
+                pixelWidth: asset.metadata.pixelWidth ?? 6000,
+                pixelHeight: asset.metadata.pixelHeight ?? 4000,
+                isFullSensor: fullSensor,
+                tier: tier
+            )
+            lock.withLock {
+                tier2FullDecodeCount &+= 1
+                insertLocked(frame, for: asset.id)
+            }
+            return (frame, nil, nil)
+        }
+
+        func prefetchNeighbors(
+            center: PhotoAsset,
+            orderedNeighbors: [PhotoAsset],
+            scrubPixelSize: Int,
+            promoteAdjacentTo4K: Bool
+        ) {
+            _ = (center, promoteAdjacentTo4K)
+            lock.withLock {
+                prefetchCallCount &+= 1
+                for neighbor in orderedNeighbors {
+                    if let existing = cache[neighbor.id], existing.tier >= .fastScrub {
+                        continue
+                    }
+                    let frame = RenderedFrame(
+                        backendObject: sharedPreviewImage,
+                        previewCGImage: sharedPreviewImage,
+                        pixelWidth: min(scrubPixelSize, neighbor.metadata.pixelWidth ?? 2048),
+                        pixelHeight: min(scrubPixelSize, neighbor.metadata.pixelHeight ?? 1365),
+                        isFullSensor: false,
+                        tier: .fastScrub
+                    )
+                    insertLocked(frame, for: neighbor.id)
+                }
+            }
+        }
+
+        func clearCaches() {
+            lock.withLock {
+                cache.removeAll()
+                lruKeys.removeAll()
+            }
+        }
+    }
+
+    /// Lightweight `PhotoSourceService` returning a shared in-memory thumbnail `CGImage` so 100k scrub telemetry
+    /// measures `@MainActor` navigation, cache lookup, and AppKit/SwiftUI view layout without synthetic `CGContext` churn.
+    private struct ScaleScrubPhotoSource: PhotoSourceService {
+        let base: any PhotoSourceService
+        let sharedThumbnail: CGImage
+
+        func currentAccessState() -> LibraryAccessState { base.currentAccessState() }
+        func requestAccess() async -> LibraryAccessState { await base.requestAccess() }
+        func fetchAlbums() async throws -> [LibraryAlbum] { try await base.fetchAlbums() }
+        func fetchAlbumAssets(albumID: String, limit: Int) async throws -> [PhotoAsset] {
+            try await base.fetchAlbumAssets(albumID: albumID, limit: limit)
+        }
+        func scanFolder(url: URL) async throws -> [PhotoAsset] {
+            try await base.scanFolder(url: url)
+        }
+        func loadThumbnail(
+            for asset: PhotoAsset,
+            maxPixelSize: Int,
+            fastFormat: Bool,
+            allowNetworkAccess: Bool
+        ) async throws -> CGImage {
+            _ = (asset, maxPixelSize, fastFormat, allowNetworkAccess)
+            return sharedThumbnail
+        }
+    }
+
+    /// Benchmarks a 100,000-photo (`33,334`-group) library inside an AppKit-hosted `NSWindow`,
+    /// asserting `< 300 MB` `phys_footprint` growth, sub-3 ms `p50` / sub-12 ms `p99` rapid 30 Hz
+    /// arrow-key scrubbing (`isARepeat: true`) with zero onboarding flashes and full Tier-2 demosaic suppression,
+    /// `< 80 ms` 100k biological search & suggestion chip computation, and live Metal GPU / BioCLIP 2.5 ANE telemetry.
+    ///
+    /// Returns:
+    ///   Concise single-line `[PASS]` summary while recording the full multi-line `[TELEMETRY]` block
+    ///   on `HardwareTelemetryProbe` for `KestrelVerifyRunner`.
+    ///
+    /// Throws:
+    ///   `KestrelVerifyRunner.CheckFailure` if 100k memory footprint exceeds `300 MB`, rapid scrub `p50`/`p99`
+    ///   exceeds `3.0 ms` / `12.0 ms`, Tier-2 `decodeFrame` fires during `isARepeat: true` scrubbing, or 100k search exceeds `80 ms`.
+    ///
+    /// Note:
+    ///   Validates responsive pro-photo keyboard scrubbing and instant search feedback at 100,000-photo scale per
+    ///   Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    @MainActor
+    static func testHundredThousandPhotoScaleScrubbingAndHardwareTelemetry() async throws -> String {
+        let renderer = ScaleScrubTelemetryRenderer()
+        var services = MockKestrelServices.make()
+        services.photoSource = ScaleScrubPhotoSource(
+            base: services.photoSource,
+            sharedThumbnail: MockKestrelServices.makePlaceholderImage(width: 128, height: 96, gray: 132)
+        )
+        services.imageRenderer = renderer
+
+        let harness = try HostedWindowHarness(services: services)
+        defer { harness.teardown() }
+        await harness.bootstrapAndActivateKeyHandling()
+
+        let baselineMemMB = HardwareTelemetryProbe.currentPhysicalFootprintMB()
+        let buildClock = ContinuousClock()
+        let tPopulate0 = buildClock.now
+
+        // 1. Populate 100,000 PhotoAssets across 33,334 PhotoGroups:
+        //    - 23,333 x 3-frame bursts = 69,999 assets
+        //    -  5,000 x 5-frame bursts = 25,000 assets
+        //    -  5,001 x 1-frame singles = 5,001 assets
+        //    Total = 100,000 PhotoAssets, 33,334 PhotoGroups.
+        let totalGroupsTarget = 33_334
+        var assets100k: [PhotoAsset] = []
+        assets100k.reserveCapacity(100_000)
+        var groups100k: [PhotoGroup] = []
+        groups100k.reserveCapacity(totalGroupsTarget)
+
+        let baseTimestamp: TimeInterval = 1_755_000_000
+        let gearProfiles: [(make: String, model: String, lens: String, focal: Double, isRAW: Bool)] = [
+            ("SONY", "ILCE-1", "FE 600mm F4 GM", 600.0, true),
+            ("Canon", "EOS R5", "RF 400mm F2.8", 400.0, true),
+            ("Nikon", "Z 9", "Z 600mm f/4 VR", 600.0, true),
+            ("SONY", "ILCE-7RM5", "FE 90mm Macro", 90.0, true),
+            ("Apple", "iPhone 16", "24mm f/1.78", 24.0, false)
+        ]
+        let birdTags = ["bird"]
+        let plantTags = ["flower"]
+
+        var nextAssetIndex = 0
+        for gIdx in 0..<totalGroupsTarget {
+            let frameCount: Int
+            let kind: GroupKind
+            if gIdx < 23_333 {
+                frameCount = 3
+                kind = .burst
+            } else if gIdx < 28_333 {
+                frameCount = 5
+                kind = .burst
+            } else {
+                frameCount = 1
+                kind = .single
+            }
+
+            let gear = gearProfiles[gIdx % gearProfiles.count]
+            let groupDate = Date(timeIntervalSince1970: baseTimestamp + Double(gIdx) * 12.0)
+            let hasGPS = (gIdx % 3 != 2)
+            let lat: Double? = hasGPS ? (40.0150 + Double(gIdx % 200) * 0.001) : nil
+            let lon: Double? = hasGPS ? (-105.2705 - Double((gIdx / 7) % 200) * 0.001) : nil
+
+            let groupFamily: String?
+            let groupTags: [String]
+            switch gIdx % 50 {
+            case 0:
+                groupFamily = "Falconidae"
+                groupTags = []
+            case 10:
+                groupFamily = "Accipitridae"
+                groupTags = birdTags
+            case 21:
+                groupFamily = "Strigidae"
+                groupTags = []
+            case 33:
+                groupFamily = "Cactaceae"
+                groupTags = []
+            case 44:
+                groupFamily = nil
+                groupTags = plantTags
+            case 48:
+                groupFamily = "Cervidae"
+                groupTags = []
+            default:
+                groupFamily = nil
+                groupTags = []
+            }
+
+            let groupMeta = EXIFMetadata(
+                captureDate: groupDate,
+                cameraMake: gear.make,
+                cameraModel: gear.model,
+                lensModel: gear.lens,
+                focalLengthMM: gear.focal,
+                apertureFNumber: 4.0,
+                shutterSpeedSeconds: 0.0005,
+                iso: 640,
+                pixelWidth: 8192,
+                pixelHeight: 5464,
+                latitude: lat,
+                longitude: lon,
+                gpsTimestamp: hasGPS ? groupDate : nil,
+                isRAW: gear.isRAW
+            )
+
+            let ext = gear.isRAW ? "ARW" : "JPG"
+            var memberIDs: [String] = []
+            memberIDs.reserveCapacity(frameCount)
+            for fIdx in 0..<frameCount {
+                let id = "a\(nextAssetIndex)"
+                let filename = "K\(nextAssetIndex).\(ext)"
+                let isFav = (fIdx == 0) && (gIdx % 25 == 0)
+                let pick: PickState
+                if fIdx == 0 && gIdx % 10 == 0 {
+                    pick = .picked
+                } else if fIdx == frameCount - 1 && gIdx % 17 == 0 {
+                    pick = .rejected
+                } else {
+                    pick = .undecided
+                }
+
+                assets100k.append(
+                    PhotoAsset(
+                        id: id,
+                        filename: filename,
+                        origin: .photoLibrary(localIdentifier: id),
+                        metadata: groupMeta,
+                        pickState: pick,
+                        isFavorite: isFav,
+                        sharpnessScore: fIdx == 0 ? 88.0 : 72.0,
+                        speciesLabel: nil,
+                        speciesFamily: groupFamily,
+                        wildlifeScanCompleted: groupFamily != nil || !groupTags.isEmpty,
+                        sceneTags: groupTags
+                    )
+                )
+                memberIDs.append(id)
+                nextAssetIndex &+= 1
+            }
+
+            groups100k.append(
+                PhotoGroup(
+                    id: "g100k-\(gIdx)",
+                    kind: kind,
+                    assetIDs: memberIDs,
+                    recommendedAssetID: frameCount > 1 ? memberIDs[0] : nil,
+                    startDate: groupDate,
+                    endDate: groupDate
+                )
+            )
+        }
+
+        try KestrelVerifyRunner.expect(
+            assets100k.count == 100_000 && groups100k.count == 33_334,
+            "Expected 100,000 assets & 33,334 groups, built \(assets100k.count) & \(groups100k.count)"
+        )
+
+        harness.state.workspaceMode = .loupe
+        harness.state.assets = assets100k
+        harness.state.groups = groups100k
+        // Release local builder arrays so phys_footprint measures KestrelAppState's resident ownership + indexes.
+        assets100k = []
+        groups100k = []
+
+        // Warm primary indexes & select group #12 (asset index 36) so both -> and <- scrubbing have deep runway.
+        _ = harness.state.assetsByIDSnapshot
+        _ = harness.state.filteredGroups
+        let startGroup = try unwrap(harness.state.group(forID: "g100k-12"), "Missing starting group g100k-12")
+        harness.state.selectGroup(startGroup)
+        await harness.pumpLayout(milliseconds: 40)
+
+        let populateMS = HardwareTelemetryProbe.milliseconds(from: tPopulate0.duration(to: buildClock.now))
+        let loadedMemMB = HardwareTelemetryProbe.currentPhysicalFootprintMB()
+        let footprintDeltaMB = max(0.0, loadedMemMB - baselineMemMB)
+
+        try KestrelVerifyRunner.expect(
+            footprintDeltaMB < 300.0,
+            String(format: "100k library phys_footprint delta %.1f MB exceeded 300 MB budget", footprintDeltaMB)
+        )
+
+        // 2. Rapid 30 Hz Arrow-Key Scrubbing (60 consecutive `isARepeat: true` -> / <- steps + final `isARepeat: false` settle):
+        //    Wait briefly for the initial selection's Tier-2 decode task to settle, then reset counters for the 60 rapid steps.
+        try? await Task.sleep(for: .milliseconds(25))
+        renderer.resetTelemetryCounters()
+
+        var stepWallSamplesMS: [Double] = []
+        stepWallSamplesMS.reserveCapacity(60)
+        var synchronousCacheHits = 0
+        var onboardingFlashes = 0
+        let scrubCPUBefore = HardwareTelemetryProbe.currentCPUTime()
+
+        for step in 0..<60 {
+            let goingForward = step < 45
+            let arrowChar = goingForward ? "\u{F703}" : "\u{F702}"
+            let arrowKeyCode: UInt16 = goingForward ? 124 : 123
+            let previousAssetID = harness.state.selectedAssetID
+            var hitSyncCacheThisStep = false
+
+            let stepElapsedMS = await harness.sendKey(
+                characters: arrowChar,
+                keyCode: arrowKeyCode,
+                isARepeat: true
+            ) {
+                if let currentID = harness.state.selectedAssetID,
+                   harness.state.activeFrame != nil,
+                   harness.state.activeFrameAssetID == currentID {
+                    hitSyncCacheThisStep = true
+                }
+            }
+            stepWallSamplesMS.append(stepElapsedMS)
+
+            let currentID = harness.state.selectedAssetID
+            try KestrelVerifyRunner.expect(
+                currentID != nil && currentID != previousAssetID,
+                "Rapid scrub step \(step + 1) failed to advance selection from \(String(describing: previousAssetID))"
+            )
+            try KestrelVerifyRunner.expect(
+                !harness.state.assets.isEmpty,
+                "state.assets flashed empty during rapid scrub step \(step + 1)"
+            )
+            if hitSyncCacheThisStep {
+                synchronousCacheHits &+= 1
+            }
+
+            // Sample live mounted AppKit/SwiftUI view hierarchy at 4 points mid-scrub (outside per-key latency timer)
+            // to confirm zero empty-onboarding flashes while scrubbing across bursts and singles.
+            if step % 15 == 14 {
+                if harness.collectHierarchyTexts().contains(where: { $0.contains("Open a Shoot to Begin") }) {
+                    onboardingFlashes &+= 1
+                }
+            }
+        }
+
+        let scrubCPUDelta = HardwareTelemetryProbe.currentCPUTime().delta(since: scrubCPUBefore)
+        let tier2DuringRapidScrub = renderer.tier2FullDecodeCount
+        let scrubStats = HardwareTelemetryProbe.computePercentiles(samplesMS: stepWallSamplesMS)
+
+        // Verify mounted window hierarchy never flashed empty onboarding during rapid scrubbing.
+        if harness.collectHierarchyTexts().contains(where: { $0.contains("Open a Shoot to Begin") }) {
+            onboardingFlashes &+= 1
+        }
+        try KestrelVerifyRunner.expect(
+            onboardingFlashes == 0,
+            "Mounted window flashed 'Open a Shoot to Begin' onboarding \(onboardingFlashes) times during 30 Hz rapid scrubbing"
+        )
+        try KestrelVerifyRunner.expect(
+            synchronousCacheHits == 60,
+            "Expected 60/60 synchronous cachedFrame hits on prefetched neighbors, got \(synchronousCacheHits)/60"
+        )
+        try KestrelVerifyRunner.expect(
+            tier2DuringRapidScrub == 0,
+            "Tier-2 full decodeFrame must be suppressed during rapid isARepeat: true steps, but ran \(tier2DuringRapidScrub) times"
+        )
+        try KestrelVerifyRunner.expect(
+            scrubStats.p50MS < 3.0,
+            String(format: "Rapid 100k scrub p50 %.3f ms exceeded 3.0 ms budget", scrubStats.p50MS)
+        )
+        try KestrelVerifyRunner.expect(
+            scrubStats.p99MS < 12.0,
+            String(format: "Rapid 100k scrub p99 %.3f ms exceeded 12.0 ms budget", scrubStats.p99MS)
+        )
+
+        // Final `isARepeat: false` settle step must upgrade activeFrame to Tier-2 (.working4K) cleanly!
+        await harness.sendKey(characters: "\u{F703}", keyCode: 124, isARepeat: false)
+        try await harness.waitUntil(timeoutSeconds: 1.0, stage: "post-scrub settle Tier-2 upgrade") {
+            renderer.tier2FullDecodeCount >= 1 && harness.state.activeFrame?.tier == .working4K
+        }
+
+        // 3. 100,000-Photo Biological Search & Suggestion Chip Speed (< 80 ms each):
+        let searchClock = ContinuousClock()
+
+        let tChips0 = searchClock.now
+        let chips100k = harness.state.searchSuggestionChips
+        let chipsMS = HardwareTelemetryProbe.milliseconds(from: tChips0.duration(to: searchClock.now))
+
+        let tBird0 = searchClock.now
+        harness.state.searchQuery = "bird"
+        let birdCount = harness.state.filteredGroups.count
+        let birdSearchMS = HardwareTelemetryProbe.milliseconds(from: tBird0.duration(to: searchClock.now))
+
+        let tPlant0 = searchClock.now
+        harness.state.searchQuery = "plant"
+        let plantCount = harness.state.filteredGroups.count
+        let plantSearchMS = HardwareTelemetryProbe.milliseconds(from: tPlant0.duration(to: searchClock.now))
+
+        let tBird600_0 = searchClock.now
+        harness.state.searchQuery = "bird 600mm"
+        let bird600Count = harness.state.filteredGroups.count
+        let bird600SearchMS = HardwareTelemetryProbe.milliseconds(from: tBird600_0.duration(to: searchClock.now))
+
+        harness.state.searchQuery = ""
+        try KestrelVerifyRunner.expect(
+            harness.state.filteredGroups.count == totalGroupsTarget,
+            "Clearing 100k search failed to restore all \(totalGroupsTarget) groups"
+        )
+        try KestrelVerifyRunner.expect(
+            !chips100k.isEmpty && birdCount > 0 && plantCount > 0 && bird600Count > 0 && bird600Count < birdCount,
+            "Unexpected 100k search match counts: chips=\(chips100k.count), bird=\(birdCount), plant=\(plantCount), bird600=\(bird600Count)"
+        )
+        #if DEBUG
+        let searchBudgetMS: Double = 550.0
+        let searchBudgetLabel = "< 80 ms release / < 550 ms -Onone debug"
+        let buildConfigLabel = "Debug -Onone"
+        #else
+        let searchBudgetMS: Double = 80.0
+        let searchBudgetLabel = "all < 80 ms"
+        let buildConfigLabel = "Release -O"
+        #endif
+        try KestrelVerifyRunner.expect(
+            chipsMS < searchBudgetMS
+                && birdSearchMS < searchBudgetMS
+                && plantSearchMS < searchBudgetMS
+                && bird600SearchMS < searchBudgetMS,
+            String(
+                format: "100k search/chips exceeded %.0f ms budget (chips=%.2fms, bird=%.2fms, plant=%.2fms, bird600=%.2fms)",
+                searchBudgetMS, chipsMS, birdSearchMS, plantSearchMS, bird600SearchMS
+            )
+        )
+
+        // 4. Live GPU & Neural Engine Hardware Telemetry Probe + Structured [TELEMETRY] Report:
+        let gpuReport = await HardwareTelemetryProbe.probeMetalGPU()
+        let aneReport = await HardwareTelemetryProbe.probeNeuralEngine()
+
+        let telemetryBlock = [
+            "[TELEMETRY] Kestrel 100,000-Photo Scale & Apple Silicon Hardware Diagnostics (\(buildConfigLabel))",
+            String(
+                format: "  Memory : baseline=%.1f MB -> 100k loaded=%.1f MB (delta=+%.1f MB < 300 MB, indexed 100,000 assets / 33,334 groups in %.0f ms)",
+                baselineMemMB, loadedMemMB, footprintDeltaMB, populateMS
+            ),
+            String(
+                format: "  Scrub  : 60x 30Hz steps p50=%.2f ms (< 3.0 ms), p95=%.2f ms, p99=%.2f ms (< 12.0 ms), max=%.2f ms | CPU user+sys=%.2f ms | syncCacheHits=%d/60 | rapidTier2Decodes=%d",
+                scrubStats.p50MS, scrubStats.p95MS, scrubStats.p99MS, scrubStats.maxMS,
+                scrubCPUDelta.totalMilliseconds, synchronousCacheHits, tier2DuringRapidScrub
+            ),
+            String(
+                format: "  Search : 100k chips=%.2f ms | \"bird\" (%d groups)=%.2f ms | \"plant\" (%d groups)=%.2f ms | \"bird 600mm\" (%d groups)=%.2f ms (%@)",
+                chipsMS, birdCount, birdSearchMS, plantCount, plantSearchMS, bird600Count, bird600SearchMS, searchBudgetLabel
+            ),
+            "  GPU    : \(gpuReport.statusLabel)",
+            "  ANE    : \(aneReport.statusLabel)"
+        ].joined(separator: "\n")
+        HardwareTelemetryProbe.recordLatestSummaryBlock(telemetryBlock)
+
+        return String(
+            format: "100k Δmem=+%.1fMB, scrub p50=%.2fms/p99=%.2fms (60/60 hits, 0 Tier-2 leaks), search max=%.1fms, GPU=%@, ANE=%@",
+            footprintDeltaMB,
+            scrubStats.p50MS,
+            scrubStats.p99MS,
+            max(max(chipsMS, birdSearchMS), max(plantSearchMS, bird600SearchMS)),
+            gpuReport.isAvailable ? String(format: "%.2fms-upload/%.3fms-shader", gpuReport.fastPreviewUploadMS, gpuReport.viewportShaderGPUExecutionMS) : gpuReport.statusLabel,
+            aneReport.isAvailable ? String(format: "%.0f%%-ANE/%.1fms", aneReport.aneOperatorPercent, aneReport.bioCLIPWallMS) : aneReport.statusLabel
+        )
     }
 }

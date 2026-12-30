@@ -7,6 +7,22 @@ import simd
 /// without importing `Metal`, `MetalKit`, or `KestrelCompute`.
 @MainActor
 public protocol ViewportSurfaceProvider: Sendable {
+    /// Builds a SwiftUI viewport surface displaying the active GPU `RenderedFrame` or fallback `CGImage`.
+    ///
+    /// Args:
+    ///   frame: Opaque GPU texture or rendered image handle for the selected photo, or `nil` while loading.
+    ///   fallbackImage: Optional CoreGraphics thumbnail preview displayed until `frame` is ready.
+    ///   zoomScale: Two-way binding controlling viewport magnification (`1.0` = Aspect-Fit).
+    ///   panOffset: Two-way binding controlling normalized `[-1, 1]` viewport pan translation.
+    ///   drawableSize: Two-way binding reporting the live viewport geometry in points.
+    ///   exposureEV: Non-destructive exposure preview offset in stops (`EV`).
+    ///   focusPeaking: Whether high-frequency edge focus peaking overlay is enabled.
+    ///   accessibilityDescription: VoiceOver accessibility label describing the displayed photo.
+    ///   onDoubleClick: Callback invoked when the user double-clicks the canvas (`Fit <-> 1:1`).
+    ///   onHighZoomRequested: Callback invoked when zoom exceeds `1.5x` to request `1:1` full-sensor decode.
+    ///
+    /// Returns:
+    ///   Type-erased SwiftUI `AnyView` hosting the interactive viewport surface.
     func makeViewport(
         frame: RenderedFrame?,
         fallbackImage: CGImage?,
@@ -25,6 +41,22 @@ public protocol ViewportSurfaceProvider: Sendable {
 public struct FallbackViewportSurfaceProvider: ViewportSurfaceProvider {
     nonisolated public init() {}
 
+    /// Builds a pure-SwiftUI CoreGraphics viewport surface for previews, tests, and non-Metal environments.
+    ///
+    /// Args:
+    ///   frame: Opaque rendered frame whose `previewCGImage` is used when `fallbackImage` is `nil`.
+    ///   fallbackImage: Optional CoreGraphics preview image rendered at aspect-fit geometry.
+    ///   zoomScale: Two-way binding controlling viewport magnification (`1.0` = Aspect-Fit).
+    ///   panOffset: Two-way binding controlling normalized pan offset.
+    ///   drawableSize: Two-way binding reporting the live `GeometryReader` canvas size.
+    ///   exposureEV: Exposure preview offset in stops (ignored by fallback surface).
+    ///   focusPeaking: Whether focus peaking is active (ignored by fallback surface).
+    ///   accessibilityDescription: VoiceOver accessibility label attached to the rendered image.
+    ///   onDoubleClick: Callback invoked when the user double-clicks the image.
+    ///   onHighZoomRequested: Callback invoked when full-sensor resolution is requested.
+    ///
+    /// Returns:
+    ///   Type-erased SwiftUI `AnyView` rendering the fallback image without animations.
     public func makeViewport(
         frame: RenderedFrame?,
         fallbackImage: CGImage?,

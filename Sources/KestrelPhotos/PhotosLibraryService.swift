@@ -122,13 +122,47 @@ public enum LoadedPhotoPayload: Sendable {
 /// - Lazily creates `PHCachingImageManager` off the main thread only after authorization.
 /// - Lists albums using `O(1)` `estimatedAssetCount` instead of full-library predicate scans.
 /// - Lists album assets in `< 25 ms` without per-photo `PHAssetResource` XPC loops, detecting RAWs
-///   via a single batch query against `.smartAlbumRAW`.
-/// - Streams full-size RAW files to temporary disk URLs and cancels in-flight iCloud transfers on task cancellation.
+///   via a single batch query against `.smartAlbumRAW` and populating an `O(1)` `PHAsset` proxy cache.
+/// - Maintains an active `PHCachingImageManager` sliding preheat window and a 3-entry APFS copy-on-write
+///   temporary RAW ring buffer for instant scrub, `←`/`→` Compare, and `1:1` zoom toggles.
 public final class PhotosLibraryService: @unchecked Sendable {
-    private let managerLock = OSAllocatedUnfairLock<PHCachingImageManager?>(initialState: nil)
+    private struct PreheatState: Sendable {
+        var cachedIDs: Set<String> = []
+        var targetPixelSize: Int = 0
+    }
 
-    /// Creates a lightweight PhotoKit service without touching `photolibraryd` on init.
-    public init() {}
+    private struct RecentRAWEntry: Sendable {
+        let localID: String
+        let cachedURL: URL
+        let filename: String
+        let uti: String?
+        let metadata: EXIFMetadata
+    }
+
+    private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    private static let maxPreheatWindowCount = 24
+    private static let minScrubOpportunisticDimension = 768
+    private static let maxRecentRAWEntries = 3
+
+    private let managerLock = OSAllocatedUnfairLock<PHCachingImageManager?>(initialState: nil)
+    private let assetCache = OSAllocatedUnfairLock<[String: PHAsset]>(initialState: [:])
+    private let adjustmentCache = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
+    private let preheatLock = OSAllocatedUnfairLock<PreheatState>(initialState: PreheatState())
+    private let rawRingLock = OSAllocatedUnfairLock<[RecentRAWEntry]>(initialState: [])
+    private let rawRingDirectory: URL
+
+    /// Creates a lightweight PhotoKit service without touching `photolibraryd` or disk on init.
+    public init() {
+        self.rawRingDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-raw-ring-\(UUID().uuidString)", isDirectory: true)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: rawRingDirectory)
+    }
 
     private func cachingManager() -> PHCachingImageManager {
         managerLock.withLock { existing in
@@ -137,6 +171,140 @@ public final class PhotosLibraryService: @unchecked Sendable {
             created.allowsCachingHighQualityImages = true
             existing = created
             return created
+        }
+    }
+
+    /// Resolves a `PHAsset` in `O(1)` from the in-memory proxy cache, falling back to PhotoKit on miss.
+    ///
+    /// Args:
+    ///   localIdentifier: The `PHAsset.localIdentifier` to resolve.
+    ///
+    /// Returns:
+    ///   The resolved `PHAsset` instance, or `nil` if the asset does not exist in Apple Photos.
+    private func resolvePHAsset(localIdentifier: String) -> PHAsset? {
+        if let cached = assetCache.withLock({ $0[localIdentifier] }) {
+            return cached
+        }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let asset = fetched.firstObject else {
+            return nil
+        }
+        assetCache.withLock { cache in
+            cache[localIdentifier] = asset
+        }
+        return asset
+    }
+
+    /// Clears any active `PHCachingImageManager` preheat window before switching albums.
+    private func resetPreheatWindow() {
+        let existingManager = managerLock.withLock { $0 }
+        preheatLock.withLock { state in
+            if !state.cachedIDs.isEmpty {
+                existingManager?.stopCachingImagesForAllAssets()
+            }
+            state.cachedIDs.removeAll()
+            state.targetPixelSize = 0
+        }
+    }
+
+    /// Releases in-memory `PHAsset` proxies, adjustment state, active `PHCachingImageManager` preheat
+    /// windows, and temporary APFS RAW ring-buffer files when switching photo sources.
+    public func clearCaches() {
+        resetPreheatWindow()
+        assetCache.withLock { cache in
+            cache.removeAll()
+        }
+        adjustmentCache.withLock { cache in
+            cache.removeAll()
+        }
+        let ringURLs = rawRingLock.withLock { entries -> [URL] in
+            let urls = entries.map(\.cachedURL)
+            entries.removeAll()
+            return urls
+        }
+        let fm = FileManager.default
+        for url in ringURLs {
+            try? fm.removeItem(at: url)
+        }
+        try? fm.removeItem(at: rawRingDirectory)
+    }
+
+    /// Updates the active `PHCachingImageManager` sliding preheat window around the focused assets.
+    ///
+    /// Computes the set delta against previously preheated identifiers so `photolibraryd` only starts
+    /// caching newly entered assets and evicts assets that slid out of the window. Never permits iCloud
+    /// network downloads for speculative preheating.
+    ///
+    /// Args:
+    ///   localIdentifiers: Ordered `PHAsset.localIdentifier` values prioritized by proximity to focus (clamped to 24).
+    ///   targetPixelSize: Target bounding box dimension in pixels for preheated decoded images.
+    public func updatePreheatWindow(localIdentifiers: [String], targetPixelSize: Int) {
+        guard currentAccessState().canRead else { return }
+        guard targetPixelSize > 0 else {
+            resetPreheatWindow()
+            return
+        }
+
+        let bounded = Set(localIdentifiers.prefix(Self.maxPreheatWindowCount))
+        let manager = cachingManager()
+
+        let (added, removed) = preheatLock.withLock { state -> (Set<String>, Set<String>) in
+            if targetPixelSize != state.targetPixelSize {
+                if !state.cachedIDs.isEmpty {
+                    manager.stopCachingImagesForAllAssets()
+                }
+                state.cachedIDs = []
+                state.targetPixelSize = targetPixelSize
+            }
+            let addedIDs = bounded.subtracting(state.cachedIDs)
+            let removedIDs = state.cachedIDs.subtracting(bounded)
+            state.cachedIDs = bounded
+            return (addedIDs, removedIDs)
+        }
+
+        guard !added.isEmpty || !removed.isEmpty else { return }
+
+        let (addedAssets, removedAssets) = assetCache.withLock { cache -> ([PHAsset], [PHAsset]) in
+            var addList: [PHAsset] = []
+            addList.reserveCapacity(added.count)
+            for id in added {
+                if let asset = cache[id] {
+                    addList.append(asset)
+                }
+            }
+            var removeList: [PHAsset] = []
+            removeList.reserveCapacity(removed.count)
+            for id in removed {
+                if let asset = cache[id] {
+                    removeList.append(asset)
+                }
+            }
+            return (addList, removeList)
+        }
+
+        guard !addedAssets.isEmpty || !removedAssets.isEmpty else { return }
+
+        let targetSize = CGSize(width: targetPixelSize, height: targetPixelSize)
+        let preheatOpts = PHImageRequestOptions()
+        preheatOpts.deliveryMode = .highQualityFormat
+        preheatOpts.resizeMode = .fast
+        preheatOpts.isNetworkAccessAllowed = false
+
+        if !removedAssets.isEmpty {
+            manager.stopCachingImages(
+                for: removedAssets,
+                targetSize: targetSize,
+                contentMode: .aspectFit,
+                options: preheatOpts
+            )
+        }
+        if !addedAssets.isEmpty {
+            manager.startCachingImages(
+                for: addedAssets,
+                targetSize: targetSize,
+                contentMode: .aspectFit,
+                options: preheatOpts
+            )
         }
     }
 
@@ -293,6 +461,8 @@ public final class PhotosLibraryService: @unchecked Sendable {
             let result = PHAsset.fetchAssets(in: collection, options: options)
             var assets: [PhotoAsset] = []
             assets.reserveCapacity(result.count)
+            var fetchedProxies: [String: PHAsset] = [:]
+            fetchedProxies.reserveCapacity(result.count)
 
             let totalCount = result.count
             var step = 0
@@ -304,6 +474,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
                 step += 1
                 let displayOrdinal = applyRecentCap ? (totalCount - step + 1) : step
                 let localID = phAsset.localIdentifier
+                fetchedProxies[localID] = phAsset
                 let isRAW = rawIDs.contains(localID)
                 let shortCode = String(localID.prefix(8))
                 let extLabel = isRAW ? "RAW" : "IMG"
@@ -330,6 +501,14 @@ public final class PhotosLibraryService: @unchecked Sendable {
             }
 
             try Task.checkCancellation()
+            self.resetPreheatWindow()
+            let proxyBatch = fetchedProxies
+            self.assetCache.withLock { cache in
+                cache = proxyBatch
+            }
+            self.adjustmentCache.withLock { cache in
+                cache.removeAll()
+            }
             assets.sort(by: PhotoAsset.chronologicalOrder)
             return assets
         }.value
@@ -347,15 +526,22 @@ public final class PhotosLibraryService: @unchecked Sendable {
         return ids
     }
 
-    /// Loads a Tier 1 thumbnail via `PHCachingImageManager` with lock-safe single resumption and cancellation support.
+    /// Loads a Tier 1 or Tier 1.5 thumbnail via `PHCachingImageManager` with off-main-actor bitmap extraction.
+    ///
+    /// Note:
+    ///   PhotoKit invokes `requestImage` callbacks on the main thread by default. This method extracts
+    ///   `CGImage` bitmaps on a `.userInitiated` background queue so `@MainActor` never stalls during rapid
+    ///   scrubbing or filmstrip scrolling. When `fastFormat == true` and `max(targetSize.width, targetSize.height) >= 1024`,
+    ///   uses `.opportunistic` delivery and rejects tiny `< 768` px table thumbnails while degraded.
     ///
     /// Args:
     ///   localIdentifier: The `PHAsset.localIdentifier` of the photo.
     ///   targetSize: Desired bounding dimensions in pixels.
-    ///   fast opportunisticPreview: If `true`, uses `.fastFormat` for `< 15 ms` instant canvas preview.
+    ///   fastFormat: If `true`, enables fast preview delivery (`.fastFormat` below 1024 px, `.opportunistic` at `>= 1024` px).
+    ///   allowNetworkAccess: Whether PhotoKit may fetch missing thumbnails from iCloud over the network.
     ///
     /// Returns:
-    ///   A `CGImage` thumbnail.
+    ///   A `CGImage` thumbnail ready for GPU upload or SwiftUI presentation.
     ///
     /// Throws:
     ///   `PhotosServiceError` if the asset is missing or fails to render, or `CancellationError` if cancelled.
@@ -366,20 +552,25 @@ public final class PhotosLibraryService: @unchecked Sendable {
         allowNetworkAccess: Bool = true
     ) async throws -> CGImage {
         try Task.checkCancellation()
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
-        guard let phAsset = fetched.firstObject else {
+        guard let phAsset = resolvePHAsset(localIdentifier: localIdentifier) else {
             throw PhotosServiceError.assetNotFound
         }
 
+        let isLargeScrubPreview = fastFormat && max(targetSize.width, targetSize.height) >= 1024
         let manager = cachingManager()
         let options = PHImageRequestOptions()
-        options.deliveryMode = fastFormat ? .fastFormat : .highQualityFormat
+        if isLargeScrubPreview {
+            options.deliveryMode = .opportunistic
+        } else {
+            options.deliveryMode = fastFormat ? .fastFormat : .highQualityFormat
+        }
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = allowNetworkAccess
 
         struct Gate {
             var resumed = false
             var cancelled = false
+            var stopFurtherCallbacks = false
             var requestID: PHImageRequestID?
         }
         let gate = OSAllocatedUnfairLock(initialState: Gate())
@@ -397,16 +588,32 @@ public final class PhotosLibraryService: @unchecked Sendable {
                     let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
 
                     // Never ignore error or cancel callbacks even when `isDegraded` is set (prevents continuation leak).
-                    if !isCancelled && error == nil && isDegraded && !fastFormat {
-                        return
+                    if !isCancelled && error == nil && isDegraded {
+                        if !fastFormat {
+                            return
+                        }
+                        if isLargeScrubPreview {
+                            guard let nsImage = image,
+                                  Self.maxPixelDimension(of: nsImage) >= Self.minScrubOpportunisticDimension else {
+                                return
+                            }
+                        }
                     }
 
-                    let shouldResume = gate.withLock { state -> Bool in
-                        guard !state.resumed else { return false }
+                    let claim = gate.withLock { state -> (shouldResume: Bool, earlyCancelID: PHImageRequestID?) in
+                        guard !state.resumed else { return (false, nil) }
                         state.resumed = true
-                        return true
+                        if isDegraded && !isCancelled && error == nil {
+                            state.stopFurtherCallbacks = true
+                            return (true, state.requestID)
+                        }
+                        return (true, nil)
                     }
-                    guard shouldResume else { return }
+                    guard claim.shouldResume else { return }
+
+                    if let earlyCancelID = claim.earlyCancelID {
+                        manager.cancelImageRequest(earlyCancelID)
+                    }
 
                     if isCancelled {
                         continuation.resume(throwing: CancellationError())
@@ -416,17 +623,26 @@ public final class PhotosLibraryService: @unchecked Sendable {
                         continuation.resume(throwing: PhotosServiceError.imageDataUnavailable(error.localizedDescription))
                         return
                     }
-                    if let nsImage = image,
-                       let cgImage = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-                        continuation.resume(returning: cgImage)
-                    } else {
+                    guard let nsImage = image else {
                         continuation.resume(throwing: PhotosServiceError.imageDataUnavailable("No thumbnail image returned"))
+                        return
+                    }
+
+                    let boxedImage = UncheckedSendableBox(value: nsImage)
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if let cgImage = Self.extractBitmapCGImage(from: boxedImage.value) {
+                            continuation.resume(returning: cgImage)
+                        } else {
+                            continuation.resume(
+                                throwing: PhotosServiceError.imageDataUnavailable("No thumbnail image returned")
+                            )
+                        }
                     }
                 }
 
                 let cancelImmediately = gate.withLock { state -> PHImageRequestID? in
                     state.requestID = reqID
-                    return state.cancelled ? reqID : nil
+                    return (state.cancelled || state.stopFurtherCallbacks) ? reqID : nil
                 }
                 if let cancelID = cancelImmediately {
                     manager.cancelImageRequest(cancelID)
@@ -443,14 +659,74 @@ public final class PhotosLibraryService: @unchecked Sendable {
         }
     }
 
+    private static func maxPixelDimension(of nsImage: NSImage) -> Int {
+        var maxPixels = 0
+        for rep in nsImage.representations {
+            maxPixels = max(maxPixels, max(rep.pixelsWide, rep.pixelsHigh))
+        }
+        if maxPixels > 0 {
+            return maxPixels
+        }
+        return Int(max(nsImage.size.width, nsImage.size.height))
+    }
+
+    private static func extractBitmapCGImage(from nsImage: NSImage) -> CGImage? {
+        let extracted: CGImage?
+        if let direct = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            extracted = direct
+        } else if let tiff = nsImage.tiffRepresentation,
+                  let bitmapRep = NSBitmapImageRep(data: tiff) {
+            extracted = bitmapRep.cgImage
+        } else {
+            extracted = nil
+        }
+        guard let cgImage = extracted else { return nil }
+
+        let width = cgImage.width
+        let height = cgImage.height
+        guard width > 0, height > 0 else { return cgImage }
+
+        let maxDim = max(width, height)
+        let isNative32Bit = (cgImage.bitsPerPixel == 32) && (
+            cgImage.alphaInfo == .premultipliedFirst ||
+            cgImage.alphaInfo == .noneSkipFirst ||
+            cgImage.alphaInfo == .premultipliedLast ||
+            cgImage.alphaInfo == .noneSkipLast
+        )
+        if maxDim <= 640 && !isNative32Bit {
+            let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+            if let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo
+            ) {
+                ctx.interpolationQuality = .high
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+                if let decoded = ctx.makeImage() {
+                    return decoded
+                }
+            }
+        }
+        return cgImage
+    }
+
     /// Streams or loads Tier 2 full-resolution RAW/image payload with UTI, orientation, EXIF, and task cancellation.
     ///
-    /// Streams camera RAW `PHAssetResource` payloads directly to a temporary file on disk via
-    /// `writeData(for:toFile:)` rather than buffering 50–100 MB RAW files in Swift heap `Data`.
-    /// Caller is responsible for deleting temporary `.rawFile` URLs after GPU texture creation.
+    /// When `preferRenderedEdits` is `true` (default for Loupe browsing) and the user has applied
+    /// non-destructive edits in Apple Photos (`PHAssetResourceType.fullSizePhoto` / `.adjustmentData`),
+    /// loads the rendered `.current` full-resolution derivative so crops, straightening, and color grades
+    /// transfer seamlessly without reverting to the unedited camera RAW. When `preferRenderedEdits` is
+    /// `false` (used by Focus Stacking and Panorama Stitching), always streams the unadjusted original
+    /// camera RAW (or `.unadjusted` image bytes).
     ///
     /// Args:
     ///   localIdentifier: The `PHAsset.localIdentifier` of the photo.
+    ///   preferRenderedEdits: When `true`, honors Apple Photos user edits if present; when `false`, loads unadjusted original sensor data.
     ///   onProgress: Optional `@Sendable` callback receiving iCloud download progress in `[0.0, 1.0]`.
     ///
     /// Returns:
@@ -460,20 +736,71 @@ public final class PhotosLibraryService: @unchecked Sendable {
     ///   `PhotosServiceError` on missing/offline data, or `CancellationError` when cancelled.
     public func loadOriginalPayload(
         localIdentifier: String,
+        preferRenderedEdits: Bool = true,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> LoadedPhotoPayload {
         try Task.checkCancellation()
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
-        guard let phAsset = fetched.firstObject else {
+        guard let phAsset = resolvePHAsset(localIdentifier: localIdentifier) else {
             throw PhotosServiceError.assetNotFound
         }
 
+        let knownAdjusted = adjustmentCache.withLock { $0[localIdentifier] }
+        if !preferRenderedEdits || knownAdjusted == false {
+            if let cachedRAWPayload = cloneCachedRAWIfAvailable(localIdentifier: localIdentifier) {
+                return cachedRAWPayload
+            }
+        }
+
         let resources = PHAssetResource.assetResources(for: phAsset)
+        let hasRenderedEdits = resources.contains { res in
+            res.type == .fullSizePhoto || res.type == .adjustmentData
+        }
+        adjustmentCache.withLock { cache in
+            cache[localIdentifier] = hasRenderedEdits
+        }
+
         let rawResource = resources.first { res in
+            (res.type == .photo || res.type == .alternatePhoto) &&
+            EXIFExtractor.isRAWIdentifier(utiString: res.uniformTypeIdentifier, filename: res.originalFilename)
+        } ?? resources.first { res in
+            res.type != .fullSizePhoto &&
             EXIFExtractor.isRAWIdentifier(utiString: res.uniformTypeIdentifier, filename: res.originalFilename)
         }
         let fallbackSize = (width: phAsset.pixelWidth, height: phAsset.pixelHeight)
         let fallbackLoc = phAsset.location.map { (latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude) }
+        let primaryFilename = rawResource?.originalFilename
+            ?? resources.first?.originalFilename
+            ?? "Photo_\(String(localIdentifier.prefix(8)))"
+
+        if preferRenderedEdits && hasRenderedEdits {
+            let (data, uti, orientation) = try await requestImageDataCancellable(
+                for: phAsset,
+                version: .current,
+                onProgress: onProgress
+            )
+            var meta = EXIFExtractor.extract(
+                from: data,
+                isRAWHint: false,
+                fallbackDate: phAsset.creationDate,
+                fallbackSize: fallbackSize,
+                fallbackLocation: fallbackLoc
+            )
+            if rawResource != nil {
+                meta.isRAW = true
+            }
+            return .imageData(
+                data: data,
+                filename: primaryFilename,
+                isRAW: false,
+                uti: uti,
+                orientation: orientation,
+                metadata: meta
+            )
+        }
+
+        if let cachedRAWPayload = cloneCachedRAWIfAvailable(localIdentifier: localIdentifier) {
+            return cachedRAWPayload
+        }
 
         if let rawResource {
             let ext = (rawResource.originalFilename as NSString).pathExtension
@@ -486,6 +813,16 @@ public final class PhotosLibraryService: @unchecked Sendable {
             if meta.latitude == nil { meta.latitude = fallbackLoc?.latitude }
             if meta.longitude == nil { meta.longitude = fallbackLoc?.longitude }
             meta.isRAW = true
+
+            storeInRAWRingBuffer(
+                localID: localIdentifier,
+                sourceURL: tempURL,
+                safeExtension: safeExt,
+                filename: rawResource.originalFilename,
+                uti: rawResource.uniformTypeIdentifier,
+                metadata: meta
+            )
+
             return .rawFile(
                 url: tempURL,
                 filename: rawResource.originalFilename,
@@ -494,8 +831,12 @@ public final class PhotosLibraryService: @unchecked Sendable {
             )
         }
 
-        let primaryFilename = resources.first?.originalFilename ?? "Photo_\(String(localIdentifier.prefix(8)))"
-        let (data, uti, orientation) = try await requestImageDataCancellable(for: phAsset, onProgress: onProgress)
+        let requestedVersion: PHImageRequestOptionsVersion = preferRenderedEdits ? .current : .unadjusted
+        let (data, uti, orientation) = try await requestImageDataCancellable(
+            for: phAsset,
+            version: requestedVersion,
+            onProgress: onProgress
+        )
         let isRAW = EXIFExtractor.isRAWIdentifier(utiString: uti, filename: primaryFilename)
         let meta = EXIFExtractor.extract(
             from: data,
@@ -512,6 +853,96 @@ public final class PhotosLibraryService: @unchecked Sendable {
             orientation: orientation,
             metadata: meta
         )
+    }
+
+    /// Attempts an instant `< 0.1 ms` APFS copy-on-write clone from the 3-entry RAW LRU ring buffer.
+    private func cloneCachedRAWIfAvailable(localIdentifier: String) -> LoadedPhotoPayload? {
+        rawRingLock.withLock { entries -> LoadedPhotoPayload? in
+            let fm = FileManager.default
+            guard let index = entries.firstIndex(where: { $0.localID == localIdentifier }) else {
+                return nil
+            }
+            let entry = entries[index]
+            guard fm.fileExists(atPath: entry.cachedURL.path) else {
+                entries.remove(at: index)
+                return nil
+            }
+
+            let ext = (entry.filename as NSString).pathExtension
+            let safeExt = ext.isEmpty ? "dng" : ext
+            let callerTempURL = fm.temporaryDirectory
+                .appendingPathComponent("kestrel-ph-\(UUID().uuidString).\(safeExt)")
+
+            do {
+                try fm.copyItem(at: entry.cachedURL, to: callerTempURL)
+                entries.remove(at: index)
+                entries.append(entry)
+                return .rawFile(
+                    url: callerTempURL,
+                    filename: entry.filename,
+                    uti: entry.uti,
+                    metadata: entry.metadata
+                )
+            } catch {
+                try? fm.removeItem(at: callerTempURL)
+                entries.remove(at: index)
+                try? fm.removeItem(at: entry.cachedURL)
+                return nil
+            }
+        }
+    }
+
+    /// Inserts an APFS copy-on-write clone of a newly streamed RAW file into the 3-entry LRU ring buffer.
+    private func storeInRAWRingBuffer(
+        localID: String,
+        sourceURL: URL,
+        safeExtension: String,
+        filename: String,
+        uti: String?,
+        metadata: EXIFMetadata
+    ) {
+        let ringDirectory = self.rawRingDirectory
+        let cachedURL = ringDirectory.appendingPathComponent("ring-\(UUID().uuidString).\(safeExtension)")
+
+        let evictedURLs: [URL] = rawRingLock.withLock { entries in
+            let fm = FileManager.default
+            var toDelete: [URL] = []
+            do {
+                try fm.createDirectory(at: ringDirectory, withIntermediateDirectories: true)
+                try fm.copyItem(at: sourceURL, to: cachedURL)
+            } catch {
+                try? fm.removeItem(at: cachedURL)
+                return []
+            }
+
+            entries.removeAll { existing in
+                if existing.localID == localID {
+                    toDelete.append(existing.cachedURL)
+                    return true
+                }
+                return false
+            }
+
+            entries.append(
+                RecentRAWEntry(
+                    localID: localID,
+                    cachedURL: cachedURL,
+                    filename: filename,
+                    uti: uti,
+                    metadata: metadata
+                )
+            )
+
+            while entries.count > Self.maxRecentRAWEntries {
+                let evicted = entries.removeFirst()
+                toDelete.append(evicted.cachedURL)
+            }
+            return toDelete
+        }
+
+        for url in evictedURLs {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     private func streamResourceToFile(
@@ -600,11 +1031,12 @@ public final class PhotosLibraryService: @unchecked Sendable {
 
     private func requestImageDataCancellable(
         for phAsset: PHAsset,
+        version: PHImageRequestOptionsVersion = .current,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> (data: Data, uti: String?, orientation: CGImagePropertyOrientation) {
         let manager = cachingManager()
         let options = PHImageRequestOptions()
-        options.version = .current
+        options.version = version
         options.isNetworkAccessAllowed = true
         options.deliveryMode = .highQualityFormat
         if let onProgress {

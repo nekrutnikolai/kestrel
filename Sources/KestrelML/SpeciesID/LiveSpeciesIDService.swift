@@ -187,10 +187,10 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
                 for: asset,
                 neighborAssets: neighborAssets
             )
-            let visionSignals = cropExtractor.analyzeVisionSignals(in: preview)
-            try Task.checkCancellation()
 
             guard let installedPack = await packManager.currentInstalledPack() else {
+                let visionSignals = cropExtractor.analyzeVisionSignals(in: preview)
+                try Task.checkCancellation()
                 return SpeciesCropExtractor.makeTier0FallbackPrediction(
                     signals: visionSignals,
                     location: resolvedLocation
@@ -201,6 +201,8 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
             try Task.checkCancellation()
 
             guard let bank = optionalBank else {
+                let visionSignals = cropExtractor.analyzeVisionSignals(in: preview)
+                try Task.checkCancellation()
                 var fallback = SpeciesCropExtractor.makeTier0FallbackPrediction(
                     signals: visionSignals,
                     location: resolvedLocation
@@ -216,9 +218,9 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
                 return fallback
             }
 
-            let crops = cropExtractor.extractMultiCrops(from: preview)
+            let combinedVision = cropExtractor.extractAllSignalsAndBoxes(in: preview)
             try Task.checkCancellation()
-            let embeddings = try await encoder.encodeBatch(crops.map(\.image))
+            let embeddings = try await encoder.encodeBatch(combinedVision.crops.map(\.image))
             try Task.checkCancellation()
             let encoderSummary = encoder.computeSummary
 
@@ -226,7 +228,7 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
                 cropEmbeddings: embeddings,
                 bank: bank,
                 location: resolvedLocation,
-                visionSignals: visionSignals,
+                visionSignals: combinedVision.signals,
                 encoderDiagnostic: encoderSummary.diagnosticMessage
             )
         }.value
@@ -304,6 +306,110 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         } else {
             try apiKeyStore.saveAPIKey(trimmed, for: provider)
         }
+    }
+
+    /// Extracts fast (`~2 ms` on ANE) coarse Apple Vision biological and scene tags off `@MainActor`
+    /// so `PhotoSearchEngine` can match queries like `"bird"`, `"plant"`, `"animal"`, `"flower"`,
+    /// `"dog"`, or `"mountain"` immediately before full BioCLIP species inference runs.
+    ///
+    /// Args:
+    ///   preview: Tier 1 preview `CGImage` to classify with `VNClassifyImageRequest`.
+    ///
+    /// Returns:
+    ///   Deduplicated lowercase Vision scene identifiers (`confidence >= 0.10`, up to `12` primary labels)
+    ///   plus canonical biological rollup aliases (`"bird"`, `"plant"`, `"animal"`).
+    public func extractCoarseSceneTags(from preview: CGImage) async -> [String] {
+        let cropExtractor = self.cropExtractor
+        return await Task.detached(priority: .utility) {
+            if Task.isCancelled { return [] }
+            let signals = cropExtractor.analyzeVisionSignals(in: preview)
+            return Self.buildCoarseSceneTags(from: signals.labels)
+        }.value
+    }
+
+    private static let excludedBoilerplateVisionLabels: Set<String> = [
+        "no_person", "nobody"
+    ]
+
+    private static let birdRollupFragments: [String] = [
+        "bird", "avian", "aves", "waterfowl", "raptor", "poultry", "seabird", "songbird", "shorebird",
+        "owl", "hawk", "eagle", "falcon", "duck", "goose", "swan", "gull", "heron", "egret",
+        "sparrow", "finch", "warbler", "hummingbird", "woodpecker", "crow", "raven", "jay",
+        "pelican", "cormorant", "parrot", "pigeon", "dove", "kingfisher"
+    ]
+
+    private static let plantRollupFragments: [String] = [
+        "plant", "flower", "tree", "flora", "cactus", "succulent", "leaf", "foliage", "forest",
+        "woods", "blossom", "bloom", "wildflower", "fern", "moss", "shrub", "herb", "grass",
+        "vegetation", "conifer", "pine", "oak", "palm", "botanical"
+    ]
+
+    private static let faunaRollupFragments: [String] = [
+        "animal", "wildlife", "fauna", "bird", "avian", "aves", "waterfowl", "raptor",
+        "mammal", "canine", "feline", "dog", "puppy", "cat", "wolf", "fox", "coyote",
+        "deer", "elk", "moose", "bear", "squirrel", "rabbit", "hare", "rodent", "ungulate",
+        "horse", "bison", "seal", "whale", "dolphin", "otter", "primate", "monkey", "bat",
+        "reptile", "lizard", "snake", "turtle", "tortoise", "gecko", "iguana", "crocodile", "alligator",
+        "amphibian", "frog", "toad", "salamander", "newt",
+        "fish", "shark", "trout", "salmon",
+        "insect", "arthropod", "butterfly", "moth", "bee", "wasp", "ant", "beetle", "dragonfly", "damselfly", "bug",
+        "spider", "arachnid", "scorpion", "mollusk", "snail", "crab", "crustacean",
+        "marine_invertebrates", "marine_life"
+    ]
+
+    /// Builds up to 12 confident lowercase Vision identifiers plus canonical `"bird"`, `"plant"`, and `"animal"` rollups.
+    ///
+    /// Args:
+    ///   labels: Sorted `SceneClassification` observations from `VNClassifyImageRequest`.
+    ///
+    /// Returns:
+    ///   Ordered, deduplicated array of lowercase scene/subject tags.
+    internal static func buildCoarseSceneTags(from labels: [SceneClassification]) -> [String] {
+        var tags: [String] = []
+        var seen = Set<String>()
+
+        let confidentLabels = labels.compactMap { item -> String? in
+            guard item.confidence >= 0.10 else { return nil }
+            let id = item.identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !id.isEmpty, !excludedBoilerplateVisionLabels.contains(id) else { return nil }
+            return id
+        }
+
+        for id in confidentLabels {
+            if seen.insert(id).inserted {
+                tags.append(id)
+                if tags.count >= 12 { break }
+            }
+        }
+
+        let matchesBird = confidentLabels.contains { id in
+            birdRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
+        }
+        let matchesPlant = confidentLabels.contains { id in
+            plantRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
+        }
+        let matchesAnimal = matchesBird || confidentLabels.contains { id in
+            faunaRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
+        }
+
+        if matchesBird, seen.insert("bird").inserted {
+            tags.append("bird")
+        }
+        if matchesPlant, seen.insert("plant").inserted {
+            tags.append("plant")
+        }
+        if matchesAnimal, seen.insert("animal").inserted {
+            tags.append("animal")
+        }
+
+        return tags
+    }
+
+    private static func identifier(_ identifier: String, matchesConcept concept: String) -> Bool {
+        if identifier == concept { return true }
+        if concept.count >= 4, identifier.contains(concept) { return true }
+        let tokens = identifier.split(separator: "_")
+        return tokens.contains { $0 == Substring(concept) }
     }
 
     // MARK: - Operational Helpers

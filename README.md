@@ -8,71 +8,145 @@
 
 <h1 align="center">Kestrel</h1>
 
-**Kestrel** is a native, Apple Silicon hardware-accelerated macOS app for **group-first RAW photo triage**, **focus stacking**, **panorama stitching**, and **wildlife species identification**—designed around [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines).
+**Kestrel** is a native, Apple Silicon hardware-accelerated macOS photography app for **group-first RAW triage**, **sub-8 ms arrow-key scrubbing at 100,000+ photo scale**, **Metal focus stacking**, **panorama stitching**, **biological & scene search (`⌘F`)**, and **offline Neural Engine wildlife species identification**—designed strictly around [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines).
 
-> **Status:** Phases 0–5 Built, Decoupled & Verified on Apple M2 Metal GPU + Neural Engine
-> **Design & Code Standards:** UI follows [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines); Swift source code uses Google-style docstrings (`Args:`, `Returns:`, `Throws:`, `Note:`).
+> **Status:** Production Local Release (`dist/Kestrel.app` & `dist/Kestrel-Installer.pkg`) — Built, Decoupled & Verified on Apple M2 Metal GPU + 100% Neural Engine
+> **Design & Code Standards:** UI follows [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines); `KestrelUI` is 100% decoupled from backend compute/ML/PhotoKit modules via `KestrelCore` contracts; Swift source code uses Google-style docstrings (`Args:`, `Returns:`, `Throws:`, `Note:`).
 
 ---
 
 ## Why Kestrel?
 
-Traditional photo organizers dump 800 shots from a field shoot into a flat grid and make you manually hunt through bursts, focus brackets, and panorama sweeps one frame at a time.
+Traditional photo managers dump thousands of shots from a field shoot into a flat grid and force you to step through repetitive bursts, focus brackets, and panorama sweeps one frame at a time.
 
-Kestrel flips the workflow to **group-first triage**:
+Kestrel flips the workflow to **group-first, hardware-accelerated triage**:
 
-1. **Auto-Group by Intent:** Point Kestrel at an SD card, shoot folder, or Apple Photos album. Using EXIF timing/optics + Neural Engine perceptual embeddings + frame registration, Kestrel automatically organizes shots into:
-   - **Bursts** → ranked by *subject/eye sharpness* so you pick the keeper in seconds
-   - **Focus Brackets** → 1-click GPU focus stack
-   - **Panorama Sweeps** → 1-click GPU panorama stitch
-   - **Wildlife Sightings** → offline Neural Engine species ID (with optional opt-in online verification)
-2. **Stage First, Sync Cleanly to Apple Photos:** Cull RAW bursts and merge stacks/panos locally at full SSD + Metal speed, then send *only* your winning RAWs and merged masters into **Apple Photos**—keeping iCloud Photos lean and clutter-free, while still letting you open and process existing Photos albums via `PhotoKit`.
-3. **Built for Apple Silicon:** Every heavy operation runs natively on the **Neural Engine (ANE)**, **Metal GPU**, and **Accelerate (vDSP/vImage)** over Unified Memory—zero Electron, zero cloud lock-in.
+1. **Burst-by-Default Smart Grouping:** Point Kestrel at your full **Apple Photos Library** (no artificial 1,000-photo cap), an album, an SD card, or a local shoot folder. Kestrel renders immediately via fast EXIF temporal grouping and progressively refines groups in background 48-photo chunks on the Neural Engine:
+   - **Bursts** → default sequence classification, auto-ranked by foreground-masked subject sharpness & Vision aesthetics so you pick the keeper in seconds
+   - **Focus Brackets** → promoted only when a locked frame (`< 1.5%` translation) exhibits a true `>= 3`-slice bidirectional focus-plane sweep → 1-click Metal GPU focus stack
+   - **Panorama Sweeps** → monotonic translational overlap across frames → 1-click Metal GPU panorama stitch
+   - **Wildlife Sightings** → offline 4-part **BioCLIP 2.5 Huge (`ViT-H/14`, FP16)** Neural Engine identification across **36,059 wildlife species & families** with circular toolbar progress, rolling ETA, and optional opt-in online verification
+2. **Photo Mechanic–Grade Scrubbing + Apple Photos Edit Fidelity:**
+   - **3-Tier Unified-Memory Scrub Pipeline:** Synchronous `@MainActor` `MTLTexture` cache hits (`< 2 ms`, zero blank flash, zero transition animations) → Tier 1.5 Unified-Memory `.bgra8Unorm` scrub textures (`< 8 ms` on a dedicated decode `MTLCommandQueue` with `PHCachingImageManager` sliding preheat + `±3` directional GPU prefetch) → `120 ms` settle-debounced Tier 2 16-bit Display P3 `CIRAWFilter` demosaic.
+   - **Transfers Apple Photos Edits Automatically:** Browsing previews (`Gallery`, `Scrubbing`, `Loupe`) automatically render your non-destructive Apple Photos crops and color edits (`PHAssetResourceType.fullSizePhoto`) when present, while computational **Focus Stack** and **Panorama** merges automatically pull the unadjusted original camera RAWs.
+3. **Biological, Vernacular & Scene Search (`⌘F`):**
+   - Search natural kinds and field notes instantly—`"bird"`, `"plant"`, `"owl"`, `"raptor"`, `"flower"`, `"mountain"`, `"picked bird 600mm"`, `"favorite"`, or `"Falco sparverius"`—combining a zero-allocation taxonomic/vernacular synonym index with background Apple Vision ANE `sceneTags` persisted in SQLite.
+4. **Minimalist Apple Photos & Pixelmator Pro Ergonomics:**
+   - Clean fixed sidebar (`Apple Photos`, `Media Groups` for `Favorites` & `Rejected`, `Recent Folders`), centered **`Gallery` (`⌘1`) | `Loupe` (`⌘2`) | `Insights` (`⌘3`)** workspace switcher, top-toolbar **`Identify Wildlife`** button with determinate circular progress ring & rolling ETA (`~35s left`), live `.` / `♥` Favoriting synced to Apple Photos, reversible `⌘⌫` Trash/Recently Deleted removal, and full `⌘Z` / `⇧⌘Z` Undo/Redo.
 
 ---
 
-## Hardware Acceleration Overview
+## Application State Machine & Dataflow
 
-| Subsystem | Apple Silicon Engine | Apple Frameworks / Tech |
+The diagram below illustrates how Kestrel coordinates non-blocking library ingestion, progressive Neural Engine grouping, 3-tier arrow-key scrubbing, `⌘F` search filtering, keyboard focus safety, and GPU/ANE workflows without ever stalling the 120 Hz Metal UI thread:
+
+```mermaid
+flowchart TD
+    Boot["Launch & Bootstrap\nOpen SQLite WAL SidecarCatalog\nPre-warm 4-Part BioCLIP 2.5 on ANE"] --> Source["Load Photo Source\nDefault: Apple Photos 'All Photos' (Full Library)\nor Selected Album / Local RAW Shoot Folder"]
+
+    Source --> InstantIndex["Instant Header & Sidecar Hydration\nBuild O(1) Asset/Group Maps + Baseline Bursts\nMount Workspace Immediately (< 50 ms)"]
+
+    InstantIndex --> Workspace{"Active Workspace Mode\n⌘1 Gallery | ⌘2 Loupe | ⌘3 Insights"}
+    InstantIndex -. "Background 48-Photo Chunks (ANE)" .-> BgVision["Progressive Vision & Grouping Pass\nSubject Sharpness + Aesthetics + Coarse sceneTags\nPromote Locked >=3-Slice Sweeps to Focus Bracket / Pano"]
+    BgVision -. "Persist to SQLite SidecarCatalog" .-> Workspace
+
+    Workspace --> Search["⌘F Biological, Scene & EXIF Search\nZero-Allocation Taxonomic + Vernacular + sceneTags Filter\nUpdates Visible Groups Across Gallery, Loupe & Insights"]
+
+    Search --> Nav["Arrow-Key Scrubbing (← / → / ↑ / ↓)\nKey Monitor Guarded Against Modal Sheets & Search Focus\nUpdates ±12 PhotoKit Preheat & ±3 GPU Prefetch"]
+
+    Nav --> CacheHit{"Synchronous @MainActor\nTextureCache Hit?"}
+    CacheHit -- "Hit (< 2 ms)" --> DisplaySwap["Zero-Flash MTLTexture Swap\nKeep Previous Frame Mounted Until Ready\nZero Transition Animation"]
+    CacheHit -- "Miss (Loupe Mode)" --> Tier15["Tier 1.5 Fast Scrub Decode (< 8 ms)\nUnified-Memory .bgra8Unorm via decodeCommandQueue\nHonors Apple Photos Edits (.fullSizePhoto)"]
+    Tier15 --> DisplaySwap
+
+    DisplaySwap --> Settle{"Key Repeat Settled\nfor >= 120 ms in Loupe?"}
+    Settle -- "Still Scrubbing or Gallery Mode" --> Nav
+    Settle -- "Settled on RAW Without Edits" --> Tier2["Tier 2 Precision 16-Bit Decode\nDisplay P3 CIRAWFilter rgba16Float + 9 Mip Levels\nCancellable Max-2 Demosaic Gate"]
+    Tier2 --> DisplaySwap
+
+    Workspace --> Triage["Non-Destructive Triage & Library Sync\nPick (P) · Reject (X) · Favorite (. / ♥ -> PhotoKit)\nDelete (⌘⌫ -> Recently Deleted / Finder Trash)\nSynchronous UndoManager (⌘Z / ⇧⌘Z)"]
+
+    Workspace --> WildlifeScan["Toolbar 'Identify Wildlife' Batch / Single Scan\nCircular Determinate Ring + Rolling ETA + Popover Stop\n4-Part BioCLIP 2.5 ANE + 36,059 Taxa Prior + Negative Gate"]
+    WildlifeScan -. "Updates Species, Family & Search Index" .-> Workspace
+
+    Workspace --> MergeOps["Contextual Multi-Frame GPU Merges\nFocus Stack (Streaming Metal Laplacian Pyramid)\nPanorama Stitch (RANSAC + Gain + Multi-Band Blend)\nAlways Pulls Unadjusted Original RAWs"]
+    MergeOps --> Export["⌘⇧E Export Masters & Picks\n10-Bit HEIF / 16-Bit TIFF / JPEG + IPTC/XMP Tags\nImport Cleanly into Apple Photos or Disk"]
+```
+
+---
+
+## Hardware Acceleration & Scale Architecture
+
+| Subsystem | Apple Silicon Engine | Implementation Details |
 | --- | --- | --- |
-| Fast RAW preview & EXIF scan | Media / ImageIO | `CGImageSource`, embedded RAW previews |
-| 16-bit RAW demosaic & color | GPU | `CoreImage` (`CIRAWFilter`), Display P3 |
-| Auto-grouping & burst similarity | Neural Engine (ANE) | `Vision` (`VNGenerateImageFeaturePrintRequest`) |
-| Subject detection & burst ranking | ANE + GPU / AMX | `VNGenerateForegroundInstanceMaskRequest`, `VNClassifyImageRequest`, Metal/Accelerate gradient sharpness |
-| Focus stacking | GPU + AMX | Metal compute shaders (alignment + Laplacian pyramid fusion) |
-| Panorama stitching | GPU + Vision | Cylindrical/planar warp, exposure gain, Metal multi-band blending |
-| Wildlife species ID (offline) | Neural Engine (ANE) | Core ML (animal detector + BioCLIP / iNat21 species model + geo-prior) |
-| Viewport & 100% synced loupe | GPU (120Hz ProMotion) | `MTKView` (`MetalKit`), mipmapped `MTLTexture` cache |
+| **3-Tier Arrow-Key Scrubbing** | Unified Memory + Dual `MTLCommandQueue` | Synchronous `< 2 ms` `TextureCache` hit; `< 8 ms` `.bgra8Unorm` Unified-Memory upload on dedicated `decodeCommandQueue`; `120 ms` debounced 16-bit `CIRAWFilter`; `framebufferOnly = true` AGX compression |
+| **Apple Photos Edit Transfer** | `PhotoKit` (`PHCachingImageManager`) | `1600×1600` sliding preheat window; `O(1)` `[String: PHAsset]` cache; renders `.fullSizePhoto` user edits in Loupe while reserving unadjusted `.photo` RAWs for Stack/Pano compute |
+| **100,000+ Photo Library Scale** | `@MainActor` $O(1)$ Memoization + SQLite WAL | $O(1)$ index maps (`assetByID`, `assetIndexMap`, `groupIndexByID`), LIFO viewport thumbnail queue (max 6 concurrent), zero-allocation UTF-8 case-folded `PhotoSearchEngine` (`< 15 ms` at 100k photos) |
+| **Wildlife Species & Family ID** | **100% Neural Engine (ANE)** | Bundled 4-part FP16 **BioCLIP 2.5 Huge** (`part0..3.mlmodelc`, ~68 ms/crop on M2 ANE) + **36,059-species** US/World taxonomy & frequency prior (`0.3 * ln(1 + obs)`) + 38 negative non-wildlife prompts |
+| **Biological & Scene Search (`⌘F`)** | ANE (`VNClassifyImageRequest`) + CPU | Taxonomic hierarchy + English vernacular synonyms (`"bird"`, `"plant"`, `"raptor"`, `"owl"`) + persisted ANE `sceneTags` + optical/triage tokens (`"600mm"`, `"favorite"`) |
+| **Auto-Grouping & Burst Ranking** | ANE + Accelerate (`vDSP`/`vImage`) | Burst-by-default temporal clustering + `VNGenerateImageFeaturePrintRequest` + `VNTranslationalImageRegistrationRequest` + strict `>= 2.4×` bidirectional $16\times 16$ Laplacian focus-sweep classifier |
+| **Focus Stacking** | Metal Compute Shaders | Multi-scale affine/homography + 4-DOF focus-breathing alignment + streaming 13-kernel Laplacian pyramid fusion (`O(1)` memory w.r.t. slice count) + Focus Coverage Map |
+| **Panorama Stitching** | Metal Compute + Accelerate LAPACK | Harris/ZNCC RANSAC homography + global rotation bundle adjustment + Planar/Cylindrical/Spherical warp + exposure gain solver + tiled `2048×2048` Burt–Adelson multi-band pyramid blending |
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `⌘1` / `⌘2` / `⌘3` | Switch between **Gallery**, **Loupe**, and **Insights** (`G` toggles Gallery ↔ Loupe) |
+| `⌘F` | Focus toolbar **Search** (`"bird"`, `"plant"`, `"owl"`, `"flower"`, `"mountain"`, `"600mm"`, `"favorite"`) |
+| `←` / `→` | Step previous / next photo seamlessly across groups (sub-8 ms 3-tier scrub) |
+| `↑` / `↓` | Jump previous / next photo group |
+| `P` / `X` / `U` | Mark **Pick**, **Reject**, or **Unflag** |
+| `.` | Toggle **Favorite** (`♥`, synced live to Apple Photos `PHAsset.isFavorite`) |
+| `Space` or `Z` | Toggle **Fit ↔ 100% 1:1 Pixel Loupe** |
+| `C` | Toggle **2-Up Synced 100% Compare** (`Return` commits Pick and closes Compare) |
+| `F` | Toggle **Metal Sobel Focus-Peaking Overlay** |
+| `I` or `⌥⌘I` | Toggle collapsible **Info Inspector** |
+| `⌘⌫` | Move selected photo(s) to **Apple Photos Recently Deleted** or **macOS Finder Trash** |
+| `⌘⇧E` | **Send Picks & Merged Masters** to Apple Photos or Disk (`10-bit HEIF`, `16-bit TIFF`, `JPEG`) |
+| `⌘Z` / `⇧⌘Z` | Full **Undo / Redo** across picks, favorites, group edits, and species tags |
+
+---
+
+## Quick Start: Build, Verify & Package
+
+Kestrel builds out of the box on Apple Silicon Macs (`arm64`, macOS 15+) using either Xcode or Apple Command Line Tools (`swift 6+`):
+
+```bash
+# 1. Run the full verification & hardware telemetry suite (CPU, Memory, Metal GPU, 100% ANE & 100k-photo scale)
+swift run --build-system native --disable-sandbox KestrelVerify
+
+# 2. Bundle the optimized (-O) standalone macOS app (embeds the 36,059-species BioCLIP 2.5 ANE pack when dist/model-pack is present)
+./scripts/bundle-app.sh release
+open dist/Kestrel.app
+
+# 3. Optional: Build the 2-component macOS .pkg installer (Kestrel.app + /Library/Application Support/Kestrel/Models/bioclip25-ane-v1)
+./scripts/build-pkg-installer.sh
+```
+
+### Rebuilding the Offline BioCLIP 2.5 Neural Engine Pack From Source Weights
+
+If you are building from a fresh clone without `dist/model-pack/`, you can assemble the 4-part Core ML ANE model pack and 36,059-taxon embedding bank from public BioCLIP 2.5 weights using:
+
+```bash
+python3 docs/research/species-id/code/build_kestrel_pack.py --output dist/model-pack
+```
+
+At runtime, `SpeciesModelPackManager` automatically discovers the model pack with zero manual configuration from:
+1. `Kestrel.app/Contents/Resources/ModelPack/` (embedded inside the app bundle)
+2. `~/Library/Application Support/Kestrel/Models/` (per-user managed folder)
+3. `/Library/Application Support/Kestrel/Models/` (system-wide `.pkg` installer path)
+4. `KESTREL_MODEL_PACK_DIR` environment variable or `./dist/model-pack` during local development
 
 ---
 
 ## Documentation Map
 
-- **[Architecture & Technical Proposal](docs/ARCHITECTURE.md)** — End-to-end design covering the two-tier RAW pipeline, Apple Photos hybrid integration, smart grouping algorithms, Metal focus stacking & panorama engines, offline/online wildlife ID, and unified memory management.
-- **[macOS HIG & UX Design](docs/UX_HIG_DESIGN.md)** — Window layout (`NavigationSplitView`), keyboard-first culling ergonomics, mode-specific canvases, settings, color management, and accessibility.
-- **[Execution Roadmap](docs/ROADMAP.md)** — Phased build plan (Phase 0 through Phase 5) with concrete deliverables, module boundaries, and performance targets.
-- **[Architectural Decision Records](docs/DECISIONS.md)** — Opinionated recommendations and open trade-offs (Apple Photos workflow, RAW decoding, Core ML model distribution, sidecar persistence, online lookup privacy).
-- **[Species ID & Apple Silicon Core ML Research](docs/SPECIES_ID_RESEARCH.md)** — Comparative design matrix for MegaDetector v6/v1000, BioCLIP 2 / 2.5 Huge, SpeciesNet, iNat21, GBIF H3 + SINR offline geo-priors, and candidate-grounded online verification.
-- **[Empirical BioCLIP 2.5 ANE Benchmarks](docs/research/species-id/README.md)** — Measured M2 Neural Engine throughput charts, accuracy calibration, and 4-part Core ML split conversion scripts.
-
----
-
-## Quick Start (Phase 0 Build & Bundle)
-
-```bash
-# Run the 14-check orthogonal verification suite (Core, SQLite, EXIF, Grouping, Focus Stack, Panorama, Species ID, Export, Metal)
-swift run --build-system native --disable-sandbox KestrelVerify
-
-# Build & ad-hoc sign optimized release (-O) dist/Kestrel.app (includes Windhover .icns + PhotoKit & Dock drag-drop Info.plist)
-./scripts/bundle-app.sh release
-open dist/Kestrel.app
-```
-
----
-
-## Planned Target Environment
-
-- **Hardware:** Apple Silicon Macs (`arm64`, 16 GB+ Unified Memory recommended for 45–60 MP RAW stacks)
-- **OS:** macOS 15+ (leveraging modern `Vision`, `CoreML`, `CoreImage`, `Metal`, `PhotoKit`, and SwiftUI APIs)
-- **Stack:** Swift 6, SwiftUI + AppKit (`MTKView`), Metal Shading Language (MSL), Core ML, PhotoKit
-- **Toolchain Note:** Full Xcode (selected via `xcode-select`) is recommended once implementation begins for precompiled `.metallib` shaders, Asset Catalogs, PhotoKit entitlements, and app signing/notarization.
+- **[Architecture & Technical Proposal](docs/ARCHITECTURE.md)** — End-to-end design covering the 3-tier RAW & Apple Photos edit pipeline, smart grouping heuristics, Metal focus stacking & panorama engines, 4-part BioCLIP 2.5 ANE wildlife ID, and 100k-photo Unified Memory management.
+- **[macOS HIG & UX Design](docs/UX_HIG_DESIGN.md)** — Minimalist [Apple Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines) contract, toolbar search & circular wildlife scan progress/ETA, keyboard-first culling ergonomics, Group-First Gallery, and Whole-Library Insights.
+- **[Execution Roadmap](docs/ROADMAP.md)** — Decoupled `KestrelCore` contract boundary and parallel multi-agent architecture across `KestrelCore`, `KestrelCompute`, `KestrelML`, `KestrelPhotos`, `KestrelUI`, `KestrelApp`, and `KestrelVerify`.
+- **[Architectural Decision Records](docs/DECISIONS.md)** — Key engineering trade-offs (Apple Photos workflow, RAW decoding, Core ML ANE model distribution, SQLite WAL sidecar persistence, opt-in online lookup privacy).
+- **[Species ID & Apple Silicon Core ML Research](docs/SPECIES_ID_RESEARCH.md)** — Comparative evaluation of BioCLIP 2.5 Huge, MegaDetector, SpeciesNet, iNat21, spatiotemporal geo-priors, and candidate-grounded online verification.
+- **[Empirical BioCLIP 2.5 ANE Benchmarks](docs/research/species-id/README.md)** — Measured M2 Neural Engine throughput (`14.8 crops/s`, `100% ANE` placement), calibration (`softmax(50 * cos + 0.3 * ln(1 + obs))`), and 4-part split conversion pipeline.

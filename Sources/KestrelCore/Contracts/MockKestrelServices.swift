@@ -5,8 +5,18 @@ import Foundation
 ///
 /// Used both in `MockKestrelServices` and as a fallback before `KestrelML`'s multi-signal ANE grouper attaches.
 public struct BaselineGroupingService: GroupingService {
+    /// Creates a baseline temporal grouping service.
     public init() {}
 
+    /// Partitions chronological assets into temporal bursts and singles without decoding pixel previews.
+    ///
+    /// Args:
+    ///   assets: Chronologically sorted `PhotoAsset` collection.
+    ///   maxBurstGapSeconds: Maximum capture-time delta in seconds within a continuous burst.
+    ///   loadPreview: Ignored by the baseline temporal grouper.
+    ///
+    /// Returns:
+    ///   Chronological `[PhotoGroup]` array.
     public func classifyGroups(
         assets: [PhotoAsset],
         maxBurstGapSeconds: TimeInterval,
@@ -16,6 +26,15 @@ public struct BaselineGroupingService: GroupingService {
         return TemporalGrouper(maxBurstGapSeconds: maxBurstGapSeconds).group(assets: assets)
     }
 
+    /// Assigns `recommendedAssetID` on burst groups from any pre-existing `sharpnessScore` values.
+    ///
+    /// Args:
+    ///   assets: Source `PhotoAsset` collection.
+    ///   groups: Candidate `[PhotoGroup]` list to crown.
+    ///   loadPreview: Ignored by the baseline temporal ranker.
+    ///
+    /// Returns:
+    ///   Tuple of updated `[PhotoGroup]` items and `[assetID: sharpnessScore]` map.
     public func rankBursts(
         assets: [PhotoAsset],
         groups: [PhotoGroup],
@@ -41,6 +60,14 @@ public struct BaselineGroupingService: GroupingService {
         return (updatedGroups, scores)
     }
 
+    /// Splits `group` into two groups immediately before `beforeAssetID`.
+    ///
+    /// Args:
+    ///   group: Group to split.
+    ///   beforeAssetID: Member asset ID marking the start of the second sub-group.
+    ///
+    /// Returns:
+    ///   Two sub-groups when `beforeAssetID` is an interior member; otherwise `[group]`.
     public func splitGroup(_ group: PhotoGroup, beforeAssetID: String) -> [PhotoGroup] {
         guard let splitIdx = group.assetIDs.firstIndex(of: beforeAssetID), splitIdx > 0 else {
             return [group]
@@ -64,6 +91,14 @@ public struct BaselineGroupingService: GroupingService {
         return [left, right]
     }
 
+    /// Merges two or more groups into a single combined `PhotoGroup`.
+    ///
+    /// Args:
+    ///   selectedGroups: Ordered groups to combine.
+    ///   kind: Optional explicit `GroupKind` override (defaults to `.burst` for multi-frame).
+    ///
+    /// Returns:
+    ///   Combined `PhotoGroup`, or `nil` when `selectedGroups` is empty.
     public func mergeGroups(_ selectedGroups: [PhotoGroup], as kind: GroupKind? = nil) -> PhotoGroup? {
         guard !selectedGroups.isEmpty else { return nil }
         let combinedIDs = selectedGroups.flatMap(\.assetIDs)
@@ -78,6 +113,14 @@ public struct BaselineGroupingService: GroupingService {
         )
     }
 
+    /// Returns a copy of `group` reclassified to `kind`.
+    ///
+    /// Args:
+    ///   group: Target `PhotoGroup`.
+    ///   kind: Replacement `GroupKind`.
+    ///
+    /// Returns:
+    ///   Updated `PhotoGroup`.
     public func reclassifyGroup(_ group: PhotoGroup, to kind: GroupKind) -> PhotoGroup {
         var copy = group
         copy.kind = kind
@@ -128,22 +171,93 @@ public enum MockKestrelServices {
         }
     }
 
-    private struct MockImageRenderer: ImageRenderService {
+    private final class MockImageRenderer: ImageRenderService, @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [String: RenderedFrame] = [:]
+
         func isHardwareAccelerated() -> Bool { false }
+        func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame? {
+            lock.withLock {
+                if let existing = cache[asset.id], existing.tier >= minimumTier {
+                    return existing
+                }
+                return nil
+            }
+        }
         func uploadPreview(_ cgImage: CGImage) async throws -> RenderedFrame {
-            RenderedFrame(backendObject: cgImage, previewCGImage: cgImage, pixelWidth: cgImage.width, pixelHeight: cgImage.height, isFullSensor: false)
+            RenderedFrame(
+                backendObject: cgImage,
+                previewCGImage: cgImage,
+                pixelWidth: cgImage.width,
+                pixelHeight: cgImage.height,
+                isFullSensor: false,
+                tier: .thumbnail
+            )
+        }
+        func decodeScrubPreviewFrame(for asset: PhotoAsset, maxPixelSize: Int) async throws -> RenderedFrame {
+            let w = min(maxPixelSize, asset.metadata.pixelWidth ?? 1600)
+            let h = min(maxPixelSize, asset.metadata.pixelHeight ?? 1200)
+            let img = makePlaceholderImage(width: 256, height: 192)
+            let frame = RenderedFrame(
+                backendObject: img,
+                previewCGImage: img,
+                pixelWidth: w,
+                pixelHeight: h,
+                isFullSensor: false,
+                tier: .fastScrub
+            )
+            lock.withLock {
+                if let cur = cache[asset.id], cur.tier > .fastScrub {
+                    return
+                }
+                cache[asset.id] = frame
+            }
+            return frame
         }
         func decodeFrame(
             for asset: PhotoAsset,
             fullSensor: Bool,
             onDownloadProgress: (@Sendable (Double) -> Void)?
         ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
+            _ = onDownloadProgress
             let w = asset.metadata.pixelWidth ?? 1600
             let h = asset.metadata.pixelHeight ?? 1200
             let img = makePlaceholderImage(width: 256, height: 192)
-            return (RenderedFrame(backendObject: img, previewCGImage: img, pixelWidth: w, pixelHeight: h, isFullSensor: fullSensor), nil, nil)
+            let frame = RenderedFrame(
+                backendObject: img,
+                previewCGImage: img,
+                pixelWidth: w,
+                pixelHeight: h,
+                isFullSensor: fullSensor,
+                tier: fullSensor ? .fullSensor : .working4K
+            )
+            lock.withLock { cache[asset.id] = frame }
+            return (frame, nil, nil)
         }
-        func clearCaches() {}
+        func prefetchNeighbors(
+            center: PhotoAsset,
+            orderedNeighbors: [PhotoAsset],
+            scrubPixelSize: Int,
+            promoteAdjacentTo4K: Bool
+        ) {
+            _ = (center, promoteAdjacentTo4K)
+            let img = makePlaceholderImage(width: 256, height: 192)
+            lock.withLock {
+                for neighbor in orderedNeighbors where cache[neighbor.id] == nil {
+                    cache[neighbor.id] = RenderedFrame(
+                        backendObject: img,
+                        previewCGImage: img,
+                        pixelWidth: min(scrubPixelSize, neighbor.metadata.pixelWidth ?? 1600),
+                        pixelHeight: min(scrubPixelSize, neighbor.metadata.pixelHeight ?? 1200),
+                        isFullSensor: false,
+                        tier: .fastScrub
+                    )
+                }
+            }
+        }
+        func clearCaches() {
+            lock.withLock { cache.removeAll() }
+        }
     }
 
     private struct MockFocusStacker: FocusStackService {

@@ -112,6 +112,38 @@ public struct ResolvedSpeciesLocation: Hashable, Sendable {
     }
 }
 
+/// Combined single-pass Apple Vision extraction payload containing coarse wildlife/dog signals,
+/// detected subject bounding boxes, and the extracted multi-crop ensemble.
+public struct CombinedVisionSignalsAndCrops: @unchecked Sendable {
+    /// Coarse Apple Vision classification signals (`VNClassifyImageRequest`).
+    public let signals: VisionWildlifeSignals
+    /// Normalized top-left foreground instance bounding boxes (`VNGenerateForegroundInstanceMaskRequest`).
+    public let foregroundBoxes: [CGRect]
+    /// Normalized top-left objectness saliency bounding boxes (`VNGenerateObjectnessBasedSaliencyImageRequest`).
+    public let saliencyBoxes: [CGRect]
+    /// Ordered 2-to-6 multi-crop ensemble ready for `224 × 224` BioCLIP encoding.
+    public let crops: [ExtractedSpeciesCrop]
+
+    /// Creates a combined Vision signal and crop extraction container.
+    ///
+    /// Args:
+    ///   signals: Coarse Vision classification and domestic-dog/non-wildlife gate signals.
+    ///   foregroundBoxes: Detected foreground subject bounding rects in top-left normalized `[0, 1]` coordinates.
+    ///   saliencyBoxes: Detected objectness saliency rects in top-left normalized `[0, 1]` coordinates.
+    ///   crops: Assembled multi-crop ensemble (whole + center square + up to 4 expanded subject crops).
+    public init(
+        signals: VisionWildlifeSignals,
+        foregroundBoxes: [CGRect],
+        saliencyBoxes: [CGRect],
+        crops: [ExtractedSpeciesCrop]
+    ) {
+        self.signals = signals
+        self.foregroundBoxes = foregroundBoxes
+        self.saliencyBoxes = saliencyBoxes
+        self.crops = crops
+    }
+}
+
 /// Multi-crop wildlife subject extractor, Vision domestic-dog gate, neighbor GPS recovery,
 /// and honest Tier-0 Vision fallback when no offline BioCLIP 2.5 pack is installed.
 public struct SpeciesCropExtractor: Sendable {
@@ -136,54 +168,65 @@ public struct SpeciesCropExtractor: Sendable {
     /// Returns:
     ///   Ordered list of 2 to 6 `ExtractedSpeciesCrop` values (always starting with whole and center square).
     public func extractMultiCrops(from cgImage: CGImage) -> [ExtractedSpeciesCrop] {
-        var crops: [ExtractedSpeciesCrop] = []
-        crops.reserveCapacity(2 + Self.maxSubjectCrops)
+        let foregroundBoxes = extractForegroundInstanceBoxes(from: cgImage)
+        let salientBoxes = foregroundBoxes.count < Self.maxSubjectCrops
+            ? extractObjectnessSaliencyBoxes(from: cgImage)
+            : []
+        return Self.assembleMultiCrops(
+            from: cgImage,
+            foregroundBoxes: foregroundBoxes,
+            saliencyBoxes: salientBoxes
+        )
+    }
 
-        // 1. Whole frame.
-        crops.append(
-            ExtractedSpeciesCrop(
-                source: "whole",
-                normalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
-                image: cgImage
-            )
+    /// Performs `[VNClassifyImageRequest, VNGenerateForegroundInstanceMaskRequest, VNGenerateObjectnessBasedSaliencyImageRequest]`
+    /// in a single shared `VNImageRequestHandler(cgImage:options:)` pass so image decoding and ANE preprocessing
+    /// run once per photo when an offline BioCLIP pack is active.
+    ///
+    /// Note:
+    ///   Falls back gracefully per-request on the same `VNImageRequestHandler` if any single Vision request
+    ///   throws in headless CI or sandboxed environments.
+    ///
+    /// Args:
+    ///   cgImage: Input preview or full-resolution `CGImage`.
+    ///
+    /// Returns:
+    ///   `CombinedVisionSignalsAndCrops` containing `VisionWildlifeSignals`, foreground/saliency boxes, and multi-crops.
+    public func extractAllSignalsAndBoxes(in cgImage: CGImage) -> CombinedVisionSignalsAndCrops {
+        let classifyRequest = VNClassifyImageRequest()
+        let foregroundRequest = VNGenerateForegroundInstanceMaskRequest()
+        let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+
+        do {
+            try handler.perform([classifyRequest, foregroundRequest, saliencyRequest])
+        } catch {
+            if classifyRequest.results == nil {
+                try? handler.perform([classifyRequest])
+            }
+            if foregroundRequest.results == nil {
+                try? handler.perform([foregroundRequest])
+            }
+            if saliencyRequest.results == nil {
+                try? handler.perform([saliencyRequest])
+            }
+        }
+
+        let signals = Self.parseClassifyObservations(classifyRequest.results)
+        let foregroundBoxes = Self.parseForegroundBoxes(from: foregroundRequest.results?.first, handler: handler)
+        let saliencyBoxes = Self.parseSaliencyBoxes(from: saliencyRequest.results?.first)
+        let crops = Self.assembleMultiCrops(
+            from: cgImage,
+            foregroundBoxes: foregroundBoxes,
+            saliencyBoxes: saliencyBoxes
         )
 
-        // 2. Center square crop.
-        let centerRect = Self.centerSquareNormalizedRect(width: cgImage.width, height: cgImage.height)
-        if let centerImg = Self.cropImage(cgImage, normalizedTopLeftRect: centerRect) {
-            crops.append(ExtractedSpeciesCrop(source: "center", normalizedRect: centerRect, image: centerImg))
-        }
-
-        // 3. Up to 4 subject crops from foreground instance masks + objectness saliency (margin = 0.15).
-        var subjectRects: [(source: String, rect: CGRect)] = []
-
-        let foregroundBoxes = extractForegroundInstanceBoxes(from: cgImage)
-        for box in foregroundBoxes {
-            let expanded = Self.expandNormalizedRect(box, margin: Self.cropMarginFraction)
-            if Self.isDistinctSubjectRect(expanded, existing: subjectRects.map(\.rect)) {
-                subjectRects.append(("foreground", expanded))
-            }
-            if subjectRects.count >= Self.maxSubjectCrops { break }
-        }
-
-        if subjectRects.count < Self.maxSubjectCrops {
-            let salientBoxes = extractObjectnessSaliencyBoxes(from: cgImage)
-            for box in salientBoxes {
-                let expanded = Self.expandNormalizedRect(box, margin: Self.cropMarginFraction)
-                if Self.isDistinctSubjectRect(expanded, existing: subjectRects.map(\.rect)) {
-                    subjectRects.append(("saliency", expanded))
-                }
-                if subjectRects.count >= Self.maxSubjectCrops { break }
-            }
-        }
-
-        for entry in subjectRects.prefix(Self.maxSubjectCrops) {
-            if let cropped = Self.cropImage(cgImage, normalizedTopLeftRect: entry.rect) {
-                crops.append(ExtractedSpeciesCrop(source: entry.source, normalizedRect: entry.rect, image: cropped))
-            }
-        }
-
-        return crops
+        return CombinedVisionSignalsAndCrops(
+            signals: signals,
+            foregroundBoxes: foregroundBoxes,
+            saliencyBoxes: saliencyBoxes,
+            crops: crops
+        )
     }
 
     /// Returns the single best tight subject crop for online verification or thumbnail preview.
@@ -212,23 +255,10 @@ public struct SpeciesCropExtractor: Sendable {
     public func analyzeVisionSignals(in cgImage: CGImage) -> VisionWildlifeSignals {
         let request = VNClassifyImageRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let observations = request.results else {
-            return VisionWildlifeSignals(
-                labels: [],
-                dogConfidence: 0,
-                wildCanidConfidence: 0,
-                isLikelyDomesticDog: false,
-                isLikelyNonWildlife: false
-            )
+        guard (try? handler.perform([request])) != nil else {
+            return Self.parseClassifyObservations(nil)
         }
-
-        let topLabels = observations
-            .filter { $0.confidence >= 0.05 }
-            .prefix(24)
-            .map { SceneClassification(identifier: $0.identifier.lowercased(), confidence: $0.confidence) }
-
-        return Self.evaluateVisionSignals(from: topLabels)
+        return Self.parseClassifyObservations(request.results)
     }
 
     /// Pure evaluator transforming `VNClassifyImageRequest` labels into domestic-dog and non-wildlife gates.
@@ -549,21 +579,101 @@ public struct SpeciesCropExtractor: Sendable {
 
     // MARK: - Private Vision Helpers
 
+    private static func parseClassifyObservations(_ observations: [VNClassificationObservation]?) -> VisionWildlifeSignals {
+        guard let observations else {
+            return VisionWildlifeSignals(
+                labels: [],
+                dogConfidence: 0,
+                wildCanidConfidence: 0,
+                isLikelyDomesticDog: false,
+                isLikelyNonWildlife: false
+            )
+        }
+
+        let topLabels = observations
+            .filter { $0.confidence >= 0.05 }
+            .prefix(24)
+            .map { SceneClassification(identifier: $0.identifier.lowercased(), confidence: $0.confidence) }
+
+        return evaluateVisionSignals(from: topLabels)
+    }
+
+    private static func assembleMultiCrops(
+        from cgImage: CGImage,
+        foregroundBoxes: [CGRect],
+        saliencyBoxes: [CGRect]
+    ) -> [ExtractedSpeciesCrop] {
+        var crops: [ExtractedSpeciesCrop] = []
+        crops.reserveCapacity(2 + maxSubjectCrops)
+
+        // 1. Whole frame.
+        crops.append(
+            ExtractedSpeciesCrop(
+                source: "whole",
+                normalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
+                image: cgImage
+            )
+        )
+
+        // 2. Center square crop.
+        let centerRect = centerSquareNormalizedRect(width: cgImage.width, height: cgImage.height)
+        if let centerImg = cropImage(cgImage, normalizedTopLeftRect: centerRect) {
+            crops.append(ExtractedSpeciesCrop(source: "center", normalizedRect: centerRect, image: centerImg))
+        }
+
+        // 3. Up to 4 subject crops from foreground instance masks + objectness saliency (margin = 0.15).
+        var subjectRects: [(source: String, rect: CGRect)] = []
+
+        for box in foregroundBoxes {
+            let expanded = expandNormalizedRect(box, margin: cropMarginFraction)
+            if isDistinctSubjectRect(expanded, existing: subjectRects.map(\.rect)) {
+                subjectRects.append(("foreground", expanded))
+            }
+            if subjectRects.count >= maxSubjectCrops { break }
+        }
+
+        if subjectRects.count < maxSubjectCrops {
+            for box in saliencyBoxes {
+                let expanded = expandNormalizedRect(box, margin: cropMarginFraction)
+                if isDistinctSubjectRect(expanded, existing: subjectRects.map(\.rect)) {
+                    subjectRects.append(("saliency", expanded))
+                }
+                if subjectRects.count >= maxSubjectCrops { break }
+            }
+        }
+
+        for entry in subjectRects.prefix(maxSubjectCrops) {
+            if let cropped = cropImage(cgImage, normalizedTopLeftRect: entry.rect) {
+                crops.append(ExtractedSpeciesCrop(source: entry.source, normalizedRect: entry.rect, image: cropped))
+            }
+        }
+
+        return crops
+    }
+
     private func extractForegroundInstanceBoxes(from cgImage: CGImage) -> [CGRect] {
         let request = VNGenerateForegroundInstanceMaskRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let obs = request.results?.first,
-              !obs.allInstances.isEmpty else {
+        guard (try? handler.perform([request])) != nil else {
+            return []
+        }
+        return Self.parseForegroundBoxes(from: request.results?.first, handler: handler)
+    }
+
+    private static func parseForegroundBoxes(
+        from obs: VNInstanceMaskObservation?,
+        handler: VNImageRequestHandler
+    ) -> [CGRect] {
+        guard let obs, !obs.allInstances.isEmpty else {
             return []
         }
 
         var boxes: [CGRect] = []
         let instanceIndices = obs.allInstances
 
-        // Evaluate combined mask first if multiple instances, plus up to 4 individual instances.
+        // Evaluate up to 4 individual instances, plus combined mask if multiple instances exist.
         var candidateSets: [IndexSet] = []
-        for idx in instanceIndices.prefix(Self.maxSubjectCrops) {
+        for idx in instanceIndices.prefix(maxSubjectCrops) {
             candidateSets.append(IndexSet(integer: idx))
         }
         if instanceIndices.count > 1 {
@@ -578,7 +688,7 @@ public struct SpeciesCropExtractor: Sendable {
             ) else {
                 continue
             }
-            if let rect = Self.alphaBoundingRect(in: maskBuffer) {
+            if let rect = alphaBoundingRect(in: maskBuffer) {
                 boxes.append(rect)
             }
         }
@@ -589,16 +699,21 @@ public struct SpeciesCropExtractor: Sendable {
     private func extractObjectnessSaliencyBoxes(from cgImage: CGImage) -> [CGRect] {
         let request = VNGenerateObjectnessBasedSaliencyImageRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let obs = request.results?.first,
-              let objects = obs.salientObjects else {
+        guard (try? handler.perform([request])) != nil else {
+            return []
+        }
+        return Self.parseSaliencyBoxes(from: request.results?.first)
+    }
+
+    private static func parseSaliencyBoxes(from obs: VNSaliencyImageObservation?) -> [CGRect] {
+        guard let objects = obs?.salientObjects else {
             return []
         }
 
         // Convert Vision bottom-left normalized bounding boxes to top-left normalized coordinates.
         return objects
             .sorted { $0.confidence > $1.confidence }
-            .prefix(Self.maxSubjectCrops)
+            .prefix(maxSubjectCrops)
             .compactMap { obj -> CGRect? in
                 let bb = obj.boundingBox
                 let area = bb.width * bb.height

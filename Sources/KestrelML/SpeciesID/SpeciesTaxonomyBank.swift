@@ -237,8 +237,20 @@ public struct OfflineGeoPriorStore: Sendable {
     ) -> (countsByCanonicalKey: [String: Int], radiusKm: Double, totalObservations: Int) {
         guard !cells.isEmpty else { return ([:], 0, 0) }
 
-        let distances: [(cell: NormalizedCell, distanceKm: Double)] = cells.map { cell in
-            (cell, Self.haversineDistanceKm(lat1: latitude, lon1: longitude, lat2: cell.latitude, lon2: cell.longitude))
+        let maxRadiusKm = Self.searchRadiiKilometers.last ?? 400.0
+        var distances: [(cell: NormalizedCell, distanceKm: Double)] = []
+        for cell in cells {
+            // 400 km / 111 km/deg ≈ 3.60°; skip out-of-band latitudes before evaluating Haversine trig functions.
+            guard abs(cell.latitude - latitude) <= 3.65 else { continue }
+            let distanceKm = Self.haversineDistanceKm(
+                lat1: latitude,
+                lon1: longitude,
+                lat2: cell.latitude,
+                lon2: cell.longitude
+            )
+            if distanceKm <= maxRadiusKm {
+                distances.append((cell, distanceKm))
+            }
         }
 
         var lastCounts: [String: Int] = [:]

@@ -36,6 +36,7 @@ public final class ContextualWorkflowController {
     public var splitPosition: Double = 0.5
     public var hiddenMergedGroupIDs: Set<String> = []
     public var isMergingFocusStack: Bool = false
+    public var activeFocusGroupID: String?
     public var focusStackStageLabel: String = ""
     public var focusStackProgress: Double = 0.0
 
@@ -45,6 +46,7 @@ public final class ContextualWorkflowController {
     public var horizonAngleDegrees: Double = 0.0
     public var panoramaAutoCrop: Bool = true
     public var isStitchingPanorama: Bool = false
+    public var activePanoramaGroupID: String?
     public var panoramaStageLabel: String = ""
     public var panoramaProgress: Double = 0.0
 
@@ -54,7 +56,9 @@ public final class ContextualWorkflowController {
     public var dragStartPanOffset: SIMD2<Float>?
 
     private var activeFocusTask: Task<Void, Never>?
+    private var activeFocusTaskID: UUID?
     private var activePanoramaTask: Task<Void, Never>?
+    private var activePanoramaTaskID: UUID?
 
     /// Cancels all in-flight focus-stack and panorama tasks and clears transient overlay state.
     ///
@@ -121,7 +125,7 @@ public final class ContextualWorkflowController {
     public func startFocusStackMerge(group: PhotoGroup, state: KestrelAppState) {
         activeFocusTask?.cancel()
 
-        let assetLookup = Dictionary(uniqueKeysWithValues: state.assets.map { ($0.id, $0) })
+        let assetLookup = state.assetsByIDSnapshot
         let memberAssets = group.assetIDs.compactMap { assetLookup[$0] }
         let excluded = state.excludedFocusSliceIDs[group.id] ?? []
         let includedCount = memberAssets.count - memberAssets.filter { excluded.contains($0.id) }.count
@@ -131,11 +135,13 @@ public final class ContextualWorkflowController {
             return
         }
 
+        let taskID = UUID()
+        let gen = state.sourceGeneration
+        activeFocusTaskID = taskID
         isMergingFocusStack = true
+        activeFocusGroupID = group.id
         focusStackStageLabel = FocusStackStage.decoding.rawValue
         focusStackProgress = 0.0
-        state.activeOperationLabel = FocusStackStage.decoding.rawValue
-        state.activeOperationProgress = 0.0
 
         let request = FocusStackRequest(
             groupID: group.id,
@@ -150,30 +156,38 @@ public final class ContextualWorkflowController {
             do {
                 let result = try await focusStacker.mergeFocusStack(request) { stage, progress in
                     Task { @MainActor in
+                        guard self.activeFocusTaskID == taskID else { return }
                         self.focusStackStageLabel = stage.rawValue
                         self.focusStackProgress = progress
-                        state.activeOperationLabel = stage.rawValue
-                        state.activeOperationProgress = progress
                     }
                 }
                 try Task.checkCancellation()
-                state.focusStackResults[group.id] = result
+                guard self.activeFocusTaskID == taskID, state.sourceGeneration == gen else { return }
+                state.storeFocusStackResult(result, for: group.id)
                 self.hiddenMergedGroupIDs.remove(group.id)
                 self.focusPreviewMode = .result
                 self.isMergingFocusStack = false
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
+                self.activeFocusGroupID = nil
+                self.activeFocusTaskID = nil
                 state.showTransientHUD("Merged \(result.fusedSliceCount) Slices")
             } catch is CancellationError {
-                self.isMergingFocusStack = false
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
-                state.showTransientHUD("Focus Stack Cancelled")
+                if self.activeFocusTaskID == taskID {
+                    self.isMergingFocusStack = false
+                    self.activeFocusGroupID = nil
+                    self.activeFocusTaskID = nil
+                    if state.sourceGeneration == gen {
+                        state.showTransientHUD("Focus Stack Cancelled")
+                    }
+                }
             } catch {
-                self.isMergingFocusStack = false
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
-                state.errorMessage = "Focus stack failed: \(error.localizedDescription)"
+                if self.activeFocusTaskID == taskID {
+                    self.isMergingFocusStack = false
+                    self.activeFocusGroupID = nil
+                    self.activeFocusTaskID = nil
+                    if state.sourceGeneration == gen {
+                        state.errorMessage = "Focus stack failed: \(error.localizedDescription)"
+                    }
+                }
             }
         }
     }
@@ -183,11 +197,12 @@ public final class ContextualWorkflowController {
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     public func cancelFocusStackMerge(state: KestrelAppState) {
+        _ = state
+        activeFocusTaskID = nil
         activeFocusTask?.cancel()
         activeFocusTask = nil
         isMergingFocusStack = false
-        state.activeOperationLabel = nil
-        state.activeOperationProgress = nil
+        activeFocusGroupID = nil
     }
 
     // MARK: - Panorama Actions
@@ -200,18 +215,20 @@ public final class ContextualWorkflowController {
     public func startPanoramaStitch(group: PhotoGroup, state: KestrelAppState) {
         activePanoramaTask?.cancel()
 
-        let assetLookup = Dictionary(uniqueKeysWithValues: state.assets.map { ($0.id, $0) })
+        let assetLookup = state.assetsByIDSnapshot
         let memberAssets = group.assetIDs.compactMap { assetLookup[$0] }
         guard memberAssets.count >= 2 else {
             state.errorMessage = "A panorama requires at least 2 frames."
             return
         }
 
+        let taskID = UUID()
+        let gen = state.sourceGeneration
+        activePanoramaTaskID = taskID
         isStitchingPanorama = true
+        activePanoramaGroupID = group.id
         panoramaStageLabel = "Aligning Frames"
         panoramaProgress = 0.0
-        state.activeOperationLabel = "Stitching Panorama"
-        state.activeOperationProgress = 0.0
 
         let request = PanoramaRequest(
             groupID: group.id,
@@ -227,29 +244,37 @@ public final class ContextualWorkflowController {
             do {
                 let result = try await stitcher.stitchPanorama(request) { stage, progress in
                     Task { @MainActor in
+                        guard self.activePanoramaTaskID == taskID else { return }
                         self.panoramaStageLabel = stage
                         self.panoramaProgress = progress
-                        state.activeOperationLabel = stage
-                        state.activeOperationProgress = progress
                     }
                 }
                 try Task.checkCancellation()
-                state.panoramaResults[group.id] = result
+                guard self.activePanoramaTaskID == taskID, state.sourceGeneration == gen else { return }
+                state.storePanoramaResult(result, for: group.id)
                 self.hiddenMergedGroupIDs.remove(group.id)
                 self.isStitchingPanorama = false
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
+                self.activePanoramaGroupID = nil
+                self.activePanoramaTaskID = nil
                 state.showTransientHUD("Panorama Stitched (\(result.resolvedProjection.rawValue))")
             } catch is CancellationError {
-                self.isStitchingPanorama = false
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
-                state.showTransientHUD("Panorama Cancelled")
+                if self.activePanoramaTaskID == taskID {
+                    self.isStitchingPanorama = false
+                    self.activePanoramaGroupID = nil
+                    self.activePanoramaTaskID = nil
+                    if state.sourceGeneration == gen {
+                        state.showTransientHUD("Panorama Cancelled")
+                    }
+                }
             } catch {
-                self.isStitchingPanorama = false
-                state.activeOperationLabel = nil
-                state.activeOperationProgress = nil
-                state.errorMessage = "Panorama stitch failed: \(error.localizedDescription)"
+                if self.activePanoramaTaskID == taskID {
+                    self.isStitchingPanorama = false
+                    self.activePanoramaGroupID = nil
+                    self.activePanoramaTaskID = nil
+                    if state.sourceGeneration == gen {
+                        state.errorMessage = "Panorama stitch failed: \(error.localizedDescription)"
+                    }
+                }
             }
         }
     }
@@ -259,11 +284,12 @@ public final class ContextualWorkflowController {
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     public func cancelPanoramaStitch(state: KestrelAppState) {
+        _ = state
+        activePanoramaTaskID = nil
         activePanoramaTask?.cancel()
         activePanoramaTask = nil
         isStitchingPanorama = false
-        state.activeOperationLabel = nil
-        state.activeOperationProgress = nil
+        activePanoramaGroupID = nil
     }
 
     // MARK: - Group Reclassification & Splitting with Full Undo/Redo
@@ -275,16 +301,14 @@ public final class ContextualWorkflowController {
     ///   newKind: Desired `GroupKind`.
     ///   state: Shared `KestrelAppState` coordinator.
     public func reclassifyGroup(_ group: PhotoGroup, to newKind: GroupKind, state: KestrelAppState) {
-        guard group.kind != newKind else { return }
-        let previousGroups = state.groups
-        let previousSelectedGroupID = state.selectedGroupID
+        guard group.kind != newKind,
+              let idx = state.groupIndex(forID: group.id) else { return }
         let updated = state.services.grouper.reclassifyGroup(group, to: newKind)
 
         applyGroupsMutation(
-            replaceWith: state.groups.map { $0.id == group.id ? updated : $0 },
+            range: idx..<(idx + 1),
+            replacementSlice: [updated],
             selectedGroupID: updated.id,
-            previousGroups: previousGroups,
-            previousSelectedGroupID: previousSelectedGroupID,
             actionName: "Reclassify as \(newKind.displayName)",
             hudMessage: "Group set to \(newKind.displayName)",
             state: state
@@ -300,20 +324,14 @@ public final class ContextualWorkflowController {
     public func splitGroup(_ group: PhotoGroup, beforeAssetID assetID: String, state: KestrelAppState) {
         let splitResult = state.services.grouper.splitGroup(group, beforeAssetID: assetID)
         guard splitResult.count > 1,
-              let idx = state.groups.firstIndex(where: { $0.id == group.id }) else { return }
+              let idx = state.groupIndex(forID: group.id) else { return }
 
-        let previousGroups = state.groups
-        let previousSelectedGroupID = state.selectedGroupID
-
-        var nextGroups = state.groups
-        nextGroups.replaceSubrange(idx...idx, with: splitResult)
         let containingGroupID = splitResult.first(where: { $0.assetIDs.contains(assetID) })?.id ?? splitResult.first?.id
 
         applyGroupsMutation(
-            replaceWith: nextGroups,
+            range: idx..<(idx + 1),
+            replacementSlice: splitResult,
             selectedGroupID: containingGroupID,
-            previousGroups: previousGroups,
-            previousSelectedGroupID: previousSelectedGroupID,
             actionName: "Split Group",
             hudMessage: "Group Split into \(splitResult.count)",
             state: state
@@ -326,7 +344,7 @@ public final class ContextualWorkflowController {
     ///   group: Currently selected `PhotoGroup`.
     ///   state: Shared `KestrelAppState` coordinator.
     public func mergeWithNextGroup(_ group: PhotoGroup, state: KestrelAppState) {
-        guard let idx = state.groups.firstIndex(where: { $0.id == group.id }),
+        guard let idx = state.groupIndex(forID: group.id),
               idx + 1 < state.groups.count else { return }
 
         let nextGroup = state.groups[idx + 1]
@@ -335,17 +353,10 @@ public final class ContextualWorkflowController {
             return
         }
 
-        let previousGroups = state.groups
-        let previousSelectedGroupID = state.selectedGroupID
-
-        var nextGroups = state.groups
-        nextGroups.replaceSubrange(idx...(idx + 1), with: [merged])
-
         applyGroupsMutation(
-            replaceWith: nextGroups,
+            range: idx..<(idx + 2),
+            replacementSlice: [merged],
             selectedGroupID: merged.id,
-            previousGroups: previousGroups,
-            previousSelectedGroupID: previousSelectedGroupID,
             actionName: "Merge with Next Group",
             hudMessage: "Merged \(merged.count) Photos",
             state: state
@@ -353,30 +364,83 @@ public final class ContextualWorkflowController {
     }
 
     private func applyGroupsMutation(
-        replaceWith nextGroups: [PhotoGroup],
+        range: Range<Int>,
+        replacementSlice: [PhotoGroup],
+        expectedCurrentIDs: [String]? = nil,
+        fallbackGroups: [PhotoGroup]? = nil,
         selectedGroupID nextSelectedID: String?,
-        previousGroups: [PhotoGroup],
-        previousSelectedGroupID: String?,
         actionName: String,
         hudMessage: String,
         state: KestrelAppState
     ) {
-        state.groups = nextGroups
-        state.selectedGroupID = nextSelectedID
-        state.showTransientHUD(hudMessage)
+        let previousSelectedGroupID = state.selectedGroupID
 
-        state.undoManager.setActionName(actionName)
-        state.undoManager.registerUndo(withTarget: self) { target in
-            MainActor.assumeIsolated {
-                target.applyGroupsMutation(
-                    replaceWith: previousGroups,
-                    selectedGroupID: previousSelectedGroupID,
-                    previousGroups: nextGroups,
-                    previousSelectedGroupID: nextSelectedID,
-                    actionName: actionName,
-                    hudMessage: "Undid \(actionName)",
-                    state: state
-                )
+        // Resolve the target range in O(1), relocating via `groupIndex(forID:)` if background chunk refinement shifted indices,
+        // and falling back to full replacement only if the target slice bounds no longer exist.
+        var resolvedRange: Range<Int>?
+        if range.lowerBound >= 0, range.upperBound <= state.groups.count {
+            if let expectedCurrentIDs {
+                if state.groups[range].map(\.id) == expectedCurrentIDs {
+                    resolvedRange = range
+                }
+            } else {
+                resolvedRange = range
+            }
+        }
+        if resolvedRange == nil,
+           let expectedCurrentIDs,
+           let firstID = expectedCurrentIDs.first,
+           let relocatedStart = state.groupIndex(forID: firstID),
+           relocatedStart + expectedCurrentIDs.count <= state.groups.count {
+            let candidateRange = relocatedStart..<(relocatedStart + expectedCurrentIDs.count)
+            if state.groups[candidateRange].map(\.id) == expectedCurrentIDs {
+                resolvedRange = candidateRange
+            }
+        }
+
+        if let targetRange = resolvedRange {
+            let previousSlice = Array(state.groups[targetRange])
+            let inverseRange = targetRange.lowerBound..<(targetRange.lowerBound + replacementSlice.count)
+            let replacementIDs = replacementSlice.map(\.id)
+
+            state.groups.replaceSubrange(targetRange, with: replacementSlice)
+            state.selectedGroupID = nextSelectedID
+            state.showTransientHUD(hudMessage)
+
+            state.undoManager.setActionName(actionName)
+            state.undoManager.registerUndo(withTarget: self) { target in
+                MainActor.assumeIsolated {
+                    target.applyGroupsMutation(
+                        range: inverseRange,
+                        replacementSlice: previousSlice,
+                        expectedCurrentIDs: replacementIDs,
+                        selectedGroupID: previousSelectedGroupID,
+                        actionName: actionName,
+                        hudMessage: "Undid \(actionName)",
+                        state: state
+                    )
+                }
+            }
+        } else if let fallbackGroups {
+            let currentFullSnapshot = state.groups
+            state.groups = fallbackGroups
+            state.selectedGroupID = nextSelectedID
+            state.showTransientHUD(hudMessage)
+
+            state.undoManager.setActionName(actionName)
+            state.undoManager.registerUndo(withTarget: self) { target in
+                MainActor.assumeIsolated {
+                    target.applyGroupsMutation(
+                        range: 0..<0,
+                        replacementSlice: [],
+                        expectedCurrentIDs: ["__fallback__"],
+                        fallbackGroups: currentFullSnapshot,
+                        selectedGroupID: previousSelectedGroupID,
+                        actionName: actionName,
+                        hudMessage: "Undid \(actionName)",
+                        state: state
+                    )
+                }
             }
         }
     }
@@ -457,7 +521,7 @@ public struct ContextualGroupWorkflowHUD: View {
                     .foregroundStyle(.secondary)
             }
 
-            if controller.isMergingFocusStack {
+            if controller.isMergingFocusStack && controller.activeFocusGroupID == group.id {
                 Divider().frame(height: 14)
 
                 HStack(spacing: 6) {
@@ -575,7 +639,7 @@ public struct ContextualGroupWorkflowHUD: View {
 
             Divider().frame(height: 14)
 
-            if controller.isStitchingPanorama {
+            if controller.isStitchingPanorama && controller.activePanoramaGroupID == group.id {
                 HStack(spacing: 6) {
                     ProgressView(value: controller.panoramaProgress)
                         .progressViewStyle(.linear)
@@ -725,7 +789,7 @@ public struct ContextualGroupWorkflowHUD: View {
             return idx > 0
         }()
         let canMergeWithNext: Bool = {
-            guard let idx = state.groups.firstIndex(where: { $0.id == group.id }) else {
+            guard let idx = state.groupIndex(forID: group.id) else {
                 return false
             }
             return idx + 1 < state.groups.count
@@ -948,7 +1012,6 @@ public struct MergedMasterCanvasOverlay: View {
                     x: CGFloat(state.panOffset.x) * viewW * 0.5,
                     y: CGFloat(-state.panOffset.y) * viewH * 0.5
                 )
-                .padding(16)
                 .frame(width: geo.size.width, height: geo.size.height)
                 .clipped()
                 .contentShape(Rectangle())

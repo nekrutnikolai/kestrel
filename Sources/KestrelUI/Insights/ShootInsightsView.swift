@@ -271,22 +271,12 @@ public struct ShootInsightsView: View {
                 .accessibilityLabel("Wildlife distribution grouping")
 
                 if state.isScanningWildlife {
-                    HStack(spacing: 5) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text(
-                            state.wildlifeScanCompletedCount == 0
-                                ? "Preparing ANE…"
-                                : "Scanning \(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
-                        )
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        Button("Stop") {
-                            state.cancelWildlifeScan()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                    Button("Stop") {
+                        state.cancelWildlifeScan()
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Stop wildlife identification")
                 } else if state.unscannedWildlifeGroupCount > 0 {
                     Button("Identify (\(state.unscannedWildlifeGroupCount))") {
                         state.scanUnscannedWildlife(automaticBackground: false)
@@ -302,6 +292,36 @@ public struct ShootInsightsView: View {
                     .controlSize(.mini)
                     .help("Re-run wildlife species and family identification on groups in view")
                 }
+            }
+
+            if state.isScanningWildlife {
+                VStack(alignment: .leading, spacing: 5) {
+                    ProgressView(value: state.wildlifeScanProgressFraction)
+                        .progressViewStyle(.linear)
+
+                    HStack(spacing: 6) {
+                        Text(
+                            state.wildlifeScanCompletedCount == 0
+                                ? "Starting Neural Engine…"
+                                : "\(state.wildlifeScanCompletedCount) of \(state.wildlifeScanTotalCount) groups analyzed"
+                        )
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        Text(state.formattedWildlifeScanETA ?? "Calculating…")
+                            .font(.caption2.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.white.opacity(0.04))
+                )
             }
 
             if bins.isEmpty {

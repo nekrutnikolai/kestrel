@@ -206,7 +206,8 @@ public enum ShootInsightsAggregator {
         var pickedPhotos = 0
         var staleGPSCount = 0
 
-        // Spatial grid (~0.005 deg ~= 500 m) for lightweight deterministic clustering.
+        // Spatial grid (~0.005 deg ~= 500 m) for lightweight deterministic clustering,
+        // adaptively coarsened up to 2.0 deg on large multi-region 100k libraries so MapKit never mounts >200 pins.
         struct GridAccum {
             var sumLat: Double = 0
             var sumLon: Double = 0
@@ -234,42 +235,68 @@ public enum ShootInsightsAggregator {
         var gearGroupSets: [String: Set<String>] = [:]
 
         for group in groups {
-            let members = group.assetIDs.compactMap { assetsByID[$0] }
-            guard !members.isEmpty else { continue }
-            totalPhotos += members.count
-            pickedPhotos += members.filter { $0.pickState == .picked }.count
-
-            // 1. Group-level Species & Family Sighting tally (1 burst = 1 wildlife sighting, preventing 30fps burst skew).
+            var firstMember: PhotoAsset?
+            var memberCount = 0
             var groupSpeciesLabel: String?
             var groupScientific: String?
             var groupTaxon: String?
             var groupFamilyLabel: String?
-            for member in members {
-                if let pred = predictionsByAssetID[member.id] {
-                    guard pred.primary.isWildlife else { continue }
-                    groupSpeciesLabel = pred.primary.commonName
-                    groupScientific = pred.primary.scientificName
-                    groupTaxon = pred.primary.taxonomicGroup
-                    if let fam = pred.primary.familyName, !fam.isEmpty {
-                        groupFamilyLabel = fam
-                    } else if pred.primary.rank == .family {
-                        groupFamilyLabel = pred.primary.scientificName.isEmpty ? pred.primary.commonName : pred.primary.scientificName
-                    } else if let savedFam = member.speciesFamily, !savedFam.isEmpty {
-                        groupFamilyLabel = savedFam
+
+            // Single in-place pass over `group.assetIDs` (zero intermediate `[PhotoAsset]` heap allocations).
+            for assetID in group.assetIDs {
+                guard let member = assetsByID[assetID] else { continue }
+                if firstMember == nil {
+                    firstMember = member
+                }
+                memberCount &+= 1
+                if member.pickState == .picked {
+                    pickedPhotos &+= 1
+                }
+
+                // 1. Group-level Species & Family Sighting tally (1 burst = 1 wildlife sighting).
+                if groupSpeciesLabel == nil {
+                    if let pred = predictionsByAssetID[member.id] {
+                        if pred.primary.isWildlife {
+                            groupSpeciesLabel = pred.primary.commonName
+                            groupScientific = pred.primary.scientificName
+                            groupTaxon = pred.primary.taxonomicGroup
+                            if let fam = pred.primary.familyName, !fam.isEmpty {
+                                groupFamilyLabel = fam
+                            } else if pred.primary.rank == .family {
+                                groupFamilyLabel = pred.primary.scientificName.isEmpty ? pred.primary.commonName : pred.primary.scientificName
+                            } else if let savedFam = member.speciesFamily, !savedFam.isEmpty {
+                                groupFamilyLabel = savedFam
+                            }
+                        }
+                    } else if let label = member.speciesLabel, !label.isEmpty {
+                        groupSpeciesLabel = label
+                        if let savedFam = member.speciesFamily, !savedFam.isEmpty {
+                            groupFamilyLabel = savedFam
+                        }
                     }
-                    break
-                } else if let label = member.speciesLabel, !label.isEmpty {
-                    groupSpeciesLabel = label
-                    if let savedFam = member.speciesFamily, !savedFam.isEmpty {
-                        groupFamilyLabel = savedFam
+                }
+
+                // 3. Per-photo Optics & Gear accounting with group drill-down links.
+                if let fl = member.metadata.focalLengthMM, fl > 0 {
+                    if let bIdx = focalBuckets.firstIndex(where: { fl >= $0.min && fl < $0.max }) {
+                        focalPhotoCounts[bIdx] &+= 1
+                        focalGroupSets[bIdx].insert(group.id)
                     }
-                    break
+                }
+
+                if let gearLabel = formatGearLabel(for: member.metadata) {
+                    gearPhotoCounts[gearLabel, default: 0] &+= 1
+                    gearGroupSets[gearLabel, default: []].insert(group.id)
                 }
             }
+
+            guard let fallbackPrimary = firstMember, memberCount > 0 else { continue }
+            totalPhotos &+= memberCount
+
             if let speciesLabel = groupSpeciesLabel {
                 var entry = speciesMap[speciesLabel] ?? SpeciesAccum(scientificName: groupScientific, taxonGroup: groupTaxon)
                 entry.groupIDs.insert(group.id)
-                entry.frameCount += members.count
+                entry.frameCount &+= memberCount
                 if entry.scientificName == nil { entry.scientificName = groupScientific }
                 if entry.taxonGroup == nil { entry.taxonGroup = groupTaxon }
                 speciesMap[speciesLabel] = entry
@@ -277,19 +304,19 @@ public enum ShootInsightsAggregator {
             if let familyLabel = groupFamilyLabel {
                 var fEntry = familyMap[familyLabel] ?? SpeciesAccum(scientificName: familyLabel, taxonGroup: groupTaxon)
                 fEntry.groupIDs.insert(group.id)
-                fEntry.frameCount += members.count
+                fEntry.frameCount &+= memberCount
                 if fEntry.taxonGroup == nil { fEntry.taxonGroup = groupTaxon }
                 familyMap[familyLabel] = fEntry
             }
 
             // 2. Group-level Geotag pin (excluding stale >24h GPS fixes and near-(0,0) null-island glitches).
-            let primaryAsset = group.primaryAssetID.flatMap { assetsByID[$0] } ?? members[0]
+            let primaryAsset = group.primaryAssetID.flatMap { assetsByID[$0] } ?? fallbackPrimary
             if let lat = primaryAsset.metadata.latitude,
                let lon = primaryAsset.metadata.longitude,
                abs(lat) <= 90, abs(lon) <= 180,
                !(abs(lat) < 0.0001 && abs(lon) < 0.0001) {
                 if primaryAsset.metadata.hasLikelyStaleGPSFix {
-                    staleGPSCount += 1
+                    staleGPSCount &+= 1
                 } else {
                     let qLat = Int((lat / 0.005).rounded())
                     let qLon = Int((lon / 0.005).rounded())
@@ -297,32 +324,44 @@ public enum ShootInsightsAggregator {
                     var acc = gridClusters[key] ?? GridAccum(repAssetID: primaryAsset.id)
                     acc.sumLat += lat
                     acc.sumLon += lon
-                    acc.count += 1
+                    acc.count &+= 1
                     acc.groupIDs.append(group.id)
                     if acc.speciesName == nil { acc.speciesName = groupSpeciesLabel }
                     if acc.taxonGroup == nil { acc.taxonGroup = groupTaxon }
                     gridClusters[key] = acc
                 }
             }
-
-            // 3. Per-photo Optics & Gear accounting with group drill-down links.
-            for member in members {
-                if let fl = member.metadata.focalLengthMM, fl > 0 {
-                    if let bIdx = focalBuckets.firstIndex(where: { fl >= $0.min && fl < $0.max }) {
-                        focalPhotoCounts[bIdx] += 1
-                        focalGroupSets[bIdx].insert(group.id)
-                    }
-                }
-
-                let gearLabel = formatGearLabel(for: member.metadata)
-                if let gearLabel {
-                    gearPhotoCounts[gearLabel, default: 0] += 1
-                    gearGroupSets[gearLabel, default: []].insert(group.id)
-                }
-            }
         }
 
-        let mapClusters: [SightingMapCluster] = gridClusters
+        // Adaptively coarsen cluster grid when >200 fine clusters exist across a large multi-region library
+        // so MapKit stays silky-smooth (`<= 200` interactive SwiftUI Annotation views).
+        let coarseSteps: [Double] = [0.025, 0.1, 0.5, 2.0, 5.0]
+        var resolvedClusters = gridClusters
+        for step in coarseSteps where resolvedClusters.count > 200 {
+            var merged: [String: GridAccum] = [:]
+            merged.reserveCapacity(min(resolvedClusters.count, 256))
+            for (_, child) in resolvedClusters {
+                let meanLat = child.sumLat / Double(max(child.count, 1))
+                let meanLon = child.sumLon / Double(max(child.count, 1))
+                let qLat = Int((meanLat / step).rounded())
+                let qLon = Int((meanLon / step).rounded())
+                let key = "\(qLat):\(qLon)"
+                if var existing = merged[key] {
+                    existing.sumLat += child.sumLat
+                    existing.sumLon += child.sumLon
+                    existing.count += child.count
+                    existing.groupIDs.append(contentsOf: child.groupIDs)
+                    if existing.speciesName == nil { existing.speciesName = child.speciesName }
+                    if existing.taxonGroup == nil { existing.taxonGroup = child.taxonGroup }
+                    merged[key] = existing
+                } else {
+                    merged[key] = child
+                }
+            }
+            resolvedClusters = merged
+        }
+
+        let mapClusters: [SightingMapCluster] = resolvedClusters
             .sorted { $0.key < $1.key }
             .map { key, acc in
                 SightingMapCluster(

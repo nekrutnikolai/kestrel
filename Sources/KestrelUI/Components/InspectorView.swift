@@ -33,6 +33,17 @@ final class InspectorSpeciesController {
     }
 
     private var activeTask: Task<Void, Never>?
+    private var activeTaskID: UUID?
+
+    /// Cancels any in-flight species identification or online verification task and resets loading state.
+    func cancelActiveTasks() {
+        activeTaskID = nil
+        activeTask?.cancel()
+        activeTask = nil
+        isIdentifying = false
+        isVerifyingOnline = false
+        speciesStatusNote = nil
+    }
 
     private static func resolvedFamilyName(from candidate: SpeciesCandidate?) -> String? {
         guard let candidate, candidate.isWildlife else { return nil }
@@ -71,6 +82,9 @@ final class InspectorSpeciesController {
     ///   state: Shared `KestrelAppState` coordinator.
     func identifySpecies(for asset: PhotoAsset, state: KestrelAppState) {
         activeTask?.cancel()
+        let taskID = UUID()
+        let gen = state.sourceGeneration
+        activeTaskID = taskID
         isIdentifying = true
         speciesStatusNote = nil
 
@@ -80,7 +94,7 @@ final class InspectorSpeciesController {
 
         let neighborAssets: [PhotoAsset]
         if let group = state.selectedGroup, group.assetIDs.contains(asset.id) {
-            let lookup = Dictionary(uniqueKeysWithValues: state.assets.map { ($0.id, $0) })
+            let lookup = state.assetsByIDSnapshot
             neighborAssets = group.assetIDs.compactMap { $0 == asset.id ? nil : lookup[$0] }
         } else {
             neighborAssets = []
@@ -106,6 +120,10 @@ final class InspectorSpeciesController {
                     }
                 }
                 try Task.checkCancellation()
+                guard self.activeTaskID == taskID, state.sourceGeneration == gen else {
+                    if self.activeTaskID == taskID { self.isIdentifying = false }
+                    return
+                }
 
                 let prediction = try await speciesService.identifySpecies(
                     for: asset,
@@ -113,6 +131,10 @@ final class InspectorSpeciesController {
                     neighborAssets: neighborAssets
                 )
                 try Task.checkCancellation()
+                guard self.activeTaskID == taskID, state.sourceGeneration == gen else {
+                    if self.activeTaskID == taskID { self.isIdentifying = false }
+                    return
+                }
 
                 if prediction.primary.isWildlife {
                     self.applySpeciesChange(
@@ -138,12 +160,23 @@ final class InspectorSpeciesController {
                         state: state
                     )
                 }
-                self.isIdentifying = false
+                if self.activeTaskID == taskID {
+                    self.isIdentifying = false
+                    self.activeTaskID = nil
+                }
             } catch is CancellationError {
-                self.isIdentifying = false
+                if self.activeTaskID == taskID {
+                    self.isIdentifying = false
+                    self.activeTaskID = nil
+                }
             } catch {
-                self.isIdentifying = false
-                self.speciesStatusNote = error.localizedDescription
+                if self.activeTaskID == taskID {
+                    self.isIdentifying = false
+                    self.activeTaskID = nil
+                    if state.sourceGeneration == gen {
+                        self.speciesStatusNote = error.localizedDescription
+                    }
+                }
             }
         }
     }
@@ -161,6 +194,9 @@ final class InspectorSpeciesController {
         state: KestrelAppState
     ) {
         activeTask?.cancel()
+        let taskID = UUID()
+        let gen = state.sourceGeneration
+        activeTaskID = taskID
         isIdentifying = true
         speciesStatusNote = nil
 
@@ -191,6 +227,10 @@ final class InspectorSpeciesController {
                     }
                 }
                 try Task.checkCancellation()
+                guard self.activeTaskID == taskID, state.sourceGeneration == gen else {
+                    if self.activeTaskID == taskID { self.isIdentifying = false }
+                    return
+                }
 
                 let prediction = try await speciesService.identifySpecies(
                     for: keyAsset,
@@ -198,6 +238,10 @@ final class InspectorSpeciesController {
                     neighborAssets: neighborAssets
                 )
                 try Task.checkCancellation()
+                guard self.activeTaskID == taskID, state.sourceGeneration == gen else {
+                    if self.activeTaskID == taskID { self.isIdentifying = false }
+                    return
+                }
 
                 if prediction.primary.isWildlife {
                     self.applySpeciesChange(
@@ -222,12 +266,23 @@ final class InspectorSpeciesController {
                         state: state
                     )
                 }
-                self.isIdentifying = false
+                if self.activeTaskID == taskID {
+                    self.isIdentifying = false
+                    self.activeTaskID = nil
+                }
             } catch is CancellationError {
-                self.isIdentifying = false
+                if self.activeTaskID == taskID {
+                    self.isIdentifying = false
+                    self.activeTaskID = nil
+                }
             } catch {
-                self.isIdentifying = false
-                self.speciesStatusNote = error.localizedDescription
+                if self.activeTaskID == taskID {
+                    self.isIdentifying = false
+                    self.activeTaskID = nil
+                    if state.sourceGeneration == gen {
+                        self.speciesStatusNote = error.localizedDescription
+                    }
+                }
             }
         }
     }
@@ -292,7 +347,7 @@ final class InspectorSpeciesController {
             state: state
         )
         isSpeciesPopoverPresented = false
-        state.isAnyModalPopoverOpen = state.showExportPopover
+        state.refreshModalPopoverState()
     }
 
     /// Invokes opt-in online species verification via `state.services.speciesID.verifyOnline`.
@@ -310,6 +365,9 @@ final class InspectorSpeciesController {
         }
 
         activeTask?.cancel()
+        let taskID = UUID()
+        let gen = state.sourceGeneration
+        activeTaskID = taskID
         isVerifyingOnline = true
         speciesStatusNote = nil
 
@@ -339,6 +397,10 @@ final class InspectorSpeciesController {
                     }
                 }
                 try Task.checkCancellation()
+                guard self.activeTaskID == taskID, state.sourceGeneration == gen else {
+                    if self.activeTaskID == taskID { self.isVerifyingOnline = false }
+                    return
+                }
 
                 let verified = try await speciesService.verifyOnline(
                     asset: asset,
@@ -349,6 +411,10 @@ final class InspectorSpeciesController {
                     includeCoarseLocation: includeLocation
                 )
                 try Task.checkCancellation()
+                guard self.activeTaskID == taskID, state.sourceGeneration == gen else {
+                    if self.activeTaskID == taskID { self.isVerifyingOnline = false }
+                    return
+                }
 
                 self.applySpeciesChange(
                     toAssetIDs: [asset.id],
@@ -360,12 +426,23 @@ final class InspectorSpeciesController {
                     hudMessage: "Verified: \(verified.primary.commonName)",
                     state: state
                 )
-                self.isVerifyingOnline = false
+                if self.activeTaskID == taskID {
+                    self.isVerifyingOnline = false
+                    self.activeTaskID = nil
+                }
             } catch is CancellationError {
-                self.isVerifyingOnline = false
+                if self.activeTaskID == taskID {
+                    self.isVerifyingOnline = false
+                    self.activeTaskID = nil
+                }
             } catch {
-                self.isVerifyingOnline = false
-                self.speciesStatusNote = error.localizedDescription
+                if self.activeTaskID == taskID {
+                    self.isVerifyingOnline = false
+                    self.activeTaskID = nil
+                    if state.sourceGeneration == gen {
+                        self.speciesStatusNote = error.localizedDescription
+                    }
+                }
             }
         }
     }
@@ -414,27 +491,34 @@ final class InspectorSpeciesController {
         hudMessage: String,
         state: KestrelAppState
     ) {
-        var persistedPayload: [(assetID: String, pickState: PickState, snapshot: AssetSpeciesSnapshot)] = []
+        var batchWrites: [CatalogBatchWrite] = []
+        batchWrites.reserveCapacity(next.count)
 
-        for idx in state.assets.indices {
-            let id = state.assets[idx].id
-            if let snap = next[id] {
-                state.assets[idx].speciesLabel = snap.label
-                state.assets[idx].speciesFamily = snap.family
-                state.assets[idx].wildlifeScanCompleted = snap.scanned
-                persistedPayload.append((id, state.assets[idx].pickState, snap))
-            }
+        state.mutateAssetsInPlace(ids: Array(next.keys), invalidatesFilters: true) { asset in
+            guard let snap = next[asset.id] else { return }
+            asset.speciesLabel = snap.label
+            asset.speciesFamily = snap.family
+            asset.wildlifeScanCompleted = snap.scanned
+            batchWrites.append(
+                CatalogBatchWrite(
+                    assetID: asset.id,
+                    pickState: asset.pickState,
+                    speciesUpdate: .set(snap.label),
+                    familyUpdate: .set(snap.family),
+                    wildlifeScannedUpdate: .set(snap.scanned)
+                )
+            )
         }
+
+        var predictionUpdates: [String: SpeciesPrediction?] = [:]
+        predictionUpdates.reserveCapacity(next.count)
         for (id, snap) in next {
-            if let pred = snap.prediction {
-                state.speciesPredictions[id] = pred
-            } else {
-                state.speciesPredictions.removeValue(forKey: id)
-            }
+            predictionUpdates[id] = snap.prediction
         }
+        state.applySpeciesPredictionUpdates(predictionUpdates)
 
         state.showTransientHUD(hudMessage)
-        persistSpeciesUpdates(persistedPayload, state: state)
+        persistSpeciesUpdates(batchWrites, state: state)
 
         state.undoManager.setActionName(actionName)
         state.undoManager.registerUndo(withTarget: self) { target in
@@ -451,26 +535,16 @@ final class InspectorSpeciesController {
     }
 
     private func persistSpeciesUpdates(
-        _ updates: [(assetID: String, pickState: PickState, snapshot: AssetSpeciesSnapshot)],
+        _ writes: [CatalogBatchWrite],
         state: KestrelAppState
     ) {
-        guard !updates.isEmpty else { return }
+        guard !writes.isEmpty else { return }
 
         Task { [weak self] in
             guard let self else { return }
             do {
                 let catalog = try await state.resolveCatalog()
-                for item in updates {
-                    try await catalog.saveState(
-                        assetID: item.assetID,
-                        pickState: item.pickState,
-                        sharpnessUpdate: .unchanged,
-                        speciesUpdate: .set(item.snapshot.label),
-                        favoriteUpdate: .unchanged,
-                        familyUpdate: .set(item.snapshot.family),
-                        wildlifeScannedUpdate: .set(item.snapshot.scanned)
-                    )
-                }
+                try await catalog.saveStatesBatch(writes)
             } catch {
                 self.speciesStatusNote = "Failed to save species label: \(error.localizedDescription)"
             }
@@ -539,7 +613,7 @@ public struct InspectorView: View {
 
                 Button {
                     speciesController.isSpeciesPopoverPresented.toggle()
-                    state.isAnyModalPopoverOpen = speciesController.isSpeciesPopoverPresented || state.showExportPopover
+                    state.refreshModalPopoverState()
                 } label: {
                     HStack(alignment: .top, spacing: 8) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -617,7 +691,7 @@ public struct InspectorView: View {
                         get: { speciesController.isSpeciesPopoverPresented },
                         set: { newValue in
                             speciesController.isSpeciesPopoverPresented = newValue
-                            state.isAnyModalPopoverOpen = newValue || state.showExportPopover
+                            state.refreshModalPopoverState()
                         }
                     ),
                     arrowEdge: .leading

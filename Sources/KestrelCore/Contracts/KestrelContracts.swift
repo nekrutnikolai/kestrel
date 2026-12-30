@@ -63,6 +63,22 @@ public enum LibraryAccessState: String, Equatable, Codable, Sendable {
 
 // MARK: - Opaque GPU Frame & Viewport Seam
 
+/// Resolution and decode quality tier of a `RenderedFrame` for sub-8 ms arrow-key scrubbing.
+public enum FrameQualityTier: Int, Comparable, Sendable {
+    /// Small thumbnail (`<= 640 px`) uploaded as a last-resort preview.
+    case thumbnail = 0
+    /// Fast `1600–2048 px` embedded RAW JPEG or preheated PhotoKit Display P3 `.bgra8Unorm` texture (`< 8 ms`).
+    case fastScrub = 1
+    /// Working `4096 px` 16-bit `CIRAWFilter` Display P3 `.rgba16Float` mipmapped texture.
+    case working4K = 2
+    /// Full native `1:1` sensor-resolution 16-bit `CIRAWFilter` Display P3 `.rgba16Float` mipmapped texture.
+    case fullSensor = 3
+
+    public static func < (lhs: FrameQualityTier, rhs: FrameQualityTier) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
 /// Opaque, concurrency-safe handle to a decoded GPU texture or rendered image buffer.
 ///
 /// Allows `KestrelUI` to hold and pass rendered frames without importing `Metal` or `KestrelCompute`.
@@ -73,6 +89,7 @@ public struct RenderedFrame: @unchecked Sendable {
     public let pixelWidth: Int
     public let pixelHeight: Int
     public let isFullSensor: Bool
+    public let tier: FrameQualityTier
 
     /// Creates an opaque rendered frame handle.
     ///
@@ -82,18 +99,21 @@ public struct RenderedFrame: @unchecked Sendable {
     ///   pixelWidth: Decoded frame width in pixels.
     ///   pixelHeight: Decoded frame height in pixels.
     ///   isFullSensor: `true` when decoded at full 1:1 native sensor resolution without downscaling.
+    ///   tier: Resolution quality tier (defaults to `.fullSensor` when `isFullSensor == true`, else `.working4K`).
     public init(
         backendObject: AnyObject,
         previewCGImage: CGImage? = nil,
         pixelWidth: Int,
         pixelHeight: Int,
-        isFullSensor: Bool
+        isFullSensor: Bool,
+        tier: FrameQualityTier? = nil
     ) {
         self.backendObject = backendObject
         self.previewCGImage = previewCGImage
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.isFullSensor = isFullSensor
+        self.tier = tier ?? (isFullSensor ? .fullSensor : .working4K)
     }
 }
 
@@ -443,6 +463,9 @@ public protocol PhotoSourceService: Sendable {
         fastFormat: Bool,
         allowNetworkAccess: Bool
     ) async throws -> CGImage
+    func updatePreheatWindow(focused: [PhotoAsset], targetPixelSize: Int)
+    /// Releases transient source proxy/preheat/ring-buffer caches when switching to another photo source.
+    func clearSourceCaches()
 }
 
 public extension PhotoSourceService {
@@ -455,18 +478,59 @@ public extension PhotoSourceService {
             allowNetworkAccess: true
         )
     }
+
+    /// Default no-op preheat hook for non-PhotoKit or mock sources.
+    func updatePreheatWindow(focused: [PhotoAsset], targetPixelSize: Int) {
+        _ = (focused, targetPixelSize)
+    }
+
+    /// Default no-op source cache release hook.
+    func clearSourceCaches() {}
 }
 
-/// Abstracts Tier 1 preview upload and Tier 2 16-bit GPU RAW demosaicing into opaque `RenderedFrame` handles.
+/// Abstracts Tier 1 preview upload, Tier 1.5 sub-8 ms scrub textures, and Tier 2 16-bit GPU RAW demosaicing.
 public protocol ImageRenderService: Sendable {
     func isHardwareAccelerated() -> Bool
+    /// Synchronous `< 20 µs` GPU cache lookup returning the highest cached frame `>= minimumTier`, or `nil` on miss.
+    func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame?
     func uploadPreview(_ cgImage: CGImage) async throws -> RenderedFrame
+    /// Fast `< 8 ms` Tier 1.5 embedded-JPEG / preheated-PhotoKit scrub preview frame (`1600–2048 px`).
+    func decodeScrubPreviewFrame(for asset: PhotoAsset, maxPixelSize: Int) async throws -> RenderedFrame
     func decodeFrame(
         for asset: PhotoAsset,
         fullSensor: Bool,
         onDownloadProgress: (@Sendable (Double) -> Void)?
     ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?)
+    /// Asynchronously pre-populates `TextureCache` for directional `±N` neighbor assets around `center`.
+    func prefetchNeighbors(
+        center: PhotoAsset,
+        orderedNeighbors: [PhotoAsset],
+        scrubPixelSize: Int,
+        promoteAdjacentTo4K: Bool
+    )
     func clearCaches()
+}
+
+public extension ImageRenderService {
+    func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame? {
+        _ = (asset, minimumTier)
+        return nil
+    }
+
+    func decodeScrubPreviewFrame(for asset: PhotoAsset, maxPixelSize: Int) async throws -> RenderedFrame {
+        _ = maxPixelSize
+        let decoded = try await decodeFrame(for: asset, fullSensor: false, onDownloadProgress: nil)
+        return decoded.frame
+    }
+
+    func prefetchNeighbors(
+        center: PhotoAsset,
+        orderedNeighbors: [PhotoAsset],
+        scrubPixelSize: Int,
+        promoteAdjacentTo4K: Bool
+    ) {
+        _ = (center, orderedNeighbors, scrubPixelSize, promoteAdjacentTo4K)
+    }
 }
 
 /// Abstracts multi-signal group detection, subject-aware burst ranking, and manual group edits.
@@ -527,6 +591,16 @@ public protocol SpeciesIDService: Sendable {
     ) async throws -> SpeciesPrediction
     func loadAPIKey(for provider: OnlineVerifierKind) -> String?
     func saveAPIKey(_ apiKey: String?, for provider: OnlineVerifierKind) throws
+    /// Fast (`~2 ms` on ANE) coarse Apple Vision biological & scene tagger powering instant `"bird"`, `"plant"`,
+    /// `"flower"`, `"dog"`, `"mountain"` search even before full 4-crop BioCLIP species ID runs.
+    func extractCoarseSceneTags(from preview: CGImage) async -> [String]
+}
+
+public extension SpeciesIDService {
+    func extractCoarseSceneTags(from preview: CGImage) async -> [String] {
+        _ = preview
+        return []
+    }
 }
 
 /// Abstracts non-destructive export to Apple Photos (`PhotoKit`) or disk folders, bi-directional Favorite write-back,

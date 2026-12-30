@@ -44,7 +44,9 @@ struct KestrelVerifyRunner {
             ("Gallery -> Loupe -> 2-Up locked Compare -> Triage keyboard user journey", { try await KestrelUIExperienceChecks.testGalleryLoupeCompareTriageJourney() }),
             ("Contextual Focus Stack & Panorama merges + Burst Species Undo/Redo & SQLite", { try await KestrelUIExperienceChecks.testContextualMergesAndBurstSpeciesUndoRedo() }),
             ("Insights drill-down -> filtered Gallery -> clear + modal/text keyboard guards", { try await KestrelUIExperienceChecks.testInsightsDrilldownAndKeyboardFocusGuards() }),
-            ("Whole-Library scope, Favorite/Delete, Group-First Family Auto-ID & BioCLIP ANE pack", { try await KestrelUIExperienceChecks.testWholeLibraryFavoriteDeleteAndAutoWildlifePack() })
+            ("Whole-Library scope, Favorite/Delete, Group-First Family Auto-ID & BioCLIP ANE pack", { try await KestrelUIExperienceChecks.testWholeLibraryFavoriteDeleteAndAutoWildlifePack() }),
+            ("Decluttered Sidebar, Toolbar Scan Ring/ETA/Stop, ⌘F Biological Search & Burst-by-Default", { try await KestrelUIExperienceChecks.testDeclutteredSidebarToolbarProgressSearchAndBurstDefaultJourney() }),
+            ("100,000-Photo Scale, Rapid 30 Hz Scrubbing, <80ms Search & Hardware Telemetry", { try await KestrelUIExperienceChecks.testHundredThousandPhotoScaleScrubbingAndHardwareTelemetry() })
         ]
 
         for (name, check) in checks {
@@ -56,6 +58,10 @@ struct KestrelVerifyRunner {
                 print("[FAIL] \(name) — \(error)")
                 failed += 1
             }
+        }
+
+        if let telemetryBlock = HardwareTelemetryProbe.latestSummaryBlock() {
+            print("\n\(telemetryBlock)")
         }
 
         print("\nSummary: \(passed) passed, \(failed) failed")

@@ -46,7 +46,8 @@ public enum FocusStackShaders {
     };
 
     struct CoverageUniforms {
-        uint2 size;
+        uint2 dstSize;
+        uint2 srcSize;
         uint sliceCount;
         uint _pad;
     };
@@ -448,13 +449,20 @@ public enum FocusStackShaders {
         constant CoverageUniforms &u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= u.size.x || gid.y >= u.size.y) return;
-        uint idx = winnerIndex.read(gid).r;
+        if (gid.x >= u.dstSize.x || gid.y >= u.dstSize.y) return;
+        uint2 srcCoord = gid;
+        if (u.dstSize.x != u.srcSize.x || u.dstSize.y != u.srcSize.y) {
+            float2 scale = float2(u.srcSize) / float2(u.dstSize);
+            uint sx = min(uint((float(gid.x) + 0.5) * scale.x), u.srcSize.x - 1u);
+            uint sy = min(uint((float(gid.y) + 0.5) * scale.y), u.srcSize.y - 1u);
+            srcCoord = uint2(sx, sy);
+        }
+        uint idx = winnerIndex.read(srcCoord).r;
         float denom = float(max(u.sliceCount, 2u) - 1u);
         float t = (u.sliceCount <= 1u) ? 0.5 : (0.06 + 0.88 * (float(idx) / denom));
         float3 palette = turboPalette(t);
 
-        float y = clamp(luma(sanitizeRGB(fusedTex.read(gid).rgb)), 0.0, 1.0);
+        float y = clamp(luma(sanitizeRGB(fusedTex.read(srcCoord).rgb)), 0.0, 1.0);
         float3 shaded = palette * (0.50 + 0.50 * y);
         dstMap.write(float4(clamp(shaded, float3(0.0), float3(1.0)), 1.0), gid);
     }

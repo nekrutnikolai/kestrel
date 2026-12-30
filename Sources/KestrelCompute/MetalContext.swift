@@ -59,14 +59,30 @@ public enum MetalContextError: Error, LocalizedError, Sendable {
 }
 
 /// Shared Apple Silicon Metal and Display P3 Core Image compute/rendering context.
+///
+/// Note: Isolates interactive 120 Hz viewport presentation (`commandQueue`) from background
+/// multi-pass `CIRAWFilter` demosaicing and mipmap blits (`decodeCommandQueue`) so heavy GPU
+/// decodes never FIFO-stall interactive pan, zoom, or scrubbing frames.
 public final class MetalContext: @unchecked Sendable {
+    /// Shared Apple Silicon GPU device.
     public let device: MTLDevice
+
+    /// Dedicated interactive command queue reserved for 120 Hz `MetalImageViewport` draws and lightweight UI renders.
     public let commandQueue: MTLCommandQueue
+
+    /// Isolated background command queue dedicated to `CIContext` RAW demosaicing and mipmap generation blits.
+    public let decodeCommandQueue: MTLCommandQueue
+
+    /// Display P3 Core Image rendering context bound to `decodeCommandQueue`.
     public let ciContext: CIContext
+
+    /// Standard Display P3 color space used across viewport and preview pipelines.
     public let displayP3ColorSpace: CGColorSpace
+
+    /// Precompiled render pipeline state for `MetalImageViewport`.
     public let viewportPipeline: MTLRenderPipelineState
 
-    /// Initializes the shared Metal device, command queue, Display P3 `CIContext`, and viewport pipeline.
+    /// Initializes the shared Metal device, dual isolated command queues, Display P3 `CIContext`, and viewport pipeline.
     ///
     /// Note: Call off `@MainActor` (e.g., via `MetalContext.createAsync()`) during app launch
     /// so `MTLCompilerService` shader compilation never stalls first window paint.
@@ -83,6 +99,12 @@ public final class MetalContext: @unchecked Sendable {
         guard let queue = device.makeCommandQueue() else {
             throw MetalContextError.commandQueueCreationFailed
         }
+        queue.label = "Kestrel.InteractiveViewportQueue"
+
+        let decodeQueue = device.makeCommandQueue() ?? queue
+        if decodeQueue !== queue {
+            decodeQueue.label = "Kestrel.BackgroundDecodeQueue"
+        }
 
         let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         let ciOptions: [CIContextOption: Any] = [
@@ -90,7 +112,7 @@ public final class MetalContext: @unchecked Sendable {
             .outputColorSpace: p3,
             .cacheIntermediates: false
         ]
-        let ciContext = CIContext(mtlCommandQueue: queue, options: ciOptions)
+        let ciContext = CIContext(mtlCommandQueue: decodeQueue, options: ciOptions)
 
         let library: MTLLibrary
         do {
@@ -119,6 +141,7 @@ public final class MetalContext: @unchecked Sendable {
 
         self.device = device
         self.commandQueue = queue
+        self.decodeCommandQueue = decodeQueue
         self.ciContext = ciContext
         self.displayP3ColorSpace = p3
         self.viewportPipeline = pipeline

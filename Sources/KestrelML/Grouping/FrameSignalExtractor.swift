@@ -17,19 +17,19 @@ internal struct PairwiseFocusShiftMetrics: Sendable {
     let distributionL1Delta: Double
     /// Euclidean distance between focus-peak centroids in normalized `[0, 1]` space.
     let centroidShift: Double
-    /// Fraction of textured tiles that increased sharpness by `>= 25%`.
+    /// Fraction of textured tiles that increased gradient-energy sharpness by `>= 2.4x`.
     let gainingTileFraction: Double
-    /// Fraction of textured tiles that decreased sharpness by `>= 20%`.
+    /// Fraction of textured tiles that decreased gradient-energy sharpness by `>= 2.4x`.
     let losingTileFraction: Double
-    /// `true` when distinct regions simultaneously gain and lose sharpness (signature of plane shift).
+    /// `true` when at least `16%` of textured tiles gain `>= 2.4x` sharpness while at least `16%` simultaneously lose `>= 2.4x`.
     let hasBidirectionalFlip: Bool
 }
 
 /// Sequence-level focus-shift summary across a stationary run of frames.
 internal struct RunFocusShiftSummary: Sendable {
-    /// Number of distinct frames that each win at least `15%` of modulated textured tiles.
+    /// Number of distinct frames that each win a significant share of focus-winning (`>= 2.2x` over sequence min) textured tiles.
     let distinctWinningFrames: Int
-    /// Fraction of textured tiles whose sharpness varies meaningfully (`>= 22%`) across the run.
+    /// Fraction of textured tiles whose sharpness modulates by `>= 2.5x` (`maxVal / max(1.0, minVal)`) across the run.
     let modulatedTileFraction: Double
     /// Mean pairwise L1 distribution shift across consecutive frames.
     let meanDistributionDelta: Double
@@ -221,7 +221,19 @@ internal struct FrameSignalExtractor: Sendable {
 
     // MARK: - Focus-Shift Detection
 
-    /// Compares two consecutive tile sharpness profiles to quantify focus-plane movement.
+    /// Compares two consecutive tile sharpness profiles to quantify genuine defocus-to-focus plane movement.
+    ///
+    /// Note:
+    ///   Requires `>= 2.4x` gradient-energy ratio for a tile to register as gaining or losing focus, and
+    ///   at least `16%` of textured tiles gaining simultaneously with `>= 16%` losing for `hasBidirectionalFlip`.
+    ///   This prevents subtle feather jitter, blinking, or breeze in handheld bursts from mimicking a focus stack.
+    ///
+    /// Args:
+    ///   prev: Preceding frame's spatial tile sharpness profile.
+    ///   curr: Current frame's spatial tile sharpness profile.
+    ///
+    /// Returns:
+    ///   `PairwiseFocusShiftMetrics` summarizing L1 distribution shift, centroid travel, and bidirectional tile ratios.
     func measurePairwiseFocusShift(
         from prev: TileSharpnessProfile,
         to curr: TileSharpnessProfile
@@ -260,7 +272,7 @@ internal struct FrameSignalExtractor: Sendable {
 
             let baseline = max(1.0, min(a, b))
             let ratio = peak / baseline
-            if ratio >= 1.25 {
+            if ratio >= 2.4 {
                 if b > a {
                     gainingCount += 1
                 } else {
@@ -281,7 +293,7 @@ internal struct FrameSignalExtractor: Sendable {
 
         let gainingFraction = Double(gainingCount) / Double(texturedCount)
         let losingFraction = Double(losingCount) / Double(texturedCount)
-        let hasBidirectional = gainingFraction >= 0.08 && losingFraction >= 0.08
+        let hasBidirectional = gainingFraction >= 0.16 && losingFraction >= 0.16
 
         return PairwiseFocusShiftMetrics(
             distributionL1Delta: l1,
@@ -293,6 +305,17 @@ internal struct FrameSignalExtractor: Sendable {
     }
 
     /// Evaluates sequence-wide spatial focus progression across a stationary run of frames.
+    ///
+    /// Note:
+    ///   Requires `maxVal / max(1.0, minVal) >= 2.5` for a textured tile to count toward `modulatedTiles`,
+    ///   and requires a slice's peak sharpness to beat the sequence minimum (`max(1.0, minVal)`) by `>= 2.2x`
+    ///   to count toward `winCounts` and `distinctWinningFrames`.
+    ///
+    /// Args:
+    ///   profiles: Ordered `TileSharpnessProfile` values for consecutive stationary frames.
+    ///
+    /// Returns:
+    ///   `RunFocusShiftSummary` quantifying winning slice diversity, modulation fraction, L1 deltas, and centroid excursion.
     func analyzeRunFocusShift(profiles: [TileSharpnessProfile]) -> RunFocusShiftSummary {
         guard profiles.count >= 2, let first = profiles.first else {
             return RunFocusShiftSummary(
@@ -311,6 +334,7 @@ internal struct FrameSignalExtractor: Sendable {
 
         var texturedTiles = 0
         var modulatedTiles = 0
+        var winningTilesTotal = 0
         var winCounts = [Int](repeating: 0, count: profiles.count)
 
         for tileIdx in 0..<tileCount {
@@ -330,16 +354,21 @@ internal struct FrameSignalExtractor: Sendable {
             guard maxVal >= textureFloor else { continue }
             texturedTiles += 1
 
-            let modulation = (maxVal - minVal) / max(maxVal, 1e-6)
-            if modulation >= 0.22 {
+            let baseline = max(1.0, minVal)
+            let ratio = maxVal / baseline
+            if ratio >= 2.5 {
                 modulatedTiles += 1
+            }
+            if ratio >= 2.2 {
+                winningTilesTotal += 1
                 winCounts[winner] += 1
             }
         }
 
         let modulatedFraction = texturedTiles > 0 ? Double(modulatedTiles) / Double(texturedTiles) : 0.0
-        let significantWinThreshold = max(1, Int((Double(modulatedTiles) * 0.14).rounded(.up)))
-        let distinctWinners = modulatedTiles > 0
+        let perFrameShare = min(0.14, 0.45 / Double(profiles.count))
+        let significantWinThreshold = max(1, Int((Double(winningTilesTotal) * perFrameShare).rounded(.up)))
+        let distinctWinners = winningTilesTotal > 0
             ? winCounts.filter { $0 >= significantWinThreshold }.count
             : 0
 

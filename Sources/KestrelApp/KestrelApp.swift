@@ -75,6 +75,14 @@ struct KestrelApp: App {
                 .disabled(!appState.undoManager.canRedo)
             }
 
+            CommandGroup(after: .textEditing) {
+                Button("Find Photos…") {
+                    appState.focusSearchField()
+                }
+                .keyboardShortcut("f", modifiers: [.command])
+                .disabled(appState.assets.isEmpty)
+            }
+
             CommandGroup(after: .toolbar) {
                 Button("Gallery") {
                     appState.workspaceMode = .gallery
@@ -130,7 +138,7 @@ struct KestrelApp: App {
                 Button(appState.selectedAsset?.isFavorite == true ? "Unfavorite" : "Toggle Favorite") {
                     appState.toggleFavorite()
                 }
-                .keyboardShortcut(".", modifiers: [])
+                .keyboardShortcut(".", modifiers: [.command, .option])
                 .disabled(appState.assets.isEmpty || appState.isAnyModalPopoverOpen)
 
                 Divider()

@@ -18,33 +18,31 @@ Kestrel is designed to feel like a first-party Apple pro utility—calm, dark-ne
 A centered Apple Photos–style segmented control in the unified toolbar switches the main detail area seamlessly between three views (`⌘1` **Gallery**, `⌘2` **Loupe**, `⌘3` **Insights**; `G` toggles Gallery ↔ Loupe at any time):
 
 ```text
-┌──────────────────────────────────────────────────────────────────────────────┐
-│ ● ● ●  [Open]          [ Gallery | Loupe | Insights ]       [Filter] [Info]  │  ← Unified Toolbar
-├─────────────────┬───────────────────────────────────────┬────────────────────┤
-│ APPLE PHOTOS    │                                       │ INFO INSPECTOR (I) │
-│ ▸ RAW       412 │                                       │ (Collapsed default)│
-│ ▸ Recents  1840 │         120Hz Metal Viewport          │                    │
-│                 │      or Group-First Gallery Grid      │ 🦅 American Kestrel │
-│ GROUPS       42 │      or Sightings Map & Insights      │ Falco sparverius   │
-│ ▸ [img] Burst 9 │                                       │                    │
-│ ▸ [img] Stack 14│           [ 100% · Fit ]              │ SONY A1 · 200-600G │
-│ ▸ [img] Pano  5 │───────────────────────────────────────│ 600mm f/5.6 1/2000 │
-│ ▸ [img] DSC01   │  [★1] [ 2 ] [ 3 ] [ 4 ]  ← Filmstrip  │ [Pick|None|Reject] │
-└─────────────────┴───────────────────────────────────────┴────────────────────┘
-```
-│ ▸ Mammals     5 │                                       │ Best: Frame #4 ★   │
-│ ▸ Insects     3 │                                       │ Sharpness: 92/100  │
-│                 ├───────────────────────────────────────┤                    │
-│ APPLE PHOTOS    │ [1] [2] [3] [★4] [5] [6] [7] [8] [9] │ EXIF               │
-│ ▸ Recent Import │  ──  ──  ──  ═══  ──  ──  ──  ──  ──  │ 400mm · f/5.6      │
-│ ▸ Wildlife Alb. │  ← Burst Filmstrip + Sharpness Bars   │ 1/2000s · ISO 800  │
-└─────────────────┴───────────────────────────────────────┴────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────┐
+│ ● ● ●  [Open]    [ Gallery | Loupe | Insights ]    [✨ Identify (~32s)] [⌘F Search] [I] │
+├──────────────────┬────────────────────────────────────────────────┬────────────────────┤
+│ APPLE PHOTOS     │                                                │ INFO INSPECTOR (I) │
+│ ▸ All Photos     │                                                │ (Collapsed default)│
+│ ▸ Favorites      │            120Hz Metal Viewport                │                    │
+│ ▸ RAW            │         or Group-First Gallery Grid            │ 🦅 American Kestrel │
+│                  │         or Sightings Map & Insights            │ Falco sparverius   │
+│ MEDIA GROUPS     │                                                │                    │
+│ ▸ Favorites   ♥  │               [ 100% · Fit ]                   │ SONY A1 · 200-600G │
+│ ▸ Rejected    ✕  │────────────────────────────────────────────────│ 600mm f/5.6 1/2000 │
+│                  │  [★1] [ 2 ] [ 3 ] [ 4 ]  ← Burst Filmstrip     │ [♥] [Pick|Reject]  │
+│ RECENT FOLDERS   │   ═══  ───   ───   ───     + Sharpness Bars    │ [Move to Trash]    │
+└──────────────────┴────────────────────────────────────────────────┴────────────────────┘
 ```
 
-### Column 1 — Source & Smart Groups Sidebar
-- **Source Switcher** in toolbar: Switch between open **Folders / Mounted SD Cards** and **Apple Photos Albums**.
-- **Smart Piles:** Auto-populated counts for *Bursts to Cull*, *Focus Stack Candidates*, *Panorama Candidates*, *Singles*, and *Picked / Ready to Send*.
-- **Wildlife Taxa:** Auto-grouped species tree (*American Kestrel (12)*, *Mule Deer (5)*, *Unidentified (2)*) using SF Symbols + clean badges.
+### Column 1 — Clean, Fixed-Size Library Sidebar (Zero Per-Photo or Taxonomic Wall Clutter)
+- **Apple Photos Albums:** Defaults to **`All Photos`** (full library, newest-first progressive background scoring) alongside user albums and smart collections. Clicking the active album or **`All Photos`** in `Insights` (`⌘3`) resets any active drill-down filter to show whole-library analytics.
+- **Media Groups:** Quick triage filters for **`Favorites`** (`♥`) and **`Rejected`** (`✕`).
+- **Recent Folders:** Mounted SD cards and local RAW shoot directories.
+- **Intentionally Excluded from Sidebar:** Individual photo/group rows and raw Latin taxonomic family walls (`-idae` / `-aceae`) are excluded from the sidebar so it stays compact and predictable at 100,000+ photo scale. Taxonomic exploration lives in **`⌘F` Toolbar Search** (`"bird"`, `"plant"`, `"owl"`, `"Falconidae"`) and **`Insights` (`⌘3`)** (`Species | Families` toggle).
+
+### Unified Top Window Toolbar — Wildlife Scan Progress Ring + `⌘F` Search
+- **`Identify Wildlife` Activity Item (`sparkles`):** Sits directly in the top window toolbar. Clicking starts an offline BioCLIP 2.5 Neural Engine scan across unscanned sightings and morphs in place into an intuitive activity capsule featuring a **circular determinate progress ring**, **live rolling time-remaining estimate (`~35s left` / `~1m 15s left`)**, and a click popover with a horizontal progress bar, item counter (`48 of 312 groups`), and 1-click **Stop**.
+- **Biological, Scene & Metadata Search (`⌘F`):** Native toolbar search field supporting natural biological kinds (`"bird"`, `"plant"`, `"animal"`, `"insect"`), vernacular wildlife groups (`"owl"`, `"raptor"`, `"duck"`, `"cactus"`), coarse Apple Vision scene tags (`"flower"`, `"mountain"`, `"sunset"`), EXIF optics (`"600mm"`, `"Sony"`), and triage state (`"favorite"`, `"picked"`), complete with live quick-filter suggestion chips.
 
 ### Column 2 — Metal-Backed Stage + Group Filmstrip
 Adapts cleanly to the active group type:

@@ -21,7 +21,7 @@ public struct KestrelRootView: View {
 
     public var body: some View {
         NavigationSplitView {
-            sidebar
+            KestrelSidebarView(state: state)
                 .navigationSplitViewColumnWidth(min: 225, ideal: 255, max: 320)
         } detail: {
             detailWorkspace
@@ -58,37 +58,26 @@ public struct KestrelRootView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                if state.workspaceMode == .loupe, let selected = state.selectedAsset {
-                    Button {
-                        state.toggleFavorite()
-                    } label: {
-                        Label(
-                            selected.isFavorite ? "Unfavorite" : "Favorite",
-                            systemImage: selected.isFavorite ? "heart.fill" : "heart"
-                        )
-                        .foregroundStyle(selected.isFavorite ? Color.pink : Color.primary)
-                    }
-                    .help(selected.isFavorite ? "Unfavorite Photo (.)" : "Favorite Photo (.)")
-
-                    Toggle(isOn: $state.showFocusPeaking) {
-                        Label("Focus Peaking", systemImage: "camera.metering.spot")
-                    }
-                    .help("Toggle Focus Peaking (F)")
-
-                    Button {
-                        state.toggleZoom100()
-                    } label: {
-                        Label(
-                            state.zoomScale > 1.05 ? "Fit View" : "Actual Size 1:1",
-                            systemImage: state.zoomScale > 1.05
-                                ? "arrow.down.right.and.arrow.up.left"
-                                : "plus.magnifyingglass"
-                        )
-                    }
-                    .help("Toggle Fit / Actual Size 1:1 (Space or Z)")
+                if state.workspaceMode == .loupe {
+                    LoupeToolbarItemsView(state: state)
                 }
 
                 if !state.assets.isEmpty {
+                    WildlifeToolbarStatusView(state: state)
+
+                    ToolbarSearchField(
+                        text: $state.searchQuery,
+                        isFocused: $state.isSearchFieldFocused,
+                        focusTrigger: state.searchFocusTrigger,
+                        placeholder: "Search birds, plants, species, lens…"
+                    ) {
+                        if state.workspaceMode == .loupe {
+                            state.isCompareModeActive = false
+                            state.workspaceMode = .gallery
+                        }
+                    }
+                    .frame(width: 215)
+
                     Button {
                         state.showExportPopover.toggle()
                     } label: {
@@ -125,24 +114,348 @@ public struct KestrelRootView: View {
     @ViewBuilder
     private var detailWorkspace: some View {
         if state.assets.isEmpty {
-            loupeColumn
+            KestrelLoupeColumnView(state: state)
         } else {
             switch state.workspaceMode {
             case .gallery:
                 GroupGalleryGridView(state: state)
             case .loupe:
-                loupeColumn
+                KestrelLoupeColumnView(state: state)
             case .insights:
                 ShootInsightsView(state: state)
             }
         }
     }
 
-    // MARK: - Scannable Apple Photos–Style Collapsible Sidebar
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
+            return false
+        }
+        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+            guard let data = item as? Data,
+                  let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
+                let folder = isDir.boolValue ? url : url.deletingLastPathComponent()
+                Task { @MainActor in
+                    state.openFolder(folder)
+                }
+            }
+        }
+        return true
+    }
+}
 
+// MARK: - Isolated Loupe Toolbar Controls (Prevents Root & Sidebar Re-Evaluation on Arrow Scrub)
+
+private struct LoupeToolbarItemsView: View {
+    @Bindable var state: KestrelAppState
+
+    var body: some View {
+        if let selected = state.selectedAsset {
+            HStack(spacing: 4) {
+                Button {
+                    state.toggleFavorite()
+                } label: {
+                    Label(
+                        selected.isFavorite ? "Unfavorite" : "Favorite",
+                        systemImage: selected.isFavorite ? "heart.fill" : "heart"
+                    )
+                    .foregroundStyle(selected.isFavorite ? Color.pink : Color.primary)
+                }
+                .labelStyle(.iconOnly)
+                .help(selected.isFavorite ? "Unfavorite Photo (.)" : "Favorite Photo (.)")
+
+                Toggle(isOn: $state.showFocusPeaking) {
+                    Label("Focus Peaking", systemImage: "camera.metering.spot")
+                }
+                .labelStyle(.iconOnly)
+                .help("Toggle Focus Peaking (F)")
+
+                Button {
+                    state.toggleZoom100()
+                } label: {
+                    Label(
+                        state.zoomScale > 1.05 ? "Fit View" : "Actual Size 1:1",
+                        systemImage: state.zoomScale > 1.05
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "plus.magnifyingglass"
+                    )
+                }
+                .labelStyle(.iconOnly)
+                .help("Toggle Fit / Actual Size 1:1 (Space or Z)")
+            }
+        }
+    }
+}
+
+// MARK: - Top-Toolbar Wildlife Identification Control (Circular Ring + Rolling ETA + Popover)
+
+private struct WildlifeToolbarStatusView: View {
+    @Bindable var state: KestrelAppState
+
+    var body: some View {
+        if state.isScanningWildlife {
+            HStack(spacing: 7) {
+                Button {
+                    state.showWildlifeProgressPopover.toggle()
+                } label: {
+                    HStack(spacing: 7) {
+                        progressRing
+                        Text(statusLabelText)
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Click to view wildlife identification progress details")
+                .accessibilityLabel("Wildlife identification progress: \(statusLabelText)")
+
+                Button {
+                    state.cancelWildlifeScan()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Stop wildlife identification")
+                .accessibilityLabel("Stop wildlife identification")
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(.quaternary.opacity(0.65), in: Capsule())
+            .popover(isPresented: $state.showWildlifeProgressPopover, arrowEdge: .bottom) {
+                wildlifeProgressPopoverContent
+            }
+        } else {
+            let unscanned = state.unscannedWildlifeGroupCount
+            Button {
+                if unscanned > 0 {
+                    state.scanUnscannedWildlife(automaticBackground: false)
+                } else {
+                    state.rescanAllWildlife()
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12, weight: .medium))
+                    Text("Identify")
+                        .font(.subheadline.weight(.medium))
+                }
+                .padding(.horizontal, 4)
+            }
+            .help(
+                unscanned > 0
+                    ? "Identify wildlife across \(unscanned) unscanned \(unscanned == 1 ? "group" : "groups") (⌥⇧⌘I)"
+                    : "Re-identify wildlife across groups in view"
+            )
+            .accessibilityLabel("Identify Wildlife")
+        }
+    }
+
+    @ViewBuilder
+    private var progressRing: some View {
+        if state.wildlifeScanCompletedCount == 0 {
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 16, height: 16)
+        } else {
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.18), lineWidth: 2.2)
+                Circle()
+                    .trim(from: 0, to: max(0.04, state.wildlifeScanProgressFraction))
+                    .stroke(
+                        Color.accentColor,
+                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 16, height: 16)
+        }
+    }
+
+    private var statusLabelText: String {
+        if state.wildlifeScanCompletedCount == 0 {
+            return "Starting ANE…"
+        }
+        let counts = "\(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
+        if let eta = state.formattedWildlifeScanETA {
+            return "\(counts) · \(eta)"
+        }
+        return counts
+    }
+
+    private var wildlifeProgressPopoverContent: some View {
+        let sightings = state.wildlifeScanSightingsFoundCount
+        let sightingNoun = sightings == 1 ? "sighting" : "sightings"
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Wildlife Identification", systemImage: "sparkles")
+                    .font(.headline)
+                Spacer()
+                Text("\(Int((state.wildlifeScanProgressFraction * 100).rounded()))%")
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+
+            ProgressView(value: state.wildlifeScanProgressFraction)
+                .progressViewStyle(.linear)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(state.wildlifeScanCompletedCount) of \(state.wildlifeScanTotalCount) groups analyzed · \(sightings) \(sightingNoun) found")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.primary)
+
+                Text("Estimated time remaining: \(state.formattedWildlifeScanETA ?? "Calculating…")")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button("Stop") {
+                    state.cancelWildlifeScan()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .frame(width: 310)
+    }
+}
+
+// MARK: - Native AppKit NSSearchField Bridge (`⌘F`, Zero `@State` Macros)
+
+private struct ToolbarSearchField: NSViewRepresentable {
+    @Binding var text: String
+    @Binding var isFocused: Bool
+    var focusTrigger: UInt64
+    var placeholder: String
+    var onActiveQueryTyped: (() -> Void)?
+
+    @MainActor
+    final class Coordinator: NSObject, NSSearchFieldDelegate {
+        var parent: ToolbarSearchField
+        var lastFocusTrigger: UInt64
+        var isUpdatingFromSwiftUI: Bool = false
+
+        init(parent: ToolbarSearchField) {
+            self.parent = parent
+            self.lastFocusTrigger = parent.focusTrigger
+        }
+
+        @objc func searchFieldAction(_ sender: NSSearchField) {
+            guard !isUpdatingFromSwiftUI else { return }
+            let updated = sender.stringValue
+            if parent.text != updated {
+                parent.text = updated
+            }
+            if !updated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                parent.onActiveQueryTyped?()
+            }
+        }
+
+        func controlTextDidBeginEditing(_ obj: Notification) {
+            if !parent.isFocused {
+                parent.isFocused = true
+            }
+        }
+
+        func controlTextDidEndEditing(_ obj: Notification) {
+            if parent.isFocused {
+                parent.isFocused = false
+            }
+        }
+
+        func controlTextDidChange(_ obj: Notification) {
+            guard let field = obj.object as? NSSearchField, !isUpdatingFromSwiftUI else { return }
+            let updated = field.stringValue
+            if parent.text != updated {
+                parent.text = updated
+            }
+            if !updated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                parent.onActiveQueryTyped?()
+            }
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+                control.window?.makeFirstResponder(nil)
+                return true
+            }
+            if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+                if !control.stringValue.isEmpty {
+                    control.stringValue = ""
+                    parent.text = ""
+                    return true
+                }
+                control.window?.makeFirstResponder(nil)
+                return true
+            }
+            return false
+        }
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> NSSearchField {
+        let field = NSSearchField(frame: .zero)
+        field.placeholderString = placeholder
+        field.stringValue = text
+        field.delegate = context.coordinator
+        field.target = context.coordinator
+        field.action = #selector(Coordinator.searchFieldAction(_:))
+        field.sendsSearchStringImmediately = true
+        field.sendsWholeSearchString = false
+        field.controlSize = .regular
+        field.setAccessibilityLabel("Search photos")
+        return field
+    }
+
+    func updateNSView(_ nsView: NSSearchField, context: Context) {
+        context.coordinator.parent = self
+        if nsView.placeholderString != placeholder {
+            nsView.placeholderString = placeholder
+        }
+        if nsView.stringValue != text {
+            context.coordinator.isUpdatingFromSwiftUI = true
+            nsView.stringValue = text
+            context.coordinator.isUpdatingFromSwiftUI = false
+        }
+        if context.coordinator.lastFocusTrigger != focusTrigger {
+            context.coordinator.lastFocusTrigger = focusTrigger
+            if let window = nsView.window {
+                window.makeFirstResponder(nsView)
+                nsView.selectText(nil)
+            } else {
+                DispatchQueue.main.async { [weak nsView] in
+                    guard let nsView, let window = nsView.window else { return }
+                    window.makeFirstResponder(nsView)
+                    nsView.selectText(nil)
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Clean Apple Photos–Style Collapsible Sidebar (Isolated from Arrow-Key Scrubbing)
+
+private struct KestrelSidebarView: View {
     private static let sidebarSmartFilters: [GroupFilter] = [
         .all, .favorites, .picked, .bursts, .focusStacks, .panoramas, .rejected
     ]
+
+    @Bindable var state: KestrelAppState
 
     private func shouldShowSidebarMediaGroupRow(_ filter: GroupFilter, count: Int) -> Bool {
         if state.groupFilter == filter {
@@ -156,7 +469,7 @@ public struct KestrelRootView: View {
         }
     }
 
-    private var sidebar: some View {
+    var body: some View {
         List {
             Section(isExpanded: $state.isPhotosSectionExpanded) {
                 if state.photosAccess.canRead {
@@ -292,133 +605,18 @@ public struct KestrelRootView: View {
                         }
                     }
                 }
-
-                Section("Wildlife") {
-                    let familyList = state.discoveredFamilyLabels
-                    let speciesList = state.discoveredSpeciesLabels
-                    let unscannedCount = state.unscannedWildlifeGroupCount
-
-                    // Full-row clickable scan control inside the Section body (never inside Section header,
-                    // where macOS NSOutlineView sidebar group headers swallow mouse clicks).
-                    if state.isScanningWildlife {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(
-                                state.wildlifeScanCompletedCount == 0
-                                    ? "Preparing Neural Engine…"
-                                    : "Scanning \(state.wildlifeScanCompletedCount) / \(state.wildlifeScanTotalCount)"
-                            )
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button("Stop") {
-                                state.cancelWildlifeScan()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .accessibilityLabel("Stop wildlife scan")
-                        }
-                        .padding(.vertical, 2)
-                    } else if unscannedCount > 0 {
-                        Button {
-                            state.scanUnscannedWildlife(automaticBackground: false)
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: "sparkles")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(Color.accentColor)
-                                Text("Scan Wildlife")
-                                    .fontWeight(.medium)
-                                Spacer()
-                                Text("\(unscannedCount)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Identify wildlife species and families across \(unscannedCount) unscanned groups (⌥⇧⌘I)")
-                        .accessibilityLabel("Scan wildlife in view")
-                    } else {
-                        Button {
-                            state.rescanAllWildlife()
-                        } label: {
-                            HStack(spacing: 7) {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                Text(familyList.isEmpty && speciesList.isEmpty ? "Scan Wildlife Again" : "Re-scan Wildlife")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Re-run wildlife species and family identification on groups in view")
-                        .accessibilityLabel("Re-scan wildlife in view")
-                    }
-
-                    ForEach(familyList, id: \.self) { family in
-                        let isSelected = state.speciesFamilyFilterLabel == family
-                        Button {
-                            state.speciesFamilyFilterLabel = isSelected ? nil : family
-                        } label: {
-                            HStack(spacing: 6) {
-                                Label(family, systemImage: "pawprint")
-                                    .fontWeight(isSelected ? .semibold : .regular)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text("Family")
-                                    .font(.system(size: 10, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(.quaternary.opacity(0.6), in: Capsule())
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
-                    }
-
-                    ForEach(speciesList, id: \.self) { species in
-                        let isSelected = state.speciesFilterLabel == species
-                        Button {
-                            state.speciesFilterLabel = isSelected ? nil : species
-                        } label: {
-                            HStack {
-                                Label(species, systemImage: "bird")
-                                    .fontWeight(isSelected ? .semibold : .regular)
-                                    .lineLimit(1)
-                                Spacer()
-                                if isSelected {
-                                    Image(systemName: "checkmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
-                    }
-                }
             }
         }
         .listStyle(.sidebar)
     }
+}
 
-    // MARK: - Loupe Canvas, Contextual Workflow HUDs & Floating Pill
+// MARK: - Isolated Loupe Canvas, Contextual Workflow HUDs & Filmstrip
 
-    private var loupeColumn: some View {
+private struct KestrelLoupeColumnView: View {
+    @Bindable var state: KestrelAppState
+
+    var body: some View {
         VStack(spacing: 0) {
             ZStack {
                 Color(red: 0.118, green: 0.118, blue: 0.125)
@@ -482,25 +680,6 @@ public struct KestrelRootView: View {
 
                         if let error = state.errorMessage {
                             errorCapsule(error)
-                        } else if state.isScanningWildlife {
-                            HStack(spacing: 7) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text(
-                                    state.wildlifeScanCompletedCount == 0
-                                        ? "Preparing Neural Engine…"
-                                        : "Identifying Wildlife · \(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
-                                )
-                                .font(.caption.monospacedDigit().weight(.medium))
-                                Button("Stop") {
-                                    state.cancelWildlifeScan()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
                         } else if let hud = state.transientHUDMessage {
                             Text(hud)
                                 .font(.caption.weight(.medium))
@@ -593,24 +772,6 @@ public struct KestrelRootView: View {
         guard let asset = state.selectedAsset else { return "Empty photo canvas" }
         let format = asset.metadata.isRAW ? "Camera RAW" : "Image"
         return "\(asset.filename), \(format), flag: \(asset.pickState.rawValue)"
-    }
-
-    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
-        guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
-            return false
-        }
-        provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-            guard let data = item as? Data,
-                  let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
-                let folder = isDir.boolValue ? url : url.deletingLastPathComponent()
-                Task { @MainActor in
-                    state.openFolder(folder)
-                }
-            }
-        }
-        return true
     }
 }
 

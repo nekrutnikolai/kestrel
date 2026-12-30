@@ -1,6 +1,7 @@
 import AppKit
 import Metal
 import MetalKit
+import QuartzCore
 import SwiftUI
 import simd
 
@@ -70,10 +71,12 @@ public struct MetalImageViewport: NSViewRepresentable {
         let view = InteractiveMTKView(frame: .zero, device: metalContext.device)
         view.colorPixelFormat = .rgba16Float
         view.colorspace = metalContext.displayP3ColorSpace
+        view.framebufferOnly = true
         view.clearColor = MTLClearColor(red: 0.118, green: 0.118, blue: 0.125, alpha: 1.0)
         view.enableSetNeedsDisplay = true
         view.isPaused = true
         view.preferredFramesPerSecond = 120
+        (view.layer as? CAMetalLayer)?.presentsWithTransaction = false
         view.delegate = context.coordinator
         view.coordinator = context.coordinator
         view.setAccessibilityRole(.image)

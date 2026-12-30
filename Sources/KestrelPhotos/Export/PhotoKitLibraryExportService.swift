@@ -500,7 +500,7 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
         if status == .notDetermined {
             status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         }
-        guard status == .authorized else {
+        guard status == .authorized || status == .limited else {
             throw LibraryExportError.unauthorized(currentStatusDescription: describeAuthorizationStatus(status))
         }
     }

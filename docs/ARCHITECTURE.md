@@ -61,23 +61,21 @@ flowchart TD
 
 ---
 
-## 2. Two-Tier RAW Pipeline
+## 2. Three-Tier RAW & Apple Photos Edit Pipeline
 
-Camera RAW files (`.CR3`, `.ARW`, `.NEF`, `.RAF`, `.ORF`, `.RW2`, `.DNG`) are 25–100 MB each. Decoding every frame in full 16-bit linear space during initial browsing destroys responsiveness. Kestrel splits RAW handling into two tiers:
+Camera RAW files (`.CR3`, `.ARW`, `.NEF`, `.RAF`, `.ORF`, `.RW2`, `.DNG`) are 25–100 MB each. Decoding every frame in full 16-bit linear space during rapid arrow-key browsing destroys responsiveness. Kestrel splits RAW and PhotoKit rendering into three coordinated tiers across **two dedicated `MTLCommandQueue`s** (`commandQueue` for 120 Hz `MTKView` presentation and `decodeCommandQueue` for background GPU uploads/demosaics):
 
-### Tier 1 — Instant Triage (<10 ms/photo)
-- **Embedded Preview Extraction:** Nearly all camera RAW files embed a camera-rendered JPEG preview (often full-res or half-res) readable via `CGImageSourceCreateThumbnailAtIndex` (`ImageIO`) without running demosaicing.
-- **Metadata Extraction:** Read `DateTimeOriginal`, `SubSecTimeOriginal`, `FocalLength`, `ExposureTime`, `FNumber`, `ISOSpeedRatings`, `ExposureBiasValue`, `GPS`, orientation, and camera/lens identifiers via `CGImageSourceCopyPropertiesAtIndex` (supplemented by targeted MakerNote parsing for focus distance / drive mode where available).
-- **Use Cases:** Instant folder scan, thumbnail filmstrips, ANE perceptual embeddings, initial group clustering, and rapid full-screen scrubbing.
+### Tier 1 — Synchronous Cache & Thumbnail Triage (`< 2 ms`)
+- **Zero-Flash Synchronous Texture Swap:** On every `←` / `→` step, `KestrelAppState` queries `ImageRenderService.cachedFrame` synchronously on `@MainActor`. When the neighbor texture is already in `TextureCache` (via `±3` directional GPU prefetch), `activeFrame` swaps in the *same* runloop tick—never clearing to `nil` and never running transition animations.
+- **Metadata & Sliding Preheat:** `CGImageSourceCopyPropertiesAtIndex` extracts EXIF/GPS/MakerNotes locally, while `PhotosLibraryService` drives `PHCachingImageManager` over a `±12`-asset sliding window (`1600 × 1600`, `.aspectFit`, exact option parity) backed by an `O(1)` `[String: PHAsset]` lookup cache.
 
-### Tier 2 — Precision GPU Decode (On Demand)
-- **16-Bit Linear Decode:** Decode directly on the GPU via `CoreImage`'s `CIRAWFilter` into an `rgba16Float` `MTLTexture` (preserving full highlight/shadow headroom and Display P3 / wide-gamut color).
-- **Use Cases:**
-  - 100% pixel-peeping loupe & synced burst comparison
-  - Focus stacking input textures (eliminates 8-bit banding and preserves highlight transitions)
-  - Panorama stitching input textures (enables clean exposure gain equalization before tone mapping)
-  - Final master export (16-bit TIFF, lossless/compressed DNG, 10-bit HEIF, or JPEG) with full EXIF/IPTC/GPS metadata carried forward from the reference RAW.
-- **Extensibility:** Wrap decoding behind a `RAWDecoder` protocol. Default to Apple's native `CIRAWFilter` (hardware-accelerated, zero C++ dependency footprint), leaving a clean seam to add an optional `LibRaw` backend later if an exotic/brand-new camera RAW format isn't yet supported by macOS.
+### Tier 1.5 — Unified-Memory Fast Scrub Texture (`< 8 ms`)
+- **Zero-Copy `.bgra8Unorm` GPU Upload:** On a cache miss during rapid Loupe scrubbing, Kestrel extracts the embedded camera preview (`CGImageSourceCreateThumbnailAtIndex` at `1600–2048 px`) or preheated PhotoKit image off the main actor, renders into page-aligned Unified Memory (`storageModeShared`), and hands an `MTLTexture` (`makeTexture(descriptor:offset:bytesPerRow:)`) straight to the viewport without waiting for a 45 MP Bayer demosaic or 9-level mipmap generation.
+- **Apple Photos User Edit Transfer (`PHAssetResourceType.fullSizePhoto`):** When browsing an Apple Photos asset that the user cropped, straightened, or color-graded in Apple Photos (`preferRenderedEdits: true`), Kestrel automatically loads the rendered `.fullSizePhoto` resource (`PHImageRequestOptionsVersion.current`), preserving the user's edits 1:1 with zero `120 ms` revert-to-unadjusted-RAW pop and 4–6× faster decode.
+
+### Tier 2 — Settle-Debounced Precision 16-Bit GPU Decode (`120 ms` Settle)
+- **Key-Repeat Debounce & Cancellable Gate:** While holding `←` / `→` (`NSEvent.isARepeat`) or browsing in `.gallery` mode, Tier 2 demosaicing is completely suppressed. Once navigation settles on an unedited RAW in `Loupe` or `2-Up Compare` for `120 ms`, `AppleRAWDecoder` runs `CIRAWFilter` on `decodeCommandQueue` (guarded by a max-2 cancellable `DemosaicConcurrencyGate`) into a Display P3 `rgba16Float` `MTLTexture` with 9 GPU mipmap levels.
+- **Unadjusted Linear RAWs for Computational Merges:** Focus Stacking and Panorama Stitching explicitly request `preferRenderedEdits: false` so multi-frame alignment, Laplacian pyramid fusion, and photometric gain equalization always operate on uncropped, unadjusted camera RAW sensor data.
 
 ---
 
@@ -133,11 +131,10 @@ Within each temporal episode, compute on Tier 1 previews:
 
 | Group Type | Primary Signals | Resulting UI Action |
 | --- | --- | --- |
-| **Focus Bracket** | High overlap (`> 92%`), tiny translation (`< 3%`), identical focal length, **and** shifting sharpness peaks across tiles (or monotonic MakerNote focus-distance step) | 1-click **Merge Focus Stack** |
+| **Focus Bracket** | **Burst-by-default safeguard:** Requires `≥ 3` frames, locked tripod/macro framing (`< 1.5%` translation, `> 92%` overlap), identical focal length, **and** strict bidirectional sharpness inversion (`≥ 2.4×` tile Laplacian gain/loss across `≥ 16%` gaining & `≥ 16%` losing tiles on every consecutive pair, `≥ 26%` modulated tiles)—preventing sharp handheld wildlife bursts from ever false-triggering as focus stacks | 1-click **Merge Focus Stack** |
 | **Panorama Sweep** | Consistent focal length & orientation, monotonic translation vector along an axis (or 2D grid), `20%–75%` overlap between consecutive frames | 1-click **Stitch Panorama** |
-| **Burst / Sequence** | Short cadence (e.g., `< 2.5 s` avg gap), low perceptual distance $d < \tau_{\text{burst}}$, moving subject or slight reframing | **Pick Best** triage + auto-rank |
-| **Similar Scene / Retakes** | Longer gap (`2.5–30 s`), moderate perceptual similarity $d < \tau_{\text{scene}}$ | Grouped stack (expandable) |
-| **Single** | None of the above | Standalone item |
+| **Burst / Sequence (Default)** | Default classification for multi-frame temporal sequences (`< 2.5 s` cadence or perceptual distance $d < \tau_{\text{burst}}$) unless strict Focus Bracket or Panorama geometry is proven | **Pick Best** triage + auto-rank |
+| **Single** | Standalone capture outside temporal/visual clusters | Standalone item |
 
 Users can always override any auto-group (`Split Group`, `Merge Selected`, or `Change Group Type` between Burst / Focus Stack / Panorama).
 

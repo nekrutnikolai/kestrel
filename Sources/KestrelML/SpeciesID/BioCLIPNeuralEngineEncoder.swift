@@ -112,12 +112,32 @@ public enum MLMultiArrayStrideUtility {
                 }
             }
         case .float16:
-            let dst = array.dataPointer.assumingMemoryBound(to: Float16.self)
             if isContiguous {
-                for flatIndex in 0..<elementCount {
-                    dst[flatIndex] = Float16(source[flatIndex])
+                let rawDst = array.dataPointer
+                let convError: vImage_Error = source.withUnsafeBytes { srcRaw in
+                    guard let srcBase = srcRaw.baseAddress else { return kvImageNullPointerArgument }
+                    var srcBuffer = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: srcBase),
+                        height: 1,
+                        width: vImagePixelCount(elementCount),
+                        rowBytes: elementCount * MemoryLayout<Float>.stride
+                    )
+                    var dstBuffer = vImage_Buffer(
+                        data: rawDst,
+                        height: 1,
+                        width: vImagePixelCount(elementCount),
+                        rowBytes: elementCount * MemoryLayout<Float16>.stride
+                    )
+                    return vImageConvert_PlanarFtoPlanar16F(&srcBuffer, &dstBuffer, 0)
+                }
+                if convError != kvImageNoError {
+                    let dst = rawDst.assumingMemoryBound(to: Float16.self)
+                    for flatIndex in 0..<elementCount {
+                        dst[flatIndex] = Float16(source[flatIndex])
+                    }
                 }
             } else {
+                let dst = array.dataPointer.assumingMemoryBound(to: Float16.self)
                 var coords = [Int](repeating: 0, count: rank)
                 for flatIndex in 0..<elementCount {
                     var offset = 0
@@ -176,12 +196,32 @@ public enum MLMultiArrayStrideUtility {
                 }
             }
         case .float16:
-            let src = array.dataPointer.assumingMemoryBound(to: Float16.self)
             if isContiguous {
-                for flatIndex in 0..<elementCount {
-                    result[flatIndex] = Float(src[flatIndex])
+                let rawSrc = array.dataPointer
+                let convError: vImage_Error = result.withUnsafeMutableBytes { dstRaw in
+                    guard let dstBase = dstRaw.baseAddress else { return kvImageNullPointerArgument }
+                    var srcBuffer = vImage_Buffer(
+                        data: rawSrc,
+                        height: 1,
+                        width: vImagePixelCount(elementCount),
+                        rowBytes: elementCount * MemoryLayout<Float16>.stride
+                    )
+                    var dstBuffer = vImage_Buffer(
+                        data: dstBase,
+                        height: 1,
+                        width: vImagePixelCount(elementCount),
+                        rowBytes: elementCount * MemoryLayout<Float>.stride
+                    )
+                    return vImageConvert_Planar16FtoPlanarF(&srcBuffer, &dstBuffer, 0)
+                }
+                if convError != kvImageNoError {
+                    let src = rawSrc.assumingMemoryBound(to: Float16.self)
+                    for flatIndex in 0..<elementCount {
+                        result[flatIndex] = Float(src[flatIndex])
+                    }
                 }
             } else {
+                let src = array.dataPointer.assumingMemoryBound(to: Float16.self)
                 var coords = [Int](repeating: 0, count: rank)
                 for flatIndex in 0..<elementCount {
                     var offset = 0
@@ -277,6 +317,7 @@ public actor BioCLIPNeuralEngineEncoder {
     private let parts: [MLModel]
     private let inputFeatureNames: [String]
     private let outputFeatureNames: [String]
+    private var cachedInputArray: MLMultiArray?
 
     private init(
         modelDirectoryURL: URL,
@@ -466,16 +507,22 @@ public actor BioCLIPNeuralEngineEncoder {
             )
         }
 
-        let inputShape: [NSNumber] = [1, 3, NSNumber(value: Self.inputDimension), NSNumber(value: Self.inputDimension)]
         let firstInputDesc = parts[0].modelDescription.inputDescriptionsByName[inputFeatureNames[0]]
         let inputDataType = firstInputDesc?.multiArrayConstraint?.dataType ?? .float32
         let resolvedInputType: MLMultiArrayDataType = (inputDataType == .float16) ? .float16 : .float32
 
         let initialArray: MLMultiArray
-        do {
-            initialArray = try MLMultiArray(shape: inputShape, dataType: resolvedInputType)
-        } catch {
-            throw SpeciesIDError.invalidEmbeddingOutput("Failed to allocate input MLMultiArray: \(error.localizedDescription)")
+        if let existing = cachedInputArray, existing.dataType == resolvedInputType {
+            initialArray = existing
+        } else {
+            let inputShape: [NSNumber] = [1, 3, NSNumber(value: Self.inputDimension), NSNumber(value: Self.inputDimension)]
+            do {
+                let created = try MLMultiArray(shape: inputShape, dataType: resolvedInputType)
+                cachedInputArray = created
+                initialArray = created
+            } catch {
+                throw SpeciesIDError.invalidEmbeddingOutput("Failed to allocate input MLMultiArray: \(error.localizedDescription)")
+            }
         }
 
         try MLMultiArrayStrideUtility.copyContiguousFloats(normalizedNCHW, into: initialArray)

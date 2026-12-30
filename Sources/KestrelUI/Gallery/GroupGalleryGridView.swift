@@ -78,11 +78,16 @@ public struct GroupGalleryGridView: View {
 
     public var body: some View {
         let visibleGroups = state.filteredGroups
+        let trimmedSearch = state.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
 
         ZStack(alignment: .bottomTrailing) {
             Self.surfaceColor
 
             VStack(spacing: 0) {
+                if !trimmedSearch.isEmpty {
+                    searchFilterBar(query: trimmedSearch, matchCount: visibleGroups.count)
+                }
+
                 if let drilldown = state.insightsDrilldownFilter {
                     drilldownFilterBar(drilldown, matchCount: visibleGroups.count)
                 }
@@ -92,43 +97,16 @@ public struct GroupGalleryGridView: View {
                 } else if state.groups.isEmpty {
                     emptyShootPlaceholder
                 } else if visibleGroups.isEmpty {
-                    emptyFilteredPlaceholder
+                    emptyFilteredPlaceholder(trimmedSearch: trimmedSearch)
                 } else {
                     galleryScrollGrid(groups: visibleGroups)
                 }
             }
 
             if !visibleGroups.isEmpty {
-                HStack(spacing: 10) {
-                    if state.isScanningWildlife {
-                        HStack(spacing: 7) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(
-                                state.wildlifeScanCompletedCount == 0
-                                    ? "Preparing Neural Engine…"
-                                    : "Identifying Wildlife · \(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
-                            )
-                            .font(.caption.monospacedDigit().weight(.medium))
-                            Button("Stop") {
-                                state.cancelWildlifeScan()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                        )
-                    }
-
-                    floatingDensityHUD
-                }
-                .padding(.trailing, 16)
-                .padding(.bottom, 16)
+                floatingDensityHUD
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 16)
             }
         }
         .environment(\.colorScheme, .dark)
@@ -138,7 +116,74 @@ public struct GroupGalleryGridView: View {
         .accessibilityLabel("Group Gallery Grid")
     }
 
-    // MARK: - Active Drill-Down Chip Bar
+    // MARK: - Active Search & Drill-Down Filter Bars
+
+    private func searchFilterBar(query: String, matchCount: Int) -> some View {
+        let unscanned = state.unscannedWildlifeGroupCount
+        let suggestWildlifeScan = PhotoSearchEngine.isBiologicalQuery(query)
+            && unscanned > 0
+            && !state.isScanningWildlife
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+
+                Text("Search: \"\(query)\" · \(matchCount) \(matchCount == 1 ? "Match" : "Matches")")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                Button {
+                    state.searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search query")
+                .accessibilityLabel("Clear search \(query)")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+            )
+
+            if suggestWildlifeScan {
+                Button {
+                    state.scanUnscannedWildlife(automaticBackground: false)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "sparkles")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
+                        Text("Identify \(unscanned) Unscanned \(unscanned == 1 ? "Group" : "Groups")")
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 0.85)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Run BioCLIP wildlife identification across remaining unscanned groups")
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 12)
+        .padding(.bottom, 4)
+    }
 
     private func drilldownFilterBar(_ filter: InsightsDrilldownFilter, matchCount: Int) -> some View {
         HStack(spacing: 8) {
@@ -206,7 +251,6 @@ public struct GroupGalleryGridView: View {
                             interaction: interaction,
                             group: group,
                             memberAssets: members,
-                            isSelected: state.selectedGroupID == group.id,
                             hasMergedMaster: hasMergedMaster,
                             isSquareAspect: state.gallerySquareAspect
                         )
@@ -224,21 +268,14 @@ public struct GroupGalleryGridView: View {
                         }
                 )
             }
-            .background(
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        state.selectedGroupID = nil
-                    }
-            )
-            .onChange(of: state.selectedGroupID) { _, newGroupID in
-                if let newGroupID {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    tx.animation = nil
-                    withTransaction(tx) {
-                        proxy.scrollTo(newGroupID)
-                    }
+            .background {
+                ZStack {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            state.selectedGroupID = nil
+                        }
+                    GallerySelectionScrollObserver(state: state, proxy: proxy)
                 }
             }
             .onAppear {
@@ -350,20 +387,99 @@ public struct GroupGalleryGridView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var emptyFilteredPlaceholder: some View {
-        ContentUnavailableView {
-            Label("No Matching Groups", systemImage: "line.3.horizontal.decrease.circle")
+    private func emptyFilteredPlaceholder(trimmedSearch: String) -> some View {
+        let unscanned = state.unscannedWildlifeGroupCount
+        let suggestWildlifeScan = !trimmedSearch.isEmpty
+            && PhotoSearchEngine.isBiologicalQuery(trimmedSearch)
+            && unscanned > 0
+            && !state.isScanningWildlife
+        let chips = state.searchSuggestionChips
+
+        return ContentUnavailableView {
+            Label(
+                trimmedSearch.isEmpty ? "No Matching Groups" : "No Matching Photos",
+                systemImage: trimmedSearch.isEmpty ? "line.3.horizontal.decrease.circle" : "magnifyingglass"
+            )
         } description: {
-            Text("No photo groups match the active filter.")
+            if !trimmedSearch.isEmpty {
+                Text(
+                    suggestWildlifeScan
+                        ? "No identified groups match \"\(trimmedSearch)\" yet. \(unscanned) \(unscanned == 1 ? "group has" : "groups have") not been scanned for wildlife species."
+                        : "No photo groups match \"\(trimmedSearch)\"."
+                )
+            } else {
+                Text("No photo groups match the active filter.")
+            }
         } actions: {
-            HStack(spacing: 10) {
-                Button("Clear All Filters") {
-                    state.clearAllFilters()
+            VStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Button("Clear All Filters") {
+                        state.clearAllFilters()
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    if suggestWildlifeScan {
+                        Button("Identify \(unscanned) Unscanned \(unscanned == 1 ? "Group" : "Groups")") {
+                            state.scanUnscannedWildlife(automaticBackground: false)
+                        }
+                        .buttonStyle(.bordered)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
+
+                if !chips.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(chips.prefix(5)) { chip in
+                            Button {
+                                state.searchQuery = chip.query
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: chip.systemImage)
+                                        .font(.caption2)
+                                    Text(chip.title)
+                                        .font(.caption.weight(.medium))
+                                    Text("\(chip.matchCount)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.white.opacity(0.07), in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Zero-size helper isolating `state.selectedGroupID` observation so arrow-key selection changes
+/// scroll the active tile into view without re-evaluating `GroupGalleryGridView.body` or diffing `ForEach(groups)`.
+private struct GallerySelectionScrollObserver: View {
+    let state: KestrelAppState
+    let proxy: ScrollViewProxy
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: state.selectedGroupID) { _, newGroupID in
+                if let newGroupID {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    tx.animation = nil
+                    withTransaction(tx) {
+                        proxy.scrollTo(newGroupID)
+                    }
+                }
+            }
     }
 }
 
@@ -374,11 +490,11 @@ private struct GroupGalleryTile: View {
     let interaction: GalleryInteractionModel
     let group: PhotoGroup
     let memberAssets: [PhotoAsset]
-    let isSelected: Bool
     let hasMergedMaster: Bool
     let isSquareAspect: Bool
 
     var body: some View {
+        let isSelected = (state.selectedGroupID == group.id)
         let isMultiFrame = group.count > 1
         let isHovered = interaction.hoveredGroupID == group.id
         let primaryAsset = resolvedPrimaryAsset
@@ -402,6 +518,7 @@ private struct GroupGalleryTile: View {
                             tileCardSurface(
                                 size: geo.size,
                                 thumbnail: displayedThumbnail,
+                                isSelected: isSelected,
                                 isMultiFrame: isMultiFrame,
                                 isHovered: isHovered,
                                 hasPickedKeeper: hasPickedKeeper,
@@ -508,6 +625,7 @@ private struct GroupGalleryTile: View {
     private func tileCardSurface(
         size: CGSize,
         thumbnail: CGImage?,
+        isSelected: Bool,
         isMultiFrame: Bool,
         isHovered: Bool,
         hasPickedKeeper: Bool,
@@ -586,7 +704,7 @@ private struct GroupGalleryTile: View {
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(borderColor(isHovered: isHovered), lineWidth: isSelected ? 2.5 : 1.0)
+                .strokeBorder(borderColor(isSelected: isSelected, isHovered: isHovered), lineWidth: isSelected ? 2.5 : 1.0)
         )
         .shadow(color: .black.opacity(isSelected ? 0.40 : 0.22), radius: isSelected ? 8 : 4, y: 2)
     }
@@ -681,7 +799,7 @@ private struct GroupGalleryTile: View {
         }
     }
 
-    private func borderColor(isHovered: Bool) -> Color {
+    private func borderColor(isSelected: Bool, isHovered: Bool) -> Color {
         if isSelected {
             return .accentColor
         }
