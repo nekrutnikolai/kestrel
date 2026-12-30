@@ -3,13 +3,29 @@ import Foundation
 import Metal
 import simd
 
-public struct ViewportUniforms: Sendable {
+/// Uniform buffer payload shared between `MetalImageViewport` and `ViewportShaders`.
+///
+/// Note: The binary layout of this struct must match `struct ViewportUniforms` in
+/// `ViewportShaders.swift` (`32` bytes total: `float2` at offset 0, `float2` at 8,
+/// `float` at 16, `float` at 20, `float2` at 24). Verified in `KestrelVerify`.
+public struct ViewportUniforms: Sendable, Equatable {
+    /// Expected C/MSL stride in bytes for `ViewportUniforms`.
+    public static let expectedMetalStride: Int = 32
+
     public var scale: SIMD2<Float>
     public var pan: SIMD2<Float>
     public var exposureEV: Float
     public var focusPeaking: Float
     public var texelSize: SIMD2<Float>
 
+    /// Creates a viewport uniform block.
+    ///
+    /// Args:
+    ///   scale: Combined aspect-fit and zoom scale factor in NDC coordinates.
+    ///   pan: Translation offset in NDC coordinates (`[-maxPan, +maxPan]`).
+    ///   exposureEV: Linear exposure adjustment in EV stops.
+    ///   focusPeaking: Focus-peaking overlay intensity (`0` disables peaking).
+    ///   texelSize: Reciprocal texture resolution `(1 / width, 1 / height)`.
     public init(
         scale: SIMD2<Float> = SIMD2<Float>(1, 1),
         pan: SIMD2<Float> = SIMD2<Float>(0, 0),
@@ -25,7 +41,8 @@ public struct ViewportUniforms: Sendable {
     }
 }
 
-public enum MetalContextError: Error, LocalizedError {
+/// Errors thrown when initializing the Apple Silicon Metal rendering and Core Image context.
+public enum MetalContextError: Error, LocalizedError, Sendable {
     case noMetalDevice
     case commandQueueCreationFailed
     case shaderCompilationFailed(String)
@@ -41,7 +58,7 @@ public enum MetalContextError: Error, LocalizedError {
     }
 }
 
-/// Shared Apple Silicon Metal + CoreImage Display P3 compute & rendering context.
+/// Shared Apple Silicon Metal and Display P3 Core Image compute/rendering context.
 public final class MetalContext: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
@@ -50,6 +67,9 @@ public final class MetalContext: @unchecked Sendable {
     public let viewportPipeline: MTLRenderPipelineState
 
     /// Initializes the shared Metal device, command queue, Display P3 `CIContext`, and viewport pipeline.
+    ///
+    /// Note: Call off `@MainActor` (e.g., via `MetalContext.createAsync()`) during app launch
+    /// so `MTLCompilerService` shader compilation never stalls first window paint.
     ///
     /// Args:
     ///   pixelFormat: Color attachment pixel format for the viewport render pipeline (default `.rgba16Float`).
@@ -102,5 +122,21 @@ public final class MetalContext: @unchecked Sendable {
         self.ciContext = ciContext
         self.displayP3ColorSpace = p3
         self.viewportPipeline = pipeline
+    }
+
+    /// Asynchronously initializes `MetalContext` on a background detached task so main-thread launch stays `< 100 ms`.
+    ///
+    /// Args:
+    ///   pixelFormat: Color attachment pixel format for the viewport render pipeline (default `.rgba16Float`).
+    ///
+    /// Returns:
+    ///   An initialized `MetalContext`.
+    ///
+    /// Throws:
+    ///   `MetalContextError` if no Metal device exists or shader compilation fails.
+    public static func createAsync(pixelFormat: MTLPixelFormat = .rgba16Float) async throws -> MetalContext {
+        try await Task.detached(priority: .userInitiated) {
+            try MetalContext(pixelFormat: pixelFormat)
+        }.value
     }
 }

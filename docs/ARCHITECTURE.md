@@ -201,18 +201,30 @@ Designed for wide habitat vistas and multi-frame landscape sweeps:
 Apple's built-in `Vision` framework provides foreground instance masks and coarse scene tags (`VNGenerateForegroundInstanceMaskRequest`, `VNClassifyImageRequest`), not fine-grained species IDs (and `VNRecognizeAnimalsRequest` only detects domestic cats and dogs). Kestrel uses a **two-stage offline ANE pipeline** with an **optional, explicit online verification tier** (see [Species ID Research](SPECIES_ID_RESEARCH.md) for full Apple Silicon benchmarks).
 
 ### Tier 1 — Offline ANE Species Identification (Default, 100% Private)
-1. **Animal Detection & Tight Crop:**
-   - First pass: `VNGenerateForegroundInstanceMaskRequest` + `VNClassifyImageRequest` (built-in, zero bundle size).
-   - Enhanced detector (model pack): Core ML–converted **MegaDetector (`MDv6-mit-yolov9-c` / `MDv1000-redwood`)** for high recall on small, distant, or camouflaged wildlife and multi-subject separation.
-   - Crop tightly around each detected animal with ~15% padding before classification (huge accuracy gain on telephoto shots where the subject is only 5–15% of the frame).
+1. **Multi-Crop Animal Detection & Gating:**
+   - First pass (zero-download baseline): Build a **multi-crop ensemble** combining the whole frame, center square, and up to 4 subject crops from `VNGenerateForegroundInstanceMaskRequest` and `VNGenerateObjectnessBasedSaliencyImageRequest`, paired with `VNClassifyImageRequest` and negative prompts (e.g., `"a building"`, `"a person"`) to skip non-wildlife.
+   - **Vision `dog` label gating:** BioCLIP frequently confuses domestic dogs with gray wolf; gate dog-vs-wolf predictions using Apple Vision's `dog` label.
+   - Optional enhanced detector (candidate pack, pending benchmark validation): Core ML–converted **MegaDetector (`MDv6-mit-yolov9-c` / `MDv1000-redwood`)** for high recall on small, distant, or camouflaged wildlife and multi-subject separation.
 2. **Fine-Grained Species Classifier (Core ML on ANE):**
-   - Run MIT-licensed **BioCLIP 2 (`ViT-L/14`, Default Pack)** or **BioCLIP 2.5 Huge (`ViT-H/14`, Pro Pack)** split into ≤300 MB Core ML `.mlmodelc` chunks so 100% of transformer ops stay on the Apple Neural Engine (verified via `MLComputePlan`), paired with a precomputed all-kingdom species embedding bank (explicitly covering reptiles, amphibians, and fish).
-   - **Model Delivery:** Keep the base macOS app lightweight; download/verify the species model pack on first opt-in enablement (stored in `~/Library/Application Support/Kestrel/Models/`), allowing model updates without reinstalling the app.
-3. **Spatiotemporal Geo-Prior Re-ranking (Offline):**
-   - Read EXIF GPS coordinates (or user-supplied shoot region / camera clock-offset recovery) + capture month.
-   - Apply a lightweight offline species-range prior (GBIF CC0/CC-BY H3 seasonal occurrence SQLite + optional SINR neural prior) plus a worldwide sanity check (`FAR_MARGIN`) and taxonomic roll-up (`species → genus → family`).
-4. **Output:**
-   - Top-3 candidates with **Common Name**, **Scientific Name**, **Taxonomic Group** (Bird, Mammal, Insect, Reptile, Plant, etc.), and **Confidence Score**.
+   - **Empirically validated baseline:** MIT-licensed **BioCLIP 2.5 Huge (`ViT-H/14`, FP16)** split into **4 × ~300 MB Core ML `.mlmodelc` parts** (~1.2 GB total weights) so 100% of transformer ops stay on the Apple Neural Engine (verified via `MLComputePlan` `≥ 95%` ANE placement; a single 1.2 GB model silently falls back to CPU with no warning).
+   - **Measured performance (M2 ANE):** **~68 ms per crop** (`14.8 crops/s`, 2.2× MPS FP16 GPU), or **~200 ms ANE model time per 3-crop photo**. First load incurs a **14–26 s** Core ML compilation (`0.3 s` cached), and macOS retains an additional **~1.2 GB E5 cache** under `~/Library/Caches/<bundle-id>/com.apple.e5rt.e5bundlecache` (clean up superseded versions on pack update/removal).
+   - **Core ML `MLMultiArray` padded strides:** Always honor `MLMultiArray.strides` when reading or writing tensor buffers—Core ML arrays can be padded rather than tightly contiguous.
+   - **Multi-crop aggregation & calibration:** Embed each crop at `224 × 224` and score each species as the average of its best crop and mean crop, `(max + mean) / 2`, so one tight crop can carry a small subject. Convert logits to probabilities via calibrated `softmax(50 × cosine + 0.3 × ln(1 + local_observations))` (the model's native logit scale of ~98 is overconfident).
+   - **Model Delivery & Candidate Lighter Packs:** Keep the base macOS app lightweight and download/verify packs into `~/Library/Application Support/Kestrel/Models/`. **BioCLIP 2 (`ViT-L/14`)** and W8A16 quantization are candidate smaller packs pending validation on the 264-photo held-out benchmark.
+3. **Taxonomy & Embedding Bank Safeguards:**
+   - **Missing-group synthesis:** The published TreeOfLife text embeddings (794,878 taxa) omit all reptiles and most ray-finned fish. Synthesize missing reptile and ray-finned fish embeddings with the text encoder using `a photo of a {kingdom … genus species} with common name {name}` when building Kestrel's embedding bank.
+   - **Latin spelling normalization:** Normalize orthographic variants between TreeOfLife and iNaturalist names (e.g., *bigelowii* vs. *bigelovii*) so exact-match lookups never silently drop valid species.
+   - **Known blind spots:** Known look-alike collapses (e.g., teddybear cholla *Cylindropuntia bigelovii* misclassified as *C. fosbergii*) should roll back to genus where documented.
+4. **Spatiotemporal Geo-Prior & Location Safeguards (Offline):**
+   - **Adaptive radius widening:** Expand the local species search radius from **50 km up to 400 km** until at least **10,000 observations** are found (preventing starved candidate pools).
+   - **Sparse local record fallback:** If the top local species has **`≤ 3` local records** and the worldwide prediction disagrees, report **genus only** (prevents rare local records from forcing absurd look-alikes, such as a lime/lemon labeled pomelo at 97%).
+   - **GPS-less photos:** When GPS is absent, compare a **national list against the worldwide list** and report only the taxonomic rank where both agree.
+   - **Stale camera GPS timestamp check:** Compare GPS fix timestamp against photo capture time and ignore/warn when drift exceeds **24 hours** (cameras often stamp an old cached fix onto new photos).
+   - **Captive / garden caveat:** Note that iNaturalist's captive records catch only some captive animals and cultivated plants.
+   - **Taxonomic roll-up:** Report species at `≥ 70%` calibrated confidence; otherwise sum probabilities by genus, family, order, and class and report the first rank reaching `70%`.
+5. **Output & Overconfidence Warning:**
+   - Top-3 candidates with **Common Name**, **Scientific Name**, **Taxonomic Group** (Bird, Mammal, Insect, Reptile, Plant, etc.), and **Calibrated Confidence**.
+   - **Never treat high confidence as proof:** In the 1,747-photo personal library test, **all 4 likely errors scored 97–98%**. Present confidence as a ranking/triage signal alongside diagnostic confirmation controls rather than certainty.
    - Auto-grouped under sidebar **By Species** smart filters and written to IPTC/XMP keywords (`species:Falco sparverius`, `American Kestrel`) upon export/Apple Photos ingest.
 
 ### Tier 2 — Optional Online Lookup (Strict Opt-In)

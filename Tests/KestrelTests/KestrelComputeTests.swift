@@ -8,7 +8,13 @@ import Testing
 
 @Suite("KestrelCompute & Vision Pipeline")
 struct KestrelComputeTests {
-    @Test("Tier 1 preview decode and sharpness estimator rank sharp frame above soft frame")
+    @Test("ViewportUniforms matches 32-byte Metal shader struct layout")
+    func uniformABI() {
+        #expect(MemoryLayout<ViewportUniforms>.stride == ViewportUniforms.expectedMetalStride)
+        #expect(MemoryLayout<ViewportUniforms>.offset(of: \.texelSize) == 24)
+    }
+
+    @Test("Tier 1 preview decode and vDSP sharpness estimator rank sharp frame above soft frame")
     func tier1PreviewAndSharpness() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-sharp-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -29,14 +35,11 @@ struct KestrelComputeTests {
         #expect(sharpScore > softScore * 10.0)
     }
 
-    @Test("Metal shader compilation, GPU decode, and bounded TextureCache LRU eviction")
+    @Test("Metal async shader compilation, mipmapped GPU decode, and bounded TextureCache LRU eviction")
     func metalContextAndTextureCache() async throws {
-        guard MTLCreateSystemDefaultDevice() != nil else {
-            // Headless/sandboxed CI without IOKit GPU access: skip hardware Metal assertions cleanly.
-            return
-        }
+        guard MTLCreateSystemDefaultDevice() != nil else { return }
 
-        let context = try MetalContext()
+        let context = try await MetalContext.createAsync()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-metal-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -46,12 +49,13 @@ struct KestrelComputeTests {
 
         let decoder = AppleRAWDecoder()
         let tex1 = try await decoder.decodeGPU(from: imgURL, maxDimension: 256, metalContext: context)
-        let tex2 = try await decoder.decodeGPU(from: imgURL, maxDimension: 256, metalContext: context)
-        #expect(tex1.texture.width == 256)
-        #expect(tex1.texture.height == 256)
+        let preview = try await decoder.decodePreview(from: imgURL, maxPixelSize: 128)
+        let tex2 = try await decoder.upload(cgImage: preview, metalContext: context)
 
-        // Each 256x256 rgba16Float texture = 524,288 bytes. Budget of 700,000 bytes must keep only 1.
-        let cache = TextureCache(maxBytes: 700_000)
+        #expect(tex1.width == 256)
+        #expect(tex1.texture.mipmapLevelCount > 1)
+
+        let cache = TextureCache(maxBytes: 750_000, observeMemoryPressure: false)
         cache.insert(tex1, for: "k1")
         #expect(cache.count == 1)
         cache.insert(tex2, for: "k2")

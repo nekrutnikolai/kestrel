@@ -1,12 +1,19 @@
 import Foundation
 
-/// Phase 0/1 baseline temporal + optical-metadata auto-grouper.
-/// Clusters rapidly captured frames with matching focal length into burst candidates
-/// (ready to be refined by Vision feature prints and registration in Phase 1).
+/// Phase 0/1 temporal and optical-metadata auto-grouper.
+///
+/// Clusters rapidly captured frames with matching focal length and camera body
+/// into burst candidates, nominating a recommended top-pick frame only after
+/// sharpness scores have been evaluated.
 public struct TemporalGrouper: Sendable {
     public var maxBurstGapSeconds: TimeInterval
     public var focalLengthToleranceMM: Double
 
+    /// Creates a temporal burst grouper.
+    ///
+    /// Args:
+    ///   maxBurstGapSeconds: Maximum elapsed seconds between consecutive shots in a burst (default `2.0`).
+    ///   focalLengthToleranceMM: Maximum focal-length delta in millimeters within one group (default `2.0`).
     public init(maxBurstGapSeconds: TimeInterval = 2.0, focalLengthToleranceMM: Double = 2.0) {
         self.maxBurstGapSeconds = maxBurstGapSeconds
         self.focalLengthToleranceMM = focalLengthToleranceMM
@@ -14,23 +21,18 @@ public struct TemporalGrouper: Sendable {
 
     /// Partitions photo assets into burst and single groups using capture cadence and optics.
     ///
+    /// Note: `recommendedAssetID` is populated only when at least one asset in a multi-shot burst
+    /// has a non-nil `sharpnessScore`, avoiding misleading crown badges on unranked bursts.
+    ///
     /// Args:
     ///   assets: Unordered or ordered photo assets with extracted EXIF metadata.
     ///
     /// Returns:
-    ///   Chronological `PhotoGroup` values, each nominating a recommended top-sharpness frame.
+    ///   Chronological `PhotoGroup` values.
     public func group(assets: [PhotoAsset]) -> [PhotoGroup] {
         guard !assets.isEmpty else { return [] }
 
-        let sorted = assets.sorted { lhs, rhs in
-            switch (lhs.metadata.captureDate, rhs.metadata.captureDate) {
-            case let (l?, r?) where l != r:
-                return l < r
-            default:
-                return lhs.filename.localizedStandardCompare(rhs.filename) == .orderedAscending
-            }
-        }
-
+        let sorted = assets.sorted(by: PhotoAsset.chronologicalOrder)
         var buckets: [[PhotoAsset]] = []
         var current: [PhotoAsset] = [sorted[0]]
 
@@ -47,12 +49,19 @@ public struct TemporalGrouper: Sendable {
 
         return buckets.enumerated().map { idx, bucket in
             let kind: GroupKind = bucket.count > 1 ? .burst : .single
-            let bestID = bucket.max { ($0.sharpnessScore ?? -1) < ($1.sharpnessScore ?? -1) }?.id ?? bucket[0].id
+            let recommendedID: String?
+            if bucket.count > 1 {
+                let scored = bucket.filter { $0.sharpnessScore != nil }
+                recommendedID = scored.max { ($0.sharpnessScore ?? 0) < ($1.sharpnessScore ?? 0) }?.id
+            } else {
+                recommendedID = nil
+            }
+
             return PhotoGroup(
                 id: "group-\(idx)-\(bucket[0].id)",
                 kind: kind,
                 assetIDs: bucket.map(\.id),
-                recommendedAssetID: bestID,
+                recommendedAssetID: recommendedID,
                 startDate: bucket.first?.metadata.captureDate,
                 endDate: bucket.last?.metadata.captureDate
             )

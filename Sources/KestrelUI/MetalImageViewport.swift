@@ -5,43 +5,68 @@ import MetalKit
 import SwiftUI
 import simd
 
-/// 120Hz Display P3 `MTKView` viewport for neutral-gray RAW inspection.
+/// 120Hz Display P3 `MTKView` viewport for color-neutral RAW inspection.
 ///
 /// Designed per Apple's Human Interface Guidelines for macOS media/photo canvases
 /// (https://developer.apple.com/design/human-interface-guidelines), supporting
-/// pinch-to-zoom, trackpad/mouse pan, double-click 100% loupe toggle, and
-/// real-time Metal Sobel focus peaking.
+/// cursor-stable exponential zoom, aspect-ratio-clamped trackpad/mouse pan,
+/// double-click true 1:1 `100%` loupe toggle, VoiceOver accessibility metadata,
+/// and real-time Metal mip-aware Sobel focus peaking.
 public struct MetalImageViewport: NSViewRepresentable {
     public let metalContext: MetalContext
     public let texture: MTLTexture?
     @Binding public var zoomScale: Float
     @Binding public var panOffset: SIMD2<Float>
+    @Binding public var drawableSize: CGSize
     public let exposureEV: Float
     public let focusPeaking: Bool
+    public let accessibilityDescription: String
     public let onDoubleClick: () -> Void
+    public let onHighZoomRequested: () -> Void
 
+    /// Creates a Metal Display P3 image viewport.
+    ///
+    /// Args:
+    ///   metalContext: Shared Apple Silicon Metal rendering context.
+    ///   texture: Current Display P3 `.rgba16Float` texture to sample.
+    ///   zoomScale: Binding to current magnification factor (`1.0` = Fit).
+    ///   panOffset: Binding to NDC pan offset vector.
+    ///   drawableSize: Binding updated whenever the `MTKView` backing pixel size changes.
+    ///   exposureEV: Exposure preview adjustment in stops.
+    ///   focusPeaking: Whether to render the cyan Sobel focus-peaking overlay.
+    ///   accessibilityDescription: VoiceOver summary for the displayed image.
+    ///   onDoubleClick: Callback triggered on double-click (toggles Fit / 1:1 100%).
+    ///   onHighZoomRequested: Callback triggered when manual zoom exceeds 4K preview resolution.
     public init(
         metalContext: MetalContext,
         texture: MTLTexture?,
         zoomScale: Binding<Float>,
         panOffset: Binding<SIMD2<Float>>,
+        drawableSize: Binding<CGSize>,
         exposureEV: Float,
         focusPeaking: Bool,
-        onDoubleClick: @escaping () -> Void
+        accessibilityDescription: String,
+        onDoubleClick: @escaping () -> Void,
+        onHighZoomRequested: @escaping () -> Void
     ) {
         self.metalContext = metalContext
         self.texture = texture
         self._zoomScale = zoomScale
         self._panOffset = panOffset
+        self._drawableSize = drawableSize
         self.exposureEV = exposureEV
         self.focusPeaking = focusPeaking
+        self.accessibilityDescription = accessibilityDescription
         self.onDoubleClick = onDoubleClick
+        self.onHighZoomRequested = onHighZoomRequested
     }
 
+    /// Creates the `MTKViewDelegate` coordinator managing draw passes and clamped transforms.
     public func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
     }
 
+    /// Creates and configures the interactive 120Hz Display P3 `MTKView`.
     public func makeNSView(context: Context) -> InteractiveMTKView {
         let view = InteractiveMTKView(frame: .zero, device: metalContext.device)
         view.colorPixelFormat = .rgba16Float
@@ -52,33 +77,41 @@ public struct MetalImageViewport: NSViewRepresentable {
         view.preferredFramesPerSecond = 120
         view.delegate = context.coordinator
         view.coordinator = context.coordinator
+        view.setAccessibilityRole(.image)
+        view.setAccessibilityLabel(accessibilityDescription)
         return view
     }
 
+    /// Synchronizes SwiftUI state bindings with the underlying `InteractiveMTKView` and schedules redraw.
     public func updateNSView(_ nsView: InteractiveMTKView, context: Context) {
         context.coordinator.parent = self
+        nsView.setAccessibilityLabel(accessibilityDescription)
         nsView.needsDisplay = true
     }
 
+    /// Custom `MTKView` subclass handling trackpad pinch magnification, scroll-wheel pan/zoom,
+    /// drag panning, double-click 1:1 toggle, and macOS accessibility metadata.
     public final class InteractiveMTKView: MTKView {
         weak var coordinator: Coordinator?
         private var lastDragPoint: NSPoint?
 
-        public override var acceptsFirstResponder: Bool { true }
+        public override var acceptsFirstResponder: Bool { false }
 
         public override func magnify(with event: NSEvent) {
-            coordinator?.applyZoomDelta(Float(event.magnification))
+            coordinator?.applyExponentialZoom(exponentDelta: Float(event.magnification), in: self)
         }
 
         public override func scrollWheel(with event: NSEvent) {
             if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
-                coordinator?.applyZoomDelta(Float(event.scrollingDeltaY) * 0.01)
+                let step = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06)
+                coordinator?.applyExponentialZoom(exponentDelta: step, in: self)
             } else {
                 let w = max(Float(bounds.width), 1)
                 let h = max(Float(bounds.height), 1)
                 coordinator?.applyPanDelta(
                     dx: Float(event.scrollingDeltaX) * 2.0 / w,
-                    dy: -Float(event.scrollingDeltaY) * 2.0 / h
+                    dy: -Float(event.scrollingDeltaY) * 2.0 / h,
+                    in: self
                 )
             }
         }
@@ -99,7 +132,8 @@ public struct MetalImageViewport: NSViewRepresentable {
                 let h = max(Float(bounds.height), 1)
                 coordinator?.applyPanDelta(
                     dx: Float(current.x - prev.x) * 2.0 / w,
-                    dy: Float(current.y - prev.y) * 2.0 / h
+                    dy: Float(current.y - prev.y) * 2.0 / h,
+                    in: self
                 )
             }
             lastDragPoint = current
@@ -110,6 +144,7 @@ public struct MetalImageViewport: NSViewRepresentable {
         }
     }
 
+    /// `@MainActor` `MTKViewDelegate` implementing aspect-aware pan clamping and Display P3 rendering.
     @MainActor
     public final class Coordinator: NSObject, MTKViewDelegate {
         var parent: MetalImageViewport
@@ -118,31 +153,86 @@ public struct MetalImageViewport: NSViewRepresentable {
             self.parent = parent
         }
 
-        func applyZoomDelta(_ delta: Float) {
-            let next = max(0.5, min(12.0, parent.zoomScale * (1.0 + delta)))
-            parent.zoomScale = next
-            if next <= 1.01 {
-                parent.panOffset = .zero
+        /// Computes aspect-fit NDC scale `(fitX, fitY)` for a texture inside `view`.
+        func computeFitScale(in view: MTKView) -> SIMD2<Float> {
+            guard let tex = parent.texture else { return SIMD2<Float>(1, 1) }
+            let viewW = max(Float(view.drawableSize.width), 1)
+            let viewH = max(Float(view.drawableSize.height), 1)
+            let viewAspect = viewW / viewH
+            let imgAspect = Float(max(tex.width, 1)) / Float(max(tex.height, 1))
+
+            var fitScale = SIMD2<Float>(1, 1)
+            if imgAspect > viewAspect {
+                fitScale.y = viewAspect / imgAspect
+            } else {
+                fitScale.x = imgAspect / viewAspect
+            }
+            return fitScale
+        }
+
+        /// Clamps a candidate NDC `pan` vector per-axis so image edges cannot be dragged across empty canvas void.
+        func clampPan(_ pan: SIMD2<Float>, zoom: Float, fitScale: SIMD2<Float>) -> SIMD2<Float> {
+            let halfExtent = fitScale * zoom
+            let maxPanX = max(0.0, halfExtent.x - 1.0)
+            let maxPanY = max(0.0, halfExtent.y - 1.0)
+            return SIMD2<Float>(
+                max(-maxPanX, min(maxPanX, pan.x)),
+                max(-maxPanY, min(maxPanY, pan.y))
+            )
+        }
+
+        func applyExponentialZoom(exponentDelta: Float, in view: MTKView) {
+            // Exponential zoom `zoom * exp(delta)` prevents negative inversion on fast scroll flicks.
+            let clampedDelta = max(-1.2, min(1.2, exponentDelta))
+            let nextZoom = max(1.0, min(16.0, parent.zoomScale * exp(clampedDelta)))
+            let fitScale = computeFitScale(in: view)
+            parent.zoomScale = nextZoom
+            parent.panOffset = (nextZoom <= 1.005)
+                ? .zero
+                : clampPan(parent.panOffset, zoom: nextZoom, fitScale: fitScale)
+
+            if nextZoom >= 1.8 {
+                parent.onHighZoomRequested()
             }
         }
 
-        func applyPanDelta(dx: Float, dy: Float) {
-            guard parent.zoomScale > 1.01 else { return }
-            let limit = max(0.0, parent.zoomScale - 1.0)
-            let nx = max(-limit, min(limit, parent.panOffset.x + dx))
-            let ny = max(-limit, min(limit, parent.panOffset.y + dy))
-            parent.panOffset = SIMD2<Float>(nx, ny)
+        func applyPanDelta(dx: Float, dy: Float, in view: MTKView) {
+            guard parent.zoomScale > 1.005 else {
+                parent.panOffset = .zero
+                return
+            }
+            let fitScale = computeFitScale(in: view)
+            let candidate = SIMD2<Float>(parent.panOffset.x + dx, parent.panOffset.y + dy)
+            parent.panOffset = clampPan(candidate, zoom: parent.zoomScale, fitScale: fitScale)
         }
 
         func handleDoubleClick() {
             parent.onDoubleClick()
         }
 
+        /// Updates tracked drawable dimensions and schedules a redraw when window backing scale or size changes.
         public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            if size.width > 0 && size.height > 0 {
+                Task { @MainActor in
+                    self.parent.drawableSize = size
+                    let fit = self.computeFitScale(in: view)
+                    self.parent.panOffset = self.clampPan(self.parent.panOffset, zoom: self.parent.zoomScale, fitScale: fit)
+                }
+            }
             view.needsDisplay = true
         }
 
+        /// Encodes a single Display P3 `.rgba16Float` viewport draw pass with mipmapped linear filtering.
         public func draw(in view: MTKView) {
+            if view.drawableSize.width > 0,
+               abs(view.drawableSize.width - parent.drawableSize.width) > 1 ||
+               abs(view.drawableSize.height - parent.drawableSize.height) > 1 {
+                let newSize = view.drawableSize
+                Task { @MainActor in
+                    self.parent.drawableSize = newSize
+                }
+            }
+
             guard let drawable = view.currentDrawable,
                   let rpd = view.currentRenderPassDescriptor,
                   let commandBuffer = parent.metalContext.commandQueue.makeCommandBuffer(),
@@ -151,21 +241,12 @@ public struct MetalImageViewport: NSViewRepresentable {
             }
 
             if let tex = parent.texture {
-                let viewW = max(Float(view.drawableSize.width), 1)
-                let viewH = max(Float(view.drawableSize.height), 1)
-                let viewAspect = viewW / viewH
-                let imgAspect = Float(tex.width) / max(Float(tex.height), 1)
-
-                var fitScale = SIMD2<Float>(1, 1)
-                if imgAspect > viewAspect {
-                    fitScale.y = viewAspect / imgAspect
-                } else {
-                    fitScale.x = imgAspect / viewAspect
-                }
+                let fitScale = computeFitScale(in: view)
+                let clampedPan = clampPan(parent.panOffset, zoom: parent.zoomScale, fitScale: fitScale)
 
                 var uniforms = ViewportUniforms(
                     scale: fitScale * parent.zoomScale,
-                    pan: parent.panOffset,
+                    pan: clampedPan,
                     exposureEV: parent.exposureEV,
                     focusPeaking: parent.focusPeaking ? 0.85 : 0.0,
                     texelSize: SIMD2<Float>(1.0 / Float(max(tex.width, 1)), 1.0 / Float(max(tex.height, 1)))

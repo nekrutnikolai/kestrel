@@ -36,21 +36,21 @@ Key design trade-offs captured upfront so future implementation sessions have cl
 
 ## ADR-004: Offline-First Core ML Species Models Delivered On-Demand
 
-- **Context:** High-accuracy wildlife species classifiers (e.g., BioCLIP / iNat21 ViT/ConvNeXt + optional MegaDetector) are 150–600 MB even when FP16/INT8 quantized—too heavy to bloat every app binary update.
-- **Decision:** Keep the core Kestrel binary lightweight and download versioned, SHA-256-verified `.mlpackage` model packs on first opt-in enablement into `~/Library/Application Support/Kestrel/Models/`. Pair with an embedded lightweight offline geo-prior table.
+- **Context:** Empirically validated wildlife species classifiers are large even in FP16—too heavy to bloat every app binary update. On Apple Silicon, **BioCLIP 2.5 Huge (FP16)** is **1.2 GB split across 4 × ~300 MB `.mlmodelc` parts** so 100% of operations stay on the Apple Neural Engine (verified via `MLComputePlan`; a single 1.2 GB model silently falls back to CPU). It incurs a **14–26 s first-load compile** (`0.3 s` on subsequent cached loads), and macOS creates an additional **~1.2 GB E5 compiled cache** under `~/Library/Caches/<bundle-id>/com.apple.e5rt.e5bundlecache` (requiring old-version cache cleanup on model updates).
+- **Decision:** Keep the core Kestrel binary lightweight and download versioned, SHA-256-verified `.mlpackage` / split `.mlmodelc` model packs on first opt-in enablement into `~/Library/Application Support/Kestrel/Models/`. Clean up superseded E5 cache entries on pack upgrade/removal, and pair with an embedded lightweight offline geo-prior table.
 - **Consequences:**
-  - Fast app installs and updates; models can evolve independently (e.g., swapping to newer BioCLIP or regional bird/mammal packs).
-  - Requires a clean model-manager UI in Settings and graceful fallback to Apple's built-in `VNRecognizeAnimalsRequest` when no species pack is installed yet.
+  - Fast app installs and updates; models can evolve independently (e.g., swapping to newer BioCLIP or validated lighter packs) while avoiding unbounded cache growth in `com.apple.e5rt.e5bundlecache`.
+  - Requires a clean model-manager UI in Settings (reporting both model weight size and compiled cache footprint) and graceful fallback to Apple's built-in `VNGenerateForegroundInstanceMaskRequest` + `VNClassifyImageRequest` when no species pack is installed yet. *(Note: `VNRecognizeAnimalsRequest` only detects domestic cats and dogs and is not used as a wildlife fallback.)*
 
 ---
 
 ## ADR-005: Explicit Opt-In Privacy Contract for Online Species Lookup
 
-- **Context:** Offline models handle ~80–90% of clear wildlife shots well, but edge cases (distant juvenile raptors, rare morphs, occluded subjects) benefit from online biodiversity databases or Vision-LLMs.
-- **Decision:** Online lookup is **off by default**, requires explicit user action (**"Verify Online"**) or opt-in auto-assist, and sends **only a downscaled JPEG crop of the animal** with camera EXIF/serials stripped (and optional coarsened ~10 km GPS + month). API keys for optional BYO Vision-LLMs live strictly in macOS Keychain.
+- **Context:** Offline models handle ~80–90% of clear wildlife shots well, but edge cases (distant juvenile raptors, rare morphs, occluded subjects) benefit from external verification. iNaturalist's `/v1/computervision/score_image` endpoint is undocumented/internal and must not be relied on as an image-upload CV provider.
+- **Decision:** Online lookup is **off by default**, requires explicit user action (**"Verify Online"**) or opt-in auto-assist, and sends **only a downscaled JPEG crop of the animal** with camera EXIF/serials stripped (and optional coarsened ~10 km GPS + month). Primary verification uses a **candidate-grounded BYO Vision-LLM** (API key stored strictly in macOS Keychain) plus an optional **BYO Pl@ntNet API** for flora. Public iNaturalist `/v1/taxa` is used solely for read-only taxonomy and reference links—never for image uploads.
 - **Consequences:**
   - Strong privacy story (location of sensitive/endangered wildlife isn't leaked; unpicked personal photos never leave the Mac).
-  - Clean provider protocol (`OnlineSpeciesProvider`) lets iNaturalist and BYO VLM backends coexist cleanly.
+  - Clean provider protocol (`OnlineSpeciesProvider`) lets candidate-grounded BYO Vision-LLM and optional BYO Pl@ntNet backends coexist cleanly without depending on undocumented endpoints.
 
 ---
 
@@ -67,4 +67,4 @@ Key design trade-offs captured upfront so future implementation sessions have cl
 
 1. **Primary camera body / RAW formats to test first:** Which camera(s) (e.g., Sony ARW, Canon CR3, Nikon NEF, Fujifilm RAF, OM/Olympus ORF) should be in the initial Phase 0 test suite?
 2. **Preferred master format sent to Apple Photos:** 10-bit HEIF (tiny, HDR-ready, great for iCloud) vs. 16-bit TIFF (maximum editability, large) vs. full-quality JPEG? (Plan: default to 10-bit HEIF or high-quality JPEG for Apple Photos with a 1-click setting for 16-bit TIFF.)
-3. **Initial Wildlife Species Model Pack *(Resolved — see [SPECIES_ID_RESEARCH.md](SPECIES_ID_RESEARCH.md))*:** Use MIT-licensed **BioCLIP 2 (`ViT-L/14`) + `MDv6-mit-yolov9-c`** as the Default Pack and **BioCLIP 2.5 Huge (`ViT-H/14`, 4-part ANE split) + `MDv1000-redwood`** as the optional Pro Pack, paired with a CC0/CC-BY GBIF H3 offline geo-prior (avoiding `iNat21` `CC-BY-NC-4.0` checkpoints and `SpeciesNet`'s narrow 2.5k-taxon camera-trap taxonomy).
+3. **Initial Wildlife Species Model Pack *(Baseline Proven — see [SPECIES_ID_RESEARCH.md](SPECIES_ID_RESEARCH.md) & [species-id findings](research/species-id/README.md))*:** Use MIT-licensed **BioCLIP 2.5 Huge (FP16, 4-part ANE split)** as the **empirically proven baseline** (**93% species / 96% genus / 98% family** on 264 held-out wild photos, **14.8 crops/s** on M2 ANE), paired with a CC0/CC-BY GBIF H3 offline geo-prior (avoiding `iNat21` `CC-BY-NC-4.0` checkpoints and `SpeciesNet`'s narrow 2.5k-taxon camera-trap taxonomy). **BioCLIP 2 (`ViT-L/14`), W8A16 quantization, and `MDv6-mit-yolov9-c`** are candidate size-reduction optimizations that must pass the 264-photo benchmark before becoming a lighter default pack.

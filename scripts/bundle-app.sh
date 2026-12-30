@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CONFIG="${1:-debug}"
+CONFIG="${1:-release}"
 APP_NAME="Kestrel"
 APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
@@ -11,8 +11,9 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 echo "==> Building KestrelApp (${CONFIG})..."
 swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox -c "${CONFIG}" --product KestrelApp
+BIN_DIR="$(swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox -c "${CONFIG}" --show-bin-path)"
+BIN_PATH="${BIN_DIR}/KestrelApp"
 
-BIN_PATH="${ROOT_DIR}/.build/${CONFIG}/KestrelApp"
 if [[ ! -x "${BIN_PATH}" ]]; then
   echo "Error: compiled binary not found at ${BIN_PATH}" >&2
   exit 1
@@ -24,16 +25,22 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
 chmod +x "${MACOS_DIR}/${APP_NAME}"
 
-# Generate macOS .icns from assets/kestrel-icon.png (iconutil with pure-Python ICNS fallback)
-ICON_PNG="${ROOT_DIR}/assets/kestrel-icon.png"
-if [[ -f "${ICON_PNG}" ]]; then
+# Copy Dark & Light icon PNGs into Resources and generate Kestrel.icns
+ICON_LIGHT="${ROOT_DIR}/assets/kestrel-icon.png"
+ICON_DARK="${ROOT_DIR}/assets/kestrel-icon-dark.png"
+if [[ -f "${ICON_DARK}" ]]; then
+  cp "${ICON_DARK}" "${RESOURCES_DIR}/KestrelIconDark.png"
+fi
+
+if [[ -f "${ICON_LIGHT}" ]]; then
+  cp "${ICON_LIGHT}" "${RESOURCES_DIR}/KestrelIconLight.png"
   ICONSET_DIR="${ROOT_DIR}/.build/Kestrel.iconset"
   rm -rf "${ICONSET_DIR}"
   mkdir -p "${ICONSET_DIR}"
   for sz in 16 32 128 256 512; do
-    sips -s format png -z "${sz}" "${sz}" "${ICON_PNG}" --out "${ICONSET_DIR}/icon_${sz}x${sz}.png" >/dev/null
+    sips -s format png -z "${sz}" "${sz}" "${ICON_LIGHT}" --out "${ICONSET_DIR}/icon_${sz}x${sz}.png" >/dev/null
     sz2=$((sz * 2))
-    sips -s format png -z "${sz2}" "${sz2}" "${ICON_PNG}" --out "${ICONSET_DIR}/icon_${sz}x${sz}@2x.png" >/dev/null
+    sips -s format png -z "${sz2}" "${sz2}" "${ICON_LIGHT}" --out "${ICONSET_DIR}/icon_${sz}x${sz}@2x.png" >/dev/null
   done
   if ! iconutil -c icns "${ICONSET_DIR}" -o "${RESOURCES_DIR}/Kestrel.icns" 2>/dev/null; then
     python3 - "${ICONSET_DIR}" "${RESOURCES_DIR}/Kestrel.icns" <<'PY'
@@ -87,7 +94,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
   <key>CFBundleShortVersionString</key>
   <string>0.1.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.photography</string>
   <key>LSMinimumSystemVersion</key>
   <string>15.0</string>
   <key>NSHighResolutionCapable</key>
@@ -96,11 +105,39 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
   <string>Kestrel reads your Apple Photos albums to group bursts, focus stacks, and panoramas, and saves your selected picks and merged masters back to Apple Photos.</string>
   <key>NSPhotoLibraryAddUsageDescription</key>
   <string>Kestrel imports your selected RAW picks and merged focus stacks or panoramas into Apple Photos.</string>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>Folder</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.folder</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>RAW &amp; Photographic Image</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.raw-image</string>
+        <string>public.image</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST
 
 echo "==> Ad-hoc signing ${APP_BUNDLE}..."
-codesign --force --deep --sign - "${APP_BUNDLE}"
+codesign --force --sign - "${APP_BUNDLE}"
 
 echo "==> Ready: ${APP_BUNDLE}"

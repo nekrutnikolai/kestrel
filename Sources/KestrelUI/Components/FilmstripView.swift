@@ -2,105 +2,152 @@ import AppKit
 import KestrelCore
 import SwiftUI
 
+/// Horizontal bottom filmstrip for multi-frame groups displaying calm Tier 1 thumbnails,
+/// verified burst "Best Shot" crown indicators, and Pick/Reject triage flags.
+///
+/// Built with native focusable `Button` cells and VoiceOver accessibility traits per
+/// Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
 struct FilmstripView: View {
     @Bindable var state: KestrelAppState
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            LazyHStack(spacing: 8) {
-                ForEach(state.displayedFilmstripAssets) { asset in
-                    FilmstripItem(
-                        asset: asset,
-                        thumbnail: state.thumbnails[asset.id],
-                        isSelected: state.selectedAssetID == asset.id,
-                        isRecommended: state.selectedGroup?.recommendedAssetID == asset.id && (state.selectedGroup?.count ?? 0) > 1
-                    )
-                    .onAppear {
-                        state.requestThumbnailIfNeeded(for: asset)
-                    }
-                    .onTapGesture {
-                        state.selectAsset(id: asset.id)
+        let items = state.displayedFilmstripAssets
+        let total = items.count
+        let showFormatBadge = state.hasMixedFormats
+
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(Array(items.enumerated()), id: \.element.id) { index, asset in
+                        let isRecommended = (state.selectedGroup?.recommendedAssetID == asset.id) &&
+                            ((state.selectedGroup?.count ?? 0) > 1)
+                        FilmstripItem(
+                            asset: asset,
+                            frameNumber: index + 1,
+                            totalFrames: total,
+                            thumbnail: state.thumbnails[asset.id],
+                            isSelected: state.selectedAssetID == asset.id,
+                            isRecommended: isRecommended,
+                            showRAWBadge: showFormatBadge && asset.metadata.isRAW
+                        ) {
+                            state.selectAsset(id: asset.id)
+                        }
+                        .id(asset.id)
+                        .onAppear {
+                            state.requestThumbnailIfNeeded(for: asset)
+                        }
                     }
                 }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .onChange(of: state.selectedAssetID) { _, newID in
+                if let newID {
+                    proxy.scrollTo(newID, anchor: .center)
+                }
+            }
         }
-        .frame(height: 108)
+        .frame(height: 102)
         .background(.ultraThinMaterial)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Group Filmstrip")
     }
 }
 
+/// Individual focusable thumbnail cell inside `FilmstripView` with calm placeholders and VoiceOver support.
 private struct FilmstripItem: View {
     let asset: PhotoAsset
+    let frameNumber: Int
+    let totalFrames: Int
     let thumbnail: CGImage?
     let isSelected: Bool
     let isRecommended: Bool
+    let showRAWBadge: Bool
+    let onSelect: () -> Void
 
     var body: some View {
-        ZStack(alignment: .topTrailing) {
-            Group {
-                if let thumbnail {
-                    Image(decorative: thumbnail, scale: 1.0)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                } else {
-                    ZStack {
-                        Color.secondary.opacity(0.18)
-                        ProgressView()
-                            .controlSize(.small)
+        Button(action: onSelect) {
+            ZStack(alignment: .topTrailing) {
+                Group {
+                    if let thumbnail {
+                        Image(decorative: thumbnail, scale: 1.0)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        Color.white.opacity(0.06)
                     }
                 }
-            }
-            .frame(width: 92, height: 84)
-            .clipped()
-            .opacity(asset.pickState == .rejected ? 0.35 : 1.0)
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: isSelected ? 2.5 : 1)
-            )
+                .frame(width: 90, height: 80)
+                .clipped()
+                .opacity(asset.pickState == .rejected ? 0.35 : 1.0)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: isSelected ? 2.5 : 1)
+                )
 
-            HStack(spacing: 3) {
-                if isRecommended {
-                    Image(systemName: "crown.fill")
-                        .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.yellow)
-                        .padding(3)
-                        .background(.black.opacity(0.65), in: Circle())
-                }
-                if asset.metadata.isRAW {
-                    Text("RAW")
-                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
-                        .background(.black.opacity(0.68), in: Capsule())
-                }
-            }
-            .padding(4)
-
-            if asset.pickState != .undecided {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Image(systemName: asset.pickState == .picked ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(asset.pickState == .picked ? .green : .red)
-                            .background(Circle().fill(.black.opacity(0.65)))
-                        Spacer()
+                HStack(spacing: 3) {
+                    if isRecommended {
+                        Image(systemName: "crown.fill")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.yellow)
+                            .padding(3)
+                            .background(.black.opacity(0.68), in: Circle())
+                    }
+                    if showRAWBadge {
+                        Text("RAW")
+                            .font(.system(size: 8, weight: .bold, design: .rounded))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(.black.opacity(0.68), in: Capsule())
                     }
                 }
                 .padding(4)
+
+                if asset.pickState != .undecided {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Image(systemName: asset.pickState == .picked ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundStyle(asset.pickState == .picked ? .green : .red)
+                                .background(Circle().fill(.black.opacity(0.68)))
+                            Spacer()
+                        }
+                    }
+                    .padding(4)
+                }
             }
         }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(asset.filename), frame \(frameNumber) of \(totalFrames)")
+        .accessibilityValue(accessibilitySummary)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+    }
+
+    private var accessibilitySummary: String {
+        var parts: [String] = []
+        switch asset.pickState {
+        case .picked: parts.append("Picked")
+        case .rejected: parts.append("Rejected")
+        case .undecided: parts.append("Unflagged")
+        }
+        if asset.metadata.isRAW {
+            parts.append("Camera RAW")
+        }
+        if isRecommended {
+            parts.append("Sharpest recommended burst frame")
+        }
+        return parts.joined(separator: ", ")
     }
 
     private var borderColor: Color {
         if isSelected { return .accentColor }
         switch asset.pickState {
-        case .picked: return .green.opacity(0.7)
-        case .rejected: return .red.opacity(0.5)
+        case .picked: return .green.opacity(0.75)
+        case .rejected: return .red.opacity(0.55)
         case .undecided: return .primary.opacity(0.15)
         }
     }

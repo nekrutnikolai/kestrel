@@ -26,7 +26,7 @@ This roadmap breaks Kestrel into six incremental, testable phases. Each phase pr
   - Local SQLite sidecar catalog (`KestrelCore`) storing asset metadata, embeddings, scores, and pick/reject flags.
   - Multi-signal auto-grouper: EXIF timestamps + `VNGenerateImageFeaturePrintRequest` (ANE) + pairwise translation check → classifies **Bursts**, **Focus Bracket Candidates**, **Panorama Candidates**, and **Singles**.
   - Manual group overrides (split, merge, reclassify).
-  - Subject-aware burst ranker: `VNRecognizeAnimalsRequest` + foreground mask + Metal/Accelerate in-mask sharpness + Vision aesthetics → top-pick crown badge.
+  - Subject-aware burst ranker: `VNGenerateForegroundInstanceMaskRequest` + `VNClassifyImageRequest` + foreground mask + Metal/Accelerate in-mask sharpness + Vision aesthetics → top-pick crown badge.
   - Keyboard-first triage (`←`/`→`, `P`, `X`, `Return`, `Z`, `C` 2-up synced compare centered on subject, `F` focus-peaking overlay).
   - **Stage & Ingest to Apple Photos:** `PhotoKit` export pipeline sending picked RAWs/exports into Apple Photos with album creation and IPTC metadata.
 - **Acceptance Criteria:**
@@ -68,13 +68,13 @@ This roadmap breaks Kestrel into six incremental, testable phases. Each phase pr
 **Goal:** Automatic offline species-level identification with geo-prior re-ranking and opt-in online verification.
 
 - **Deliverables:**
-  - Two-stage ANE pipeline: animal detection/crop (`Vision` + optional MegaDetector Core ML) → fine-grained species classifier (Core ML `.mlpackage` such as BioCLIP / iNat21 model).
-  - On-demand model pack manager in Settings (download, checksum verify, versioned storage in Application Support).
-  - Offline spatiotemporal geo-prior table (EXIF GPS + month) to boost regionally plausible species.
-  - Species Inspector card (top-3 candidates, confirm/override, apply to whole burst) + sidebar **By Species** filter + IPTC/XMP species metadata writing on export/Apple Photos ingest.
-  - Optional opt-in online verification provider protocol (iNaturalist lookup + optional BYO Vision-LLM with Keychain API key storage, sending only stripped downscaled animal crops).
+  - Two-stage ANE pipeline: animal detection/crop (`Vision` foreground mask/saliency + optional MegaDetector Core ML once benchmarked) → fine-grained species classifier (empirically proven **BioCLIP 2.5 Huge FP16, 4-part ANE split**, plus future lighter packs after passing the 264-photo benchmark).
+  - On-demand model pack manager in Settings (download, checksum verify, versioned storage in Application Support, and `com.apple.e5rt.e5bundlecache` cleanup for superseded versions).
+  - Offline spatiotemporal geo-prior table (EXIF GPS + radius widening + sparse-record safeguards) to boost regionally plausible species.
+  - Species Inspector card (top-3 candidates, confirm/override, apply to whole burst, overconfidence caveat) + sidebar **By Species** filter + IPTC/XMP species metadata writing on export/Apple Photos ingest.
+  - Optional opt-in online verification provider protocol (candidate-grounded BYO Vision-LLM with Keychain API key storage + optional BYO Pl@ntNet API for flora, sending only stripped downscaled animal crops; public iNaturalist `/v1/taxa` used strictly for read-only taxonomy/reference links).
 - **Acceptance Criteria:**
-  - Offline species ID runs in `< 150 ms` per cropped wildlife subject on ANE with zero network traffic by default.
+  - Offline species ID runs at **~68 ms per crop (~200 ms ANE model time per 3-crop photo)** on M2 ANE (100% ops on ANE verified via `MLComputePlan`) with zero network traffic by default.
   - Online verification works cleanly when explicitly triggered and caches results locally.
 
 ---
@@ -96,14 +96,19 @@ This roadmap breaks Kestrel into six incremental, testable phases. Each phase pr
 
 ```text
 Kestrel/
-├── App/                     # macOS app entry point, entitlements, Info.plist, Assets
-├── Packages/
+├── Package.swift            # SwiftPM package manifest
+├── Sources/
 │   ├── KestrelCore/         # Models, SQLite catalog, EXIF/IPTC, grouping & burst ranker
 │   ├── KestrelCompute/      # CIRAWFilter bridge, Metal shaders (.metal), focus stacker, pano stitcher
 │   ├── KestrelML/           # Vision wrappers, Core ML species pipeline, geo-prior, online lookup providers
 │   ├── KestrelPhotos/       # PhotoKit staging ingest + Apple Photos library browser
-│   └── KestrelUI/           # SwiftUI HIG views, MTKView viewport, compare loupe, inspector, settings
-├── Models/                  # Scripts to convert/quantize Core ML species models (weights gitignored)
-├── Tests/                   # Unit, Metal golden-image, and grouping benchmark tests
-└── docs/                    # Architecture, HIG UX, Roadmap, ADRs
+│   ├── KestrelUI/           # SwiftUI HIG views, MTKView viewport, compare loupe, inspector, settings
+│   ├── KestrelApp/          # macOS app entry point
+│   └── KestrelVerify/       # CLI / verification harness
+├── Tests/
+│   └── KestrelTests/        # Unit, Metal golden-image, and grouping benchmark tests
+├── scripts/
+│   └── bundle-app.sh        # .app bundle packaging script
+├── assets/                  # App icons & static assets
+└── docs/                    # Architecture, HIG UX, Roadmap, ADRs, species-id benchmarks
 ```

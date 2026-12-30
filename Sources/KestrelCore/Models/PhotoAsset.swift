@@ -1,9 +1,10 @@
 import Foundation
 
-/// Where an asset originates: either a local filesystem URL (SD card / folder staging)
-/// or an Apple Photos library item accessed via PhotoKit.
+/// Identifies where a tracked photo asset originates.
 public enum AssetOrigin: Hashable, Codable, Sendable {
+    /// Local filesystem file (e.g., SD card staging or local shoot folder).
     case localFile(URL)
+    /// Apple Photos Library asset referenced by `PHAsset.localIdentifier`.
     case photoLibrary(localIdentifier: String)
 }
 
@@ -14,8 +15,7 @@ public enum PickState: String, Codable, CaseIterable, Sendable {
     case rejected
 }
 
-/// Core EXIF / optics / geolocation metadata extracted cheaply via ImageIO (Tier 1)
-/// or PhotoKit asset properties without demosaicing the RAW.
+/// Core EXIF, optics, and geolocation metadata extracted without full RAW demosaicing.
 public struct EXIFMetadata: Hashable, Codable, Sendable {
     public var captureDate: Date?
     public var cameraMake: String?
@@ -29,8 +29,26 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
     public var pixelHeight: Int?
     public var latitude: Double?
     public var longitude: Double?
+    public var gpsTimestamp: Date?
     public var isRAW: Bool
 
+    /// Creates an EXIF metadata value container.
+    ///
+    /// Args:
+    ///   captureDate: Original capture timestamp including subsecond precision when available.
+    ///   cameraMake: Camera manufacturer name (e.g., `"SONY"`, `"Canon"`).
+    ///   cameraModel: Camera body model string.
+    ///   lensModel: Attached lens description string.
+    ///   focalLengthMM: Actual focal length in millimeters.
+    ///   apertureFNumber: Aperture f-number (e.g., `5.6` for f/5.6).
+    ///   shutterSpeedSeconds: Exposure duration in seconds.
+    ///   iso: ISO sensitivity rating.
+    ///   pixelWidth: Orientation-corrected image width in pixels.
+    ///   pixelHeight: Orientation-corrected image height in pixels.
+    ///   latitude: Signed WGS-84 latitude in degrees.
+    ///   longitude: Signed WGS-84 longitude in degrees.
+    ///   gpsTimestamp: Optional UTC timestamp recorded by the GPS receiver (used to detect stale GPS fixes).
+    ///   isRAW: Whether the asset is backed by a camera RAW sensor file.
     public init(
         captureDate: Date? = nil,
         cameraMake: String? = nil,
@@ -44,6 +62,7 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
         pixelHeight: Int? = nil,
         latitude: Double? = nil,
         longitude: Double? = nil,
+        gpsTimestamp: Date? = nil,
         isRAW: Bool = false
     ) {
         self.captureDate = captureDate
@@ -58,9 +77,14 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
         self.pixelHeight = pixelHeight
         self.latitude = latitude
         self.longitude = longitude
+        self.gpsTimestamp = gpsTimestamp
         self.isRAW = isRAW
     }
 
+    /// Human-readable shutter speed string (e.g., `"1/2000s"` or `"1.5s"`).
+    ///
+    /// Returns:
+    ///   A formatted shutter duration string, or `nil` if unavailable.
     public var formattedShutter: String? {
         guard let s = shutterSpeedSeconds, s > 0 else { return nil }
         if s >= 1.0 {
@@ -70,33 +94,64 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
         return "1/\(max(denom, 1))s"
     }
 
+    /// Human-readable aperture f-stop string (e.g., `"f/5.6"`).
+    ///
+    /// Returns:
+    ///   A formatted f-stop string, or `nil` if unavailable.
     public var formattedAperture: String? {
         guard let f = apertureFNumber, f > 0 else { return nil }
         return String(format: "f/%.1f", f)
     }
 
+    /// Human-readable focal length string (e.g., `"600 mm"`).
+    ///
+    /// Returns:
+    ///   A formatted focal length string, or `nil` if unavailable.
     public var formattedFocalLength: String? {
         guard let mm = focalLengthMM, mm > 0 else { return nil }
         return "\(Int(mm.rounded())) mm"
     }
 
+    /// Human-readable pixel dimensions and megapixel summary (e.g., `"8192 × 5464 (44.8 MP)"`).
+    ///
+    /// Returns:
+    ///   A formatted resolution string, or `nil` if dimensions are unknown.
     public var formattedDimensions: String? {
         guard let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 else { return nil }
         let mp = Double(w * h) / 1_000_000.0
         return String(format: "%d × %d (%.1f MP)", w, h, mp)
     }
+
+    /// Indicates whether the recorded GPS fix appears stale relative to capture time (>24 hours apart).
+    ///
+    /// Returns:
+    ///   `true` if both `captureDate` and `gpsTimestamp` exist and differ by more than 24 hours.
+    public var hasLikelyStaleGPSFix: Bool {
+        guard let capture = captureDate, let gpsTime = gpsTimestamp else { return false }
+        return abs(capture.timeIntervalSince(gpsTime)) > 86_400
+    }
 }
 
-/// A single photo asset tracked non-destructively by Kestrel.
+/// A single photographic asset tracked non-destructively by Kestrel.
 public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     public let id: String
-    public let filename: String
+    public var filename: String
     public let origin: AssetOrigin
     public var metadata: EXIFMetadata
     public var pickState: PickState
     public var sharpnessScore: Double?
     public var speciesLabel: String?
 
+    /// Creates a tracked photographic asset.
+    ///
+    /// Args:
+    ///   id: Deterministic unique identifier for SQLite sidecar state persistence.
+    ///   filename: Display filename (e.g., `"DSC04210.ARW"`).
+    ///   origin: Underlying local URL or Apple Photos `localIdentifier`.
+    ///   metadata: Extracted EXIF and optical properties.
+    ///   pickState: User culling flag (`.undecided`, `.picked`, or `.rejected`).
+    ///   sharpnessScore: Optional computed subject sharpness metric.
+    ///   speciesLabel: Optional wildlife species label.
     public init(
         id: String,
         filename: String,
@@ -115,13 +170,36 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         self.speciesLabel = speciesLabel
     }
 
+    /// Local filesystem URL when `origin` is `.localFile`; otherwise `nil`.
     public var fileURL: URL? {
         if case let .localFile(url) = origin { return url }
         return nil
     }
 
+    /// Apple Photos `PHAsset.localIdentifier` when `origin` is `.photoLibrary`; otherwise `nil`.
     public var photoLibraryIdentifier: String? {
         if case let .photoLibrary(identifier) = origin { return identifier }
         return nil
+    }
+
+    /// Canonical chronological comparator sorting by `captureDate` first and natural filename order second.
+    ///
+    /// Args:
+    ///   lhs: Left-hand photo asset.
+    ///   rhs: Right-hand photo asset.
+    ///
+    /// Returns:
+    ///   `true` if `lhs` precedes `rhs` chronologically.
+    public static func chronologicalOrder(_ lhs: PhotoAsset, _ rhs: PhotoAsset) -> Bool {
+        switch (lhs.metadata.captureDate, rhs.metadata.captureDate) {
+        case let (l?, r?) where l != r:
+            return l < r
+        default:
+            let cmp = lhs.filename.localizedStandardCompare(rhs.filename)
+            if cmp != .orderedSame {
+                return cmp == .orderedAscending
+            }
+            return lhs.id < rhs.id
+        }
     }
 }

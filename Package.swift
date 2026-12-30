@@ -83,7 +83,8 @@ let package = Package(
                 "KestrelCore",
                 "KestrelCompute",
                 "KestrelML",
-                "KestrelPhotos"
+                "KestrelPhotos",
+                "KestrelUI"
             ]
         ),
         .testTarget(

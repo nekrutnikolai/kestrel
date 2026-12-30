@@ -1,8 +1,11 @@
 import Foundation
 
 /// Embedded Metal Shading Language (MSL) source for Kestrel's Display P3 120Hz viewport.
-/// Compiled at runtime in SwiftPM dev builds and trivially precompilable to `.metallib` in Xcode.
+///
+/// Compiled asynchronously off the main actor in SwiftPM builds and precompilable to `.metallib` in Xcode.
 public enum ViewportShaders {
+    /// Metal vertex and fragment shader source implementing aspect-correct pan/zoom,
+    /// linear EV exposure preview, and mip-aware Sobel focus peaking.
     public static let source: String = """
     #include <metal_stdlib>
     using namespace metal;
@@ -53,34 +56,35 @@ public enum ViewportShaders {
         texture2d<float, access::sample> imageTex [[texture(0)]],
         constant ViewportUniforms &u [[buffer(0)]]
     ) {
-        constexpr sampler linearSampler(
+        constexpr sampler mipSampler(
             coord::normalized,
             address::clamp_to_edge,
             filter::linear,
             mip_filter::linear
         );
 
-        float4 color = imageTex.sample(linearSampler, in.uv);
-        if (abs(u.exposureEV) > 0.001) {
-            color.rgb *= exp2(u.exposureEV);
-        }
+        float expGain = (abs(u.exposureEV) > 0.001) ? exp2(u.exposureEV) : 1.0;
+        float4 color = imageTex.sample(mipSampler, in.uv);
+        color.rgb *= expGain;
 
         if (u.focusPeaking > 0.01) {
-            float2 t = u.texelSize;
-            float tl = luma(imageTex.sample(linearSampler, in.uv + float2(-t.x, -t.y)).rgb);
-            float tc = luma(imageTex.sample(linearSampler, in.uv + float2( 0.0, -t.y)).rgb);
-            float tr = luma(imageTex.sample(linearSampler, in.uv + float2( t.x, -t.y)).rgb);
-            float ml = luma(imageTex.sample(linearSampler, in.uv + float2(-t.x,  0.0)).rgb);
-            float mr = luma(imageTex.sample(linearSampler, in.uv + float2( t.x,  0.0)).rgb);
-            float bl = luma(imageTex.sample(linearSampler, in.uv + float2(-t.x,  t.y)).rgb);
-            float bc = luma(imageTex.sample(linearSampler, in.uv + float2( 0.0,  t.y)).rgb);
-            float br = luma(imageTex.sample(linearSampler, in.uv + float2( t.x,  t.y)).rgb);
+            float2 fw = fwidth(in.uv);
+            float2 t = max(u.texelSize, fw);
+
+            float tl = luma(imageTex.sample(mipSampler, in.uv + float2(-t.x, -t.y)).rgb * expGain);
+            float tc = luma(imageTex.sample(mipSampler, in.uv + float2( 0.0, -t.y)).rgb * expGain);
+            float tr = luma(imageTex.sample(mipSampler, in.uv + float2( t.x, -t.y)).rgb * expGain);
+            float ml = luma(imageTex.sample(mipSampler, in.uv + float2(-t.x,  0.0)).rgb * expGain);
+            float mr = luma(imageTex.sample(mipSampler, in.uv + float2( t.x,  0.0)).rgb * expGain);
+            float bl = luma(imageTex.sample(mipSampler, in.uv + float2(-t.x,  t.y)).rgb * expGain);
+            float bc = luma(imageTex.sample(mipSampler, in.uv + float2( 0.0,  t.y)).rgb * expGain);
+            float br = luma(imageTex.sample(mipSampler, in.uv + float2( t.x,  t.y)).rgb * expGain);
 
             float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
             float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;
             float mag = sqrt(gx * gx + gy * gy);
-            float mask = smoothstep(0.18, 0.42, mag) * u.focusPeaking;
-            float3 peakColor = float3(0.20, 0.92, 0.85);
+            float mask = smoothstep(0.20, 0.48, mag) * u.focusPeaking;
+            float3 peakColor = float3(0.18, 0.94, 0.86);
             color.rgb = mix(color.rgb, peakColor, clamp(mask, 0.0, 0.85));
         }
 

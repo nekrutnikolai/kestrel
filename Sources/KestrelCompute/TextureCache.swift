@@ -1,21 +1,32 @@
+import Dispatch
 import Foundation
 import Metal
 
 /// Thread-safe box for immutable GPU `MTLTexture` handles passed across Swift 6 concurrency domains.
 ///
-/// Metal textures are safe for concurrent read access once their GPU render pass completes.
+/// Metal textures are safe for concurrent read access once their GPU render and mipmap passes complete.
 public struct SendableTexture: @unchecked Sendable {
     public let texture: MTLTexture
 
+    /// Wraps a completed GPU `MTLTexture` for cross-actor transport.
+    ///
+    /// Args:
+    ///   texture: Immutable `MTLTexture` ready for shader sampling.
     public init(_ texture: MTLTexture) {
         self.texture = texture
     }
+
+    /// Width of the underlying texture in pixels.
+    public var width: Int { texture.width }
+
+    /// Height of the underlying texture in pixels.
+    public var height: Int { texture.height }
 }
 
 /// Bounded LRU cache for GPU `MTLTexture`s over Apple Silicon Unified Memory (ADR-003).
 ///
-/// Tracks exact GPU byte usage and evicts least-recently-used textures to stay within
-/// the configured working-set budget on 16 GB+ Apple Silicon Macs.
+/// Sizes dynamically against `MTLDevice.recommendedMaxWorkingSetSize`, accounts for mipmap
+/// memory overhead, and automatically evicts cached textures under macOS memory-pressure warnings.
 public final class TextureCache: @unchecked Sendable {
     private struct Entry {
         let texture: SendableTexture
@@ -28,19 +39,40 @@ public final class TextureCache: @unchecked Sendable {
     private var currentBytes: Int = 0
     private var clock: UInt64 = 0
     private var entries: [String: Entry] = [:]
+    private var pressureSource: DispatchSourceMemoryPressure?
 
-    /// Creates a bounded GPU texture cache.
+    /// Creates a bounded GPU texture cache with an explicit byte budget.
     ///
     /// Args:
     ///   maxBytes: Maximum total GPU texture memory budget in bytes (default 768 MB).
-    public init(maxBytes: Int = 768 * 1024 * 1024) {
-        self.maxBytes = maxBytes
+    ///   observeMemoryPressure: If `true`, listens to macOS system memory-pressure events to purge textures.
+    public init(maxBytes: Int = 768 * 1024 * 1024, observeMemoryPressure: Bool = true) {
+        self.maxBytes = max(65_536, maxBytes)
+        if observeMemoryPressure {
+            installMemoryPressureHandler()
+        }
     }
 
+    /// Creates a bounded GPU texture cache sized to 25% of the Metal device's recommended working set (capped at 1 GB).
+    ///
+    /// Args:
+    ///   device: Active Apple Silicon `MTLDevice`.
+    public convenience init(device: MTLDevice) {
+        let recommendedQuarter = Int(device.recommendedMaxWorkingSetSize / 4)
+        let clamped = min(1024 * 1024 * 1024, max(256 * 1024 * 1024, recommendedQuarter))
+        self.init(maxBytes: clamped, observeMemoryPressure: true)
+    }
+
+    deinit {
+        pressureSource?.cancel()
+    }
+
+    /// Total estimated bytes currently retained in the cache.
     public var usedBytes: Int {
         lock.withLock { currentBytes }
     }
 
+    /// Number of textures currently retained in the cache.
     public var count: Int {
         lock.withLock { entries.count }
     }
@@ -48,7 +80,7 @@ public final class TextureCache: @unchecked Sendable {
     /// Returns a cached texture and refreshes its LRU recency timestamp.
     ///
     /// Args:
-    ///   key: Unique asset identifier.
+    ///   key: Unique asset cache key.
     ///
     /// Returns:
     ///   The cached `SendableTexture`, or `nil` on cache miss.
@@ -66,7 +98,7 @@ public final class TextureCache: @unchecked Sendable {
     ///
     /// Args:
     ///   texture: GPU texture to retain in Unified Memory.
-    ///   key: Unique asset identifier.
+    ///   key: Unique asset cache key.
     public func insert(_ texture: SendableTexture, for key: String) {
         lock.withLock {
             let bytes = Self.estimatedByteSize(for: texture.texture)
@@ -77,14 +109,14 @@ public final class TextureCache: @unchecked Sendable {
             clock &+= 1
             entries[key] = Entry(texture: texture, byteSize: bytes, lastAccess: clock)
             currentBytes += bytes
-            evictIfNeededLocked(keeping: key)
+            evictIfNeededLocked(targetBytes: maxBytes, keeping: key)
         }
     }
 
     /// Removes a specific cached texture by key.
     ///
     /// Args:
-    ///   key: Unique asset identifier to evict.
+    ///   key: Unique asset cache key to evict.
     public func remove(for key: String) {
         lock.withLock {
             if let existing = entries.removeValue(forKey: key) {
@@ -101,8 +133,28 @@ public final class TextureCache: @unchecked Sendable {
         }
     }
 
-    private func evictIfNeededLocked(keeping protectedKey: String) {
-        while currentBytes > maxBytes && entries.count > 1 {
+    private func installMemoryPressureHandler() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let source else { return }
+            let event = source.data
+            if event.contains(.critical) {
+                self.removeAll()
+            } else {
+                self.lock.withLock {
+                    self.evictIfNeededLocked(targetBytes: self.maxBytes / 4, keeping: nil)
+                }
+            }
+        }
+        source.resume()
+        self.pressureSource = source
+    }
+
+    private func evictIfNeededLocked(targetBytes: Int, keeping protectedKey: String?) {
+        while currentBytes > targetBytes && entries.count > (protectedKey == nil ? 0 : 1) {
             guard let oldest = entries
                 .filter({ $0.key != protectedKey })
                 .min(by: { $0.value.lastAccess < $1.value.lastAccess }) else {
@@ -113,13 +165,13 @@ public final class TextureCache: @unchecked Sendable {
         }
     }
 
-    /// Estimates uncompressed GPU memory footprint for a 2D `MTLTexture`.
+    /// Estimates uncompressed GPU memory footprint for a 2D `MTLTexture`, including mipmap levels.
     ///
     /// Args:
     ///   texture: Metal texture to measure.
     ///
     /// Returns:
-    ///   Estimated byte size based on dimensions and pixel format.
+    ///   Estimated byte size based on dimensions, pixel format, and mipmap chain.
     public static func estimatedByteSize(for texture: MTLTexture) -> Int {
         let bpp: Int
         switch texture.pixelFormat {
@@ -128,6 +180,7 @@ public final class TextureCache: @unchecked Sendable {
         case .bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb: bpp = 4
         default: bpp = 8
         }
-        return texture.width * texture.height * bpp
+        let base = texture.width * texture.height * bpp
+        return texture.mipmapLevelCount > 1 ? (base * 4) / 3 : base
     }
 }

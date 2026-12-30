@@ -1,19 +1,25 @@
+import AppKit
 import KestrelCompute
 import KestrelCore
 import KestrelPhotos
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Primary 3-column macOS workspace built on `NavigationSplitView`.
+/// Primary macOS workspace built on `NavigationSplitView` and on-demand `.inspector(isPresented:)`.
 ///
-/// Implements the calm, keyboard-first triage ergonomics specified in Kestrel's
-/// UX design and Apple's Human Interface Guidelines for macOS
+/// Inspired by Apple Photos and Pixelmator Pro and aligned with Apple's Human Interface Guidelines
 /// (https://developer.apple.com/design/human-interface-guidelines):
-/// translucent sidebar, Display P3 neutral-gray Metal canvas + filmstrip,
-/// and grouped native EXIF/triage inspector.
+/// - Canvas-first cold launch (Inspector hidden until toggled with `I` / `⌥⌘I`).
+/// - Visually scannable sidebar group rows with keyframe thumbnails and capture times.
+/// - Filmstrip auto-collapses on 1-frame Singles to maximize vertical image canvas.
+/// - Whisper-quiet Pixelmator-style floating canvas HUD pill for zoom & triage confirmation.
 public struct KestrelRootView: View {
     @Bindable var state: KestrelAppState
 
+    /// Creates the root Kestrel workspace view.
+    ///
+    /// Args:
+    ///   state: Shared `@MainActor` `KestrelAppState` coordinator.
     public init(state: KestrelAppState) {
         self.state = state
     }
@@ -21,14 +27,13 @@ public struct KestrelRootView: View {
     public var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
+                .navigationSplitViewColumnWidth(min: 225, ideal: 255, max: 320)
         } detail: {
-            HSplitView {
-                canvasColumn
-                if state.showInspector {
+            canvasColumn
+                .inspector(isPresented: $state.showInspector) {
                     InspectorView(state: state)
+                        .inspectorColumnWidth(min: 250, ideal: 275, max: 340)
                 }
-            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -41,125 +46,151 @@ public struct KestrelRootView: View {
             }
 
             ToolbarItemGroup(placement: .primaryAction) {
-                Toggle(isOn: $state.showFocusPeaking) {
-                    Label("Focus Peaking", systemImage: "camera.metering.spot")
+                if !state.groups.isEmpty {
+                    Menu {
+                        Picker("Filter Groups", selection: $state.groupFilter) {
+                            ForEach(GroupFilter.allCases) { filter in
+                                Label(filter.rawValue, systemImage: filter.systemImage).tag(filter)
+                            }
+                        }
+                    } label: {
+                        Label(
+                            state.groupFilter.rawValue,
+                            systemImage: state.groupFilter == .all
+                                ? "line.3.horizontal.decrease.circle"
+                                : "line.3.horizontal.decrease.circle.fill"
+                        )
+                    }
+                    .help("Filter displayed groups")
                 }
-                .help("Toggle real-time Metal focus peaking (F)")
 
-                Button {
-                    state.toggleZoom100()
-                } label: {
-                    Label("Zoom", systemImage: state.zoomScale > 1.05 ? "minus.magnifyingglass" : "plus.magnifyingglass")
+                if state.selectedAsset != nil {
+                    Toggle(isOn: $state.showFocusPeaking) {
+                        Label("Focus Peaking", systemImage: "camera.metering.spot")
+                    }
+                    .help("Toggle Focus Peaking (F)")
+
+                    Button {
+                        state.toggleZoom100()
+                    } label: {
+                        Label(
+                            state.zoomScale > 1.05 ? "Fit View" : "Actual Size 1:1",
+                            systemImage: state.zoomScale > 1.05
+                                ? "arrow.down.right.and.arrow.up.left"
+                                : "plus.magnifyingglass"
+                        )
+                    }
+                    .help("Toggle Fit / Actual Size 1:1 (Space or Z)")
                 }
-                .help("Toggle Fit / Zoom (Z)")
 
                 Button {
                     state.showInspector.toggle()
                 } label: {
-                    Label("Inspector", systemImage: "sidebar.right")
+                    Label("Info", systemImage: "info.circle")
                 }
-                .help("Toggle EXIF & Triage Inspector")
+                .help("Toggle Info Inspector (I or ⌥⌘I)")
             }
         }
-        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+        .onDrop(of: [.fileURL], isTargeted: $state.isDropTargeted) { providers in
             handleDrop(providers)
         }
-        .navigationTitle("Kestrel")
-        .navigationSubtitle(state.statusMessage)
+        .task {
+            await state.bootstrap()
+        }
+        .navigationTitle(state.windowTitle)
+        .navigationSubtitle(state.windowSubtitle)
     }
 
+    // MARK: - Scannable Collapsible Sidebar
+
     private var sidebar: some View {
-        List {
-            Section("Apple Photos Library") {
+        List(selection: Binding(
+            get: { state.selectedGroupID },
+            set: { newID in
+                let group = state.groups.first { $0.id == newID }
+                state.selectGroup(group)
+            }
+        )) {
+            Section(isExpanded: $state.isPhotosSectionExpanded) {
                 if state.photosAccess.canRead {
                     ForEach(state.photosAlbums) { album in
+                        let isActive = state.activeSource == .photosAlbum(album)
                         Button {
-                            Task { await state.openPhotosAlbum(album) }
+                            state.openPhotosAlbum(album)
                         } label: {
                             HStack {
                                 Label(album.title, systemImage: album.systemImage)
+                                    .fontWeight(isActive ? .semibold : .regular)
                                 Spacer()
                                 Text("\(album.estimatedCount)")
-                                    .font(.caption)
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .listRowBackground(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
+                        .accessibilityLabel("\(album.title) album, \(album.estimatedCount) items")
                     }
                 } else {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Connect your Apple Photos library via PhotoKit to browse RAW albums non-destructively.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("Connect Apple Photos") {
+                    HStack(spacing: 8) {
+                        Button("Connect Photos…") {
                             Task { await state.connectPhotosLibrary() }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
+
+                        if state.photosAccess == .denied {
+                            Button("Privacy…") {
+                                state.openSystemPhotosPrivacySettings()
+                            }
+                            .buttonStyle(.plain)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
                     }
-                    .padding(.vertical, 4)
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                HStack {
+                    Text("Apple Photos")
+                    if state.isRefreshingAlbums {
+                        Spacer()
+                        ProgressView().controlSize(.mini)
+                    }
                 }
             }
 
-            Section("Local Folders") {
-                Button {
-                    state.promptOpenFolder()
-                } label: {
-                    Label("Open Shoot Folder…", systemImage: "folder")
-                }
-                .buttonStyle(.plain)
-
-                ForEach(state.recentFolders, id: \.self) { folder in
-                    Button {
-                        Task { await state.openFolder(folder) }
-                    } label: {
-                        Label(folder.lastPathComponent, systemImage: "externaldrive")
+            if !state.recentFolders.isEmpty {
+                Section("Recent Folders", isExpanded: $state.isFoldersSectionExpanded) {
+                    ForEach(state.recentFolders, id: \.self) { folder in
+                        let isActive = state.activeSource == .localFolder(folder)
+                        Button {
+                            state.openFolder(folder)
+                        } label: {
+                            Label(folder.lastPathComponent, systemImage: "folder")
+                                .fontWeight(isActive ? .semibold : .regular)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
             if !state.groups.isEmpty {
-                Section("Groups") {
-                    Picker("Filter", selection: $state.groupFilter) {
-                        ForEach(GroupFilter.allCases) { filter in
-                            Text(filter.rawValue).tag(filter)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-
+                Section(state.groupFilter == .all ? "Groups" : state.groupFilter.rawValue) {
                     ForEach(state.filteredGroups) { group in
-                        Button {
-                            state.selectGroup(group)
-                        } label: {
-                            HStack {
-                                Label(
-                                    group.customTitle ?? "\(group.kind.displayName)",
-                                    systemImage: group.kind.systemImage
-                                )
-                                Spacer()
-                                Text("\(group.count)")
-                                    .font(.caption.monospacedDigit())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1)
-                                    .background(.quaternary, in: Capsule())
-                            }
-                            .padding(.vertical, 2)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(
-                            state.selectedGroupID == group.id
-                                ? Color.accentColor.opacity(0.18)
-                                : Color.clear
-                        )
+                        SidebarGroupRow(state: state, group: group)
+                            .tag(Optional(group.id))
                     }
                 }
             }
         }
         .listStyle(.sidebar)
     }
+
+    // MARK: - Main Canvas & Floating Pixelmator-Style HUD
 
     private var canvasColumn: some View {
         VStack(spacing: 0) {
@@ -172,48 +203,43 @@ public struct KestrelRootView: View {
                         texture: state.activeTexture,
                         zoomScale: $state.zoomScale,
                         panOffset: $state.panOffset,
+                        drawableSize: $state.viewportDrawableSize,
                         exposureEV: state.exposureEV,
                         focusPeaking: state.showFocusPeaking,
-                        onDoubleClick: { state.toggleZoom100() }
+                        accessibilityDescription: canvasAccessibilityLabel,
+                        onDoubleClick: { state.toggleZoom100() },
+                        onHighZoomRequested: { state.upgradeToFullSensorIfNeeded() }
                     )
                 } else if let fallback = state.activeFallbackImage {
                     Image(decorative: fallback, scale: 1.0)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .padding(16)
+                        .accessibilityLabel(canvasAccessibilityLabel)
                 } else if state.isLoadingSource {
-                    ProgressView("Scanning photos…")
-                        .foregroundStyle(.white)
+                    ProgressView()
+                        .controlSize(.regular)
                 } else {
-                    ContentUnavailableView {
-                        Label("Welcome to Kestrel", systemImage: "camera.aperture")
-                            .foregroundStyle(.white)
-                    } description: {
-                        Text("Connect your Apple Photos library in the sidebar or drop a RAW folder here.")
-                            .foregroundStyle(.secondary)
-                    } actions: {
-                        HStack(spacing: 12) {
-                            if !state.photosAccess.canRead {
-                                Button("Connect Apple Photos") {
-                                    Task { await state.connectPhotosLibrary() }
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-                            Button("Open Folder…") {
-                                state.promptOpenFolder()
-                            }
-                        }
-                    }
+                    emptyOnboardingCanvas
                 }
 
-                if state.isDecodingFullImage {
+                // Visual drop-target accent border when dragging a shoot folder over the window.
+                if state.isDropTargeted {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
+                        .padding(12)
+                        .allowsHitTesting(false)
+                }
+
+                // Quiet top-right pill ONLY when fetching an offloaded RAW over iCloud network.
+                if let pct = state.downloadProgress {
                     VStack {
                         HStack {
                             Spacer()
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
-                                Text("GPU RAW Decode")
-                                    .font(.caption)
+                                Text("Downloading \(Int((pct * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit())
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
@@ -224,27 +250,101 @@ public struct KestrelRootView: View {
                     }
                 }
 
-                if let error = state.errorMessage {
-                    VStack {
-                        Spacer()
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.white)
+                // Pixelmator-style bottom-center HUD pill (transient action confirmation or clickable zoom pill).
+                VStack {
+                    Spacer()
+                    if let error = state.errorMessage {
+                        errorCapsule(error)
+                            .padding(.bottom, 14)
+                    } else if let hud = state.transientHUDMessage {
+                        Text(hud)
+                            .font(.caption.weight(.medium))
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(.red.opacity(0.82), in: Capsule())
-                            .padding(14)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.bottom, 14)
+                            .allowsHitTesting(false)
+                    } else if state.zoomScale > 1.05 {
+                        Button {
+                            state.resetViewportTransform()
+                        } label: {
+                            Text("\(state.formattedZoomPercentage) · Fit")
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(.ultraThinMaterial, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to return to Fit View")
+                        .padding(.bottom, 14)
                     }
                 }
             }
+            .environment(\.colorScheme, .dark)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            if !state.displayedFilmstripAssets.isEmpty {
+            // Auto-collapse filmstrip on single-photo groups so Singles get 100% vertical canvas height.
+            if state.displayedFilmstripAssets.count > 1 {
                 Divider()
                 FilmstripView(state: state)
             }
         }
-        .frame(minWidth: 520, minHeight: 420)
+        .frame(minWidth: 540, minHeight: 420)
+    }
+
+    private var emptyOnboardingCanvas: some View {
+        ContentUnavailableView {
+            Label("Open a Shoot to Begin", systemImage: "camera.aperture")
+        } description: {
+            Text("Drop a RAW shoot folder onto this window, or connect your Apple Photos library.")
+        } actions: {
+            HStack(spacing: 12) {
+                Button("Open Shoot Folder…") {
+                    state.promptOpenFolder()
+                }
+                .buttonStyle(.borderedProminent)
+
+                if !state.photosAccess.canRead {
+                    Button("Connect Apple Photos") {
+                        Task { await state.connectPhotosLibrary() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
+    private func errorCapsule(_ error: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(error)
+                .font(.caption)
+                .lineLimit(2)
+            if state.photosAccess == .denied {
+                Button("Open Settings") {
+                    state.openSystemPhotosPrivacySettings()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+            Button {
+                state.dismissError()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss error")
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.red.opacity(0.86), in: Capsule())
+    }
+
+    private var canvasAccessibilityLabel: String {
+        guard let asset = state.selectedAsset else { return "Empty photo canvas" }
+        let format = asset.metadata.isRAW ? "Camera RAW" : "Image"
+        return "\(asset.filename), \(format), flag: \(asset.pickState.rawValue)"
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -258,10 +358,118 @@ public struct KestrelRootView: View {
             if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) {
                 let folder = isDir.boolValue ? url : url.deletingLastPathComponent()
                 Task { @MainActor in
-                    await state.openFolder(folder)
+                    state.openFolder(folder)
                 }
             }
         }
         return true
+    }
+}
+
+/// Visually scannable sidebar row showing a 28×28 keyframe thumbnail, group title, capture time, and count.
+private struct SidebarGroupRow: View {
+    @Bindable var state: KestrelAppState
+    let group: PhotoGroup
+
+    var body: some View {
+        let keyAsset = state.asset(forID: group.primaryAssetID)
+        let thumb = keyAsset.flatMap { state.thumbnails[$0.id] }
+
+        HStack(spacing: 9) {
+            Group {
+                if let thumb {
+                    Image(decorative: thumb, scale: 1.0)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    ZStack {
+                        Color.secondary.opacity(0.16)
+                        Image(systemName: group.kind.systemImage)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(width: 28, height: 28)
+            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(rowTitle(keyAsset: keyAsset))
+                    .font(.subheadline)
+                    .lineLimit(1)
+                if let date = group.startDate {
+                    Text(date.formatted(date: .omitted, time: .shortened))
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if group.count > 1 {
+                Text("\(group.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 1)
+        .onAppear {
+            if let keyAsset {
+                state.requestThumbnailIfNeeded(for: keyAsset)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(group.kind.displayName), \(group.count) \(group.count == 1 ? "photo" : "photos")")
+    }
+
+    private func rowTitle(keyAsset: PhotoAsset?) -> String {
+        if let custom = group.customTitle, !custom.isEmpty {
+            return custom
+        }
+        if group.kind == .single, let name = keyAsset?.filename {
+            return name
+        }
+        return group.kind.displayName
+    }
+}
+
+/// Native macOS Settings (`⌘,`) view aligned with Apple's Human Interface Guidelines.
+public struct KestrelSettingsView: View {
+    @Bindable var state: KestrelAppState
+
+    /// Creates the macOS Settings scene content view.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    public init(state: KestrelAppState) {
+        self.state = state
+    }
+
+    public var body: some View {
+        Form {
+            Section("Grouping & Culling") {
+                HStack {
+                    Text("Max Burst Cadence Gap")
+                    Slider(value: $state.burstMaxGapSeconds, in: 0.5...6.0, step: 0.5)
+                    Text(String(format: "%.1fs", state.burstMaxGapSeconds))
+                        .monospacedDigit()
+                        .frame(width: 40, alignment: .trailing)
+                }
+            }
+
+            Section("Apple Photos & Export") {
+                Picker("Merged Master Format", selection: $state.preferredExportFormat) {
+                    ForEach(ExportMasterFormat.allCases) { fmt in
+                        Text(fmt.rawValue).tag(fmt)
+                    }
+                }
+                Text("Original camera RAW files are never modified in place.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 460, height: 230)
+        .padding(8)
     }
 }

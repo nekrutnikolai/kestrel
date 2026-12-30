@@ -92,7 +92,7 @@ Every common action is bound to standard macOS / photography muscle memory and m
   1. **General:** Default source behavior, auto-advance on pick, confirmation rules.
   2. **RAW & Performance:** Preview vs. full RAW loupe preference, export format defaults (16-bit TIFF / 10-bit HEIF / JPEG), Metal cache size limit, background indexing thermal policy.
   3. **Apple Photos:** Default destination album naming, whether to import RAW + merged masters or masters only, tag/caption mapping, optional post-import source archive folder.
-  4. **Wildlife ID & Privacy:** Manage downloaded offline Core ML species packs, enable/disable offline geo-prior, explicit opt-in toggle for online lookup, provider selection (iNaturalist / BYO VLM key stored securely in macOS Keychain), and coordinate fuzzing setting.
+  4. **Wildlife ID & Privacy:** Manage downloaded offline Core ML species packs (with automatic E5 compiled-cache cleanup), enable/disable offline geo-prior, explicit opt-in toggle for online lookup, provider selection (candidate-grounded BYO Vision-LLM key in macOS Keychain / BYO Pl@ntNet API for flora; read-only iNaturalist `/v1/taxa` reference links), and coordinate fuzzing setting.
 
 ---
 
@@ -102,3 +102,15 @@ Every common action is bound to standard macOS / photography muscle memory and m
 - **Dynamic Type & Reduced Motion:** Respects macOS font scaling in sidebar/inspector and disables zoom/crossfade animations when `accessibilityDisplayShouldReduceMotion` is enabled.
 - **Drag & Drop:** Drag any folder, SD card volume, or selection of RAW files onto the Kestrel dock icon or window to begin instant triage; drag a keeper or merged panorama out of Kestrel straight into Finder, Mail, or another app.
 - **Native Progress & Cancellation:** Long GPU operations (e.g., 25-frame 60 MP focus stack) surface a non-blocking toolbar progress popover with live stage labels (*Decoding RAWs → Aligning → Pyramid Fusion → Saving*) and clean cancellation.
+
+---
+
+## 6. Apple Photos & Pixelmator Pro Minimalist Design Contract
+
+To keep Kestrel feeling like a lightweight, fast native macOS creative instrument rather than a cluttered multi-panel dashboard:
+
+1. **Canvas-First Cold Launch:** Open directly to the Sidebar + Display P3 Metal Canvas (2-column) in `< 100 ms` with the Info Inspector collapsed by default (`I` or `⌥⌘I` opens it on demand) and zero splash/loading windows.
+2. **One Home Per Control:** Group filtering lives once in the toolbar filter menu (with filled icon state when active); viewport zoom and peaking live on the toolbar/keyboard (`Space`/`Z`, `F`) paired with a whisper-quiet Pixelmator-style bottom-center floating HUD pill rather than duplicated form rows; the bottom filmstrip auto-collapses on 1-frame Singles to maximize vertical canvas space.
+3. **Continuous One-Handed Culling Rhythm:** Window-level non-text key monitoring ensures `←`/`→`, `↑`/`↓`, `P`, `X`, `U`, `Space`, `Z`, `F`, and `I` work reliably even after clicking thumbnails or sidebar rows, and `←`/`→` steps seamlessly across group boundaries so you can cull an entire shoot continuously.
+4. **Zero Telemetry Jargon:** Never flash bit-depth/pipeline badges (like `"16-bit GPU RAW"`) on photo navigation—show progress pills only for genuine iCloud network transfers.
+5. **Contextual Phase 1–4 Workflows (No Mode Wizards):** Burst Compare (`C` 2-up locked-pan/zoom), Focus Stack (`[Merge Stack]`), Panorama (`[Stitch]`), and Species ID (quiet header in Info Inspector with 1-click popover for alternates & opt-in online verify) activate contextually on the selected group inside the same single canvas.
