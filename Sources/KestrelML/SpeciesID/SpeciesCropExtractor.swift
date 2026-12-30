@@ -1,0 +1,693 @@
+import CoreGraphics
+import CoreVideo
+import Foundation
+import KestrelCore
+import Vision
+
+/// Normalized crop and source metadata generated for multi-crop wildlife inference.
+public struct ExtractedSpeciesCrop: @unchecked Sendable {
+    /// Origin label describing how the crop was generated (e.g., `"whole"`, `"center"`, `"foreground"`, `"saliency"`).
+    public let source: String
+    /// Top-left normalized bounding rect in `[0, 1] × [0, 1]` relative to the source image.
+    public let normalizedRect: CGRect
+    /// Cropped `CGImage` ready for `224 × 224` BioCLIP encoding.
+    public let image: CGImage
+
+    /// Creates an extracted crop record.
+    ///
+    /// Args:
+    ///   source: Crop origin label.
+    ///   normalizedRect: Top-left normalized crop bounds in `[0, 1]`.
+    ///   image: Cropped `CGImage`.
+    public init(source: String, normalizedRect: CGRect, image: CGImage) {
+        self.source = source
+        self.normalizedRect = normalizedRect
+        self.image = image
+    }
+}
+
+/// Coarse Apple Vision classification signals used for domestic-dog gating, non-wildlife checks, and Tier-0 fallback.
+public struct VisionWildlifeSignals: Hashable, Sendable {
+    /// Top `VNClassifyImageRequest` labels sorted by descending confidence.
+    public let labels: [SceneClassification]
+    /// Highest domestic dog label confidence (`dog`, `puppy`, `canine_pet`, etc.).
+    public let dogConfidence: Float
+    /// Highest wild canid label confidence (`wolf`, `coyote`, `fox`, etc.).
+    public let wildCanidConfidence: Float
+    /// `true` when domestic `dog` confidence is high and outweighs wild canids (`docs/research/species-id/README.md:94`).
+    public let isLikelyDomesticDog: Bool
+    /// `true` when the scene strongly appears to be non-wildlife (buildings, vehicles, human portraits with negligible fauna/flora).
+    public let isLikelyNonWildlife: Bool
+    /// Optional human-readable diagnostic summary of the Vision signals.
+    public let diagnosticSummary: String?
+
+    /// Creates a Vision wildlife signal summary.
+    ///
+    /// Args:
+    ///   labels: Coarse Vision labels sorted by descending confidence.
+    ///   dogConfidence: Highest domestic dog confidence in `[0, 1]`.
+    ///   wildCanidConfidence: Highest wild canid confidence in `[0, 1]`.
+    ///   isLikelyDomesticDog: Whether the domestic-dog gate triggered.
+    ///   isLikelyNonWildlife: Whether strong non-wildlife scene indicators dominate.
+    ///   diagnosticSummary: Optional diagnostic text.
+    public init(
+        labels: [SceneClassification],
+        dogConfidence: Float,
+        wildCanidConfidence: Float,
+        isLikelyDomesticDog: Bool,
+        isLikelyNonWildlife: Bool,
+        diagnosticSummary: String? = nil
+    ) {
+        self.labels = labels
+        self.dogConfidence = dogConfidence
+        self.wildCanidConfidence = wildCanidConfidence
+        self.isLikelyDomesticDog = isLikelyDomesticDog
+        self.isLikelyNonWildlife = isLikelyNonWildlife
+        self.diagnosticSummary = diagnosticSummary
+    }
+}
+
+/// Effective geographic fix resolved directly from an asset or recovered from a nearby neighbor within `±2 hours`.
+public struct ResolvedSpeciesLocation: Hashable, Sendable {
+    /// Source of the resolved coordinates.
+    public enum Source: String, Sendable {
+        case directAsset
+        case neighborRecovered
+        case unavailable
+    }
+
+    public let latitude: Double?
+    public let longitude: Double?
+    public let source: Source
+    /// `true` if the asset itself had a GPS fix that was ignored due to `> 24 h` stale timestamp drift.
+    public let ignoredStaleAssetGPS: Bool
+    /// Absolute time difference in seconds to the donor neighbor when `source == .neighborRecovered`.
+    public let neighborDeltaSeconds: TimeInterval?
+
+    /// Whether usable coordinates were resolved.
+    public var hasCoordinates: Bool {
+        latitude != nil && longitude != nil
+    }
+
+    /// Creates a resolved location record.
+    ///
+    /// Args:
+    ///   latitude: Valid WGS-84 latitude in degrees, or `nil`.
+    ///   longitude: Valid WGS-84 longitude in degrees, or `nil`.
+    ///   source: Whether the fix came directly from the asset, a ±2h neighbor, or is unavailable.
+    ///   ignoredStaleAssetGPS: `true` when the asset's own GPS fix was discarded due to >24h staleness.
+    ///   neighborDeltaSeconds: Optional time delta to the neighbor asset that provided the recovered fix.
+    public init(
+        latitude: Double?,
+        longitude: Double?,
+        source: Source,
+        ignoredStaleAssetGPS: Bool = false,
+        neighborDeltaSeconds: TimeInterval? = nil
+    ) {
+        self.latitude = latitude
+        self.longitude = longitude
+        self.source = source
+        self.ignoredStaleAssetGPS = ignoredStaleAssetGPS
+        self.neighborDeltaSeconds = neighborDeltaSeconds
+    }
+}
+
+/// Multi-crop wildlife subject extractor, Vision domestic-dog gate, neighbor GPS recovery,
+/// and honest Tier-0 Vision fallback when no offline BioCLIP 2.5 pack is installed.
+public struct SpeciesCropExtractor: Sendable {
+    /// Maximum number of foreground/saliency subject crops added alongside whole-image and center crops.
+    public static let maxSubjectCrops: Int = 4
+    /// Relative expansion margin (`15%`) applied to detected foreground/salient bounding boxes.
+    public static let cropMarginFraction: CGFloat = 0.15
+    /// Maximum temporal window (`±2 hours`) for recovering missing GPS coordinates from neighbor assets.
+    public static let neighborGPSWindowSeconds: TimeInterval = 7_200
+
+    /// Creates a stateless `SpeciesCropExtractor`.
+    public init() {}
+
+    /// Extracts the empirical multi-crop ensemble from `cgImage`:
+    /// whole frame + center square crop + up to 4 subject crops from
+    /// `VNGenerateForegroundInstanceMaskRequest` and `VNGenerateObjectnessBasedSaliencyImageRequest`
+    /// with `margin = 0.15` (`docs/research/species-id/README.md`).
+    ///
+    /// Args:
+    ///   cgImage: Input preview or full-resolution `CGImage`.
+    ///
+    /// Returns:
+    ///   Ordered list of 2 to 6 `ExtractedSpeciesCrop` values (always starting with whole and center square).
+    public func extractMultiCrops(from cgImage: CGImage) -> [ExtractedSpeciesCrop] {
+        var crops: [ExtractedSpeciesCrop] = []
+        crops.reserveCapacity(2 + Self.maxSubjectCrops)
+
+        // 1. Whole frame.
+        crops.append(
+            ExtractedSpeciesCrop(
+                source: "whole",
+                normalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
+                image: cgImage
+            )
+        )
+
+        // 2. Center square crop.
+        let centerRect = Self.centerSquareNormalizedRect(width: cgImage.width, height: cgImage.height)
+        if let centerImg = Self.cropImage(cgImage, normalizedTopLeftRect: centerRect) {
+            crops.append(ExtractedSpeciesCrop(source: "center", normalizedRect: centerRect, image: centerImg))
+        }
+
+        // 3. Up to 4 subject crops from foreground instance masks + objectness saliency (margin = 0.15).
+        var subjectRects: [(source: String, rect: CGRect)] = []
+
+        let foregroundBoxes = extractForegroundInstanceBoxes(from: cgImage)
+        for box in foregroundBoxes {
+            let expanded = Self.expandNormalizedRect(box, margin: Self.cropMarginFraction)
+            if Self.isDistinctSubjectRect(expanded, existing: subjectRects.map(\.rect)) {
+                subjectRects.append(("foreground", expanded))
+            }
+            if subjectRects.count >= Self.maxSubjectCrops { break }
+        }
+
+        if subjectRects.count < Self.maxSubjectCrops {
+            let salientBoxes = extractObjectnessSaliencyBoxes(from: cgImage)
+            for box in salientBoxes {
+                let expanded = Self.expandNormalizedRect(box, margin: Self.cropMarginFraction)
+                if Self.isDistinctSubjectRect(expanded, existing: subjectRects.map(\.rect)) {
+                    subjectRects.append(("saliency", expanded))
+                }
+                if subjectRects.count >= Self.maxSubjectCrops { break }
+            }
+        }
+
+        for entry in subjectRects.prefix(Self.maxSubjectCrops) {
+            if let cropped = Self.cropImage(cgImage, normalizedTopLeftRect: entry.rect) {
+                crops.append(ExtractedSpeciesCrop(source: entry.source, normalizedRect: entry.rect, image: cropped))
+            }
+        }
+
+        return crops
+    }
+
+    /// Returns the single best tight subject crop for online verification or thumbnail preview.
+    ///
+    /// Args:
+    ///   cgImage: Source image.
+    ///
+    /// Returns:
+    ///   Best foreground/salient crop if available, falling back to center square or whole image.
+    public func extractPrimarySubjectCrop(from cgImage: CGImage) -> CGImage {
+        let crops = extractMultiCrops(from: cgImage)
+        if let subject = crops.first(where: { $0.source == "foreground" || $0.source == "saliency" }) {
+            return subject.image
+        }
+        return crops.first(where: { $0.source == "center" })?.image ?? cgImage
+    }
+
+    /// Evaluates Apple Vision `VNClassifyImageRequest` to derive the domestic-dog gate
+    /// and non-wildlife/coarse taxonomic signals.
+    ///
+    /// Args:
+    ///   cgImage: Source image to analyze on the Apple Neural Engine.
+    ///
+    /// Returns:
+    ///   `VisionWildlifeSignals` containing top labels, domestic-dog gate status, and non-wildlife flag.
+    public func analyzeVisionSignals(in cgImage: CGImage) -> VisionWildlifeSignals {
+        let request = VNClassifyImageRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        guard (try? handler.perform([request])) != nil,
+              let observations = request.results else {
+            return VisionWildlifeSignals(
+                labels: [],
+                dogConfidence: 0,
+                wildCanidConfidence: 0,
+                isLikelyDomesticDog: false,
+                isLikelyNonWildlife: false
+            )
+        }
+
+        let topLabels = observations
+            .filter { $0.confidence >= 0.05 }
+            .prefix(24)
+            .map { SceneClassification(identifier: $0.identifier.lowercased(), confidence: $0.confidence) }
+
+        return Self.evaluateVisionSignals(from: topLabels)
+    }
+
+    /// Pure evaluator transforming `VNClassifyImageRequest` labels into domestic-dog and non-wildlife gates.
+    ///
+    /// Args:
+    ///   labels: Coarse Vision labels (lowercase or mixed case) with confidences in `[0, 1]`.
+    ///
+    /// Returns:
+    ///   `VisionWildlifeSignals` with deterministic gate flags.
+    public static func evaluateVisionSignals(from labels: [SceneClassification]) -> VisionWildlifeSignals {
+        let normalized = labels
+            .map { SceneClassification(identifier: $0.identifier.lowercased(), confidence: $0.confidence) }
+            .sorted { $0.confidence > $1.confidence }
+
+        let dogKeywords: Set<String> = [
+            "dog", "puppy", "domestic_dog", "pet", "hound", "retriever", "terrier", "shepherd_dog", "spaniel", "poodle", "bulldog"
+        ]
+        let wildCanidKeywords: Set<String> = [
+            "wolf", "gray_wolf", "grey_wolf", "timber_wolf", "coyote", "fox", "red_fox", "jackal", "dingo", "wild_dog"
+        ]
+        let wildlifeKeywords: Set<String> = [
+            "bird", "mammal", "wildlife", "animal", "insect", "butterfly", "moth", "bee", "beetle", "dragonfly", "spider",
+            "reptile", "lizard", "snake", "turtle", "tortoise", "crocodile", "alligator", "amphibian", "frog", "toad", "salamander",
+            "fish", "marine_invertebrates", "plant", "flower", "tree", "cactus", "fern", "moss", "fungus", "mushroom",
+            "raptor", "owl", "hawk", "eagle", "duck", "waterfowl", "deer", "bear", "squirrel", "rabbit", "hare", "rodent",
+            "fox", "wolf", "coyote", "cat", "dog", "horse", "elk", "moose", "bison", "seal", "whale", "dolphin"
+        ]
+        let nonWildlifeKeywords: Set<String> = [
+            "building", "architecture", "skyscraper", "house", "interior", "room", "furniture",
+            "vehicle", "car", "automobile", "truck", "airplane", "train", "boat",
+            "person", "people", "human", "portrait", "crowd", "selfie", "document", "text", "screen", "screenshot", "food"
+        ]
+
+        var dogConf: Float = 0
+        var wildCanidConf: Float = 0
+        var wildlifeConf: Float = 0
+        var nonWildlifeConf: Float = 0
+
+        for label in normalized {
+            let id = label.identifier
+            if id == "dog" || dogKeywords.contains(id) || (id.contains("dog") && !id.contains("wild") && !id.contains("prairie")) {
+                dogConf = max(dogConf, label.confidence)
+            }
+            if wildCanidKeywords.contains(id) || id.contains("wolf") || id.contains("coyote") || id.contains("fox") {
+                wildCanidConf = max(wildCanidConf, label.confidence)
+            }
+            if wildlifeKeywords.contains(id) {
+                wildlifeConf = max(wildlifeConf, label.confidence)
+            }
+            if nonWildlifeKeywords.contains(id) {
+                nonWildlifeConf = max(nonWildlifeConf, label.confidence)
+            }
+        }
+
+        // Domestic-dog gate: high `dog` confidence outweighing wild canids prevents wolf mislabeling.
+        let isDomesticDog = (dogConf >= 0.45 && dogConf > wildCanidConf + 0.10)
+            || (dogConf >= 0.65 && dogConf > wildCanidConf)
+
+        let isNonWildlife = nonWildlifeConf >= 0.70 && wildlifeConf < 0.20
+
+        var notes: [String] = []
+        if isDomesticDog {
+            notes.append(String(format: "Vision domestic-dog gate active (dog %.0f%% vs wild canid %.0f%%).", dogConf * 100, wildCanidConf * 100))
+        }
+        if isNonWildlife {
+            notes.append("Vision detected a predominantly non-wildlife scene.")
+        }
+
+        return VisionWildlifeSignals(
+            labels: normalized,
+            dogConfidence: dogConf,
+            wildCanidConfidence: wildCanidConf,
+            isLikelyDomesticDog: isDomesticDog,
+            isLikelyNonWildlife: isNonWildlife,
+            diagnosticSummary: notes.isEmpty ? nil : notes.joined(separator: " ")
+        )
+    }
+
+    /// Resolves effective GPS coordinates for `asset`, ignoring stale fixes (`hasLikelyStaleGPSFix` > 24h)
+    /// and recovering missing/stale coordinates from `neighborAssets` captured within `±2 hours`.
+    ///
+    /// Args:
+    ///   asset: Target photo asset.
+    ///   neighborAssets: Neighboring assets from the same shoot/album.
+    ///
+    /// Returns:
+    ///   `ResolvedSpeciesLocation` describing the effective coordinates and provenance.
+    public static func resolveEffectiveLocation(
+        for asset: PhotoAsset,
+        neighborAssets: [PhotoAsset]
+    ) -> ResolvedSpeciesLocation {
+        let assetHasCoords = asset.metadata.latitude != nil && asset.metadata.longitude != nil
+        let assetIsStale = asset.metadata.hasLikelyStaleGPSFix
+
+        if assetHasCoords, !assetIsStale,
+           let lat = asset.metadata.latitude,
+           let lon = asset.metadata.longitude,
+           isValidCoordinate(latitude: lat, longitude: lon) {
+            return ResolvedSpeciesLocation(
+                latitude: lat,
+                longitude: lon,
+                source: .directAsset,
+                ignoredStaleAssetGPS: false
+            )
+        }
+
+        // Attempt recovery from the temporally closest valid neighbor within ±2 hours.
+        if let captureDate = asset.metadata.captureDate {
+            var bestNeighbor: (lat: Double, lon: Double, delta: TimeInterval)?
+            for neighbor in neighborAssets where neighbor.id != asset.id {
+                guard !neighbor.metadata.hasLikelyStaleGPSFix,
+                      let nLat = neighbor.metadata.latitude,
+                      let nLon = neighbor.metadata.longitude,
+                      isValidCoordinate(latitude: nLat, longitude: nLon),
+                      let nDate = neighbor.metadata.captureDate else {
+                    continue
+                }
+                let delta = abs(captureDate.timeIntervalSince(nDate))
+                guard delta <= neighborGPSWindowSeconds else { continue }
+                if let currentBest = bestNeighbor {
+                    if delta < currentBest.delta {
+                        bestNeighbor = (nLat, nLon, delta)
+                    }
+                } else {
+                    bestNeighbor = (nLat, nLon, delta)
+                }
+            }
+
+            if let recovered = bestNeighbor {
+                return ResolvedSpeciesLocation(
+                    latitude: recovered.lat,
+                    longitude: recovered.lon,
+                    source: .neighborRecovered,
+                    ignoredStaleAssetGPS: assetHasCoords && assetIsStale,
+                    neighborDeltaSeconds: recovered.delta
+                )
+            }
+        }
+
+        return ResolvedSpeciesLocation(
+            latitude: nil,
+            longitude: nil,
+            source: .unavailable,
+            ignoredStaleAssetGPS: assetHasCoords && assetIsStale
+        )
+    }
+
+    /// Produces an honest Tier-0 coarse taxonomic prediction using only Apple Vision when no
+    /// 1.2 GB BioCLIP 2.5 model pack is installed yet.
+    ///
+    /// Note:
+    ///   Explicitly reports `.classRank` or `.kingdom` and NEVER fabricates species-level names.
+    ///   Includes a diagnostic note prompting the user to install or import the BioCLIP 2.5 pack in Settings.
+    ///
+    /// Args:
+    ///   signals: Vision classification signals from `analyzeVisionSignals(in:)`.
+    ///   location: Resolved location context (appends stale-GPS or recovered-GPS note if applicable).
+    ///
+    /// Returns:
+    ///   Coarse `SpeciesPrediction` at `.classRank` or `.kingdom`.
+    public static func makeTier0FallbackPrediction(
+        signals: VisionWildlifeSignals,
+        location: ResolvedSpeciesLocation
+    ) -> SpeciesPrediction {
+        struct CoarseBucket {
+            let commonName: String
+            let scientificName: String
+            let taxonomicGroup: String
+            let rank: TaxonomicRank
+            let keywords: Set<String>
+        }
+
+        let buckets: [CoarseBucket] = [
+            CoarseBucket(
+                commonName: "Bird (Coarse Vision Group)",
+                scientificName: "Aves",
+                taxonomicGroup: "Birds",
+                rank: .classRank,
+                keywords: ["bird", "raptor", "owl", "hawk", "eagle", "waterfowl", "duck", "goose", "gull", "heron", "sparrow", "crow", "hummingbird", "woodpecker", "parrot", "pigeon", "songbird", "seabird", "shorebird", "feather"]
+            ),
+            CoarseBucket(
+                commonName: "Mammal (Coarse Vision Group)",
+                scientificName: "Mammalia",
+                taxonomicGroup: "Mammals",
+                rank: .classRank,
+                keywords: ["mammal", "dog", "cat", "wolf", "fox", "coyote", "deer", "bear", "squirrel", "rabbit", "hare", "rodent", "elk", "moose", "bison", "horse", "seal", "whale", "dolphin", "bat", "monkey", "primate", "feline", "canine", "wildlife", "fur"]
+            ),
+            CoarseBucket(
+                commonName: "Insect (Coarse Vision Group)",
+                scientificName: "Insecta",
+                taxonomicGroup: "Insects",
+                rank: .classRank,
+                keywords: ["insect", "butterfly", "moth", "bee", "wasp", "beetle", "dragonfly", "damselfly", "ant", "grasshopper", "cricket", "mantis", "fly", "mosquito", "ladybug", "bug", "caterpillar", "arthropod"]
+            ),
+            CoarseBucket(
+                commonName: "Reptile (Coarse Vision Group)",
+                scientificName: "Reptilia",
+                taxonomicGroup: "Reptiles",
+                rank: .classRank,
+                keywords: ["reptile", "lizard", "snake", "turtle", "tortoise", "gecko", "iguana", "chameleon", "crocodile", "alligator"]
+            ),
+            CoarseBucket(
+                commonName: "Amphibian (Coarse Vision Group)",
+                scientificName: "Amphibia",
+                taxonomicGroup: "Amphibians",
+                rank: .classRank,
+                keywords: ["amphibian", "frog", "toad", "salamander", "newt"]
+            ),
+            CoarseBucket(
+                commonName: "Ray-Finned Fish (Coarse Vision Group)",
+                scientificName: "Actinopterygii",
+                taxonomicGroup: "Fish",
+                rank: .classRank,
+                keywords: ["fish", "goldfish", "trout", "salmon", "shark", "ray", "marine_life"]
+            ),
+            CoarseBucket(
+                commonName: "Flora / Plant (Coarse Vision Group)",
+                scientificName: "Plantae",
+                taxonomicGroup: "Plants",
+                rank: .kingdom,
+                keywords: ["plant", "flower", "tree", "cactus", "succulent", "fern", "moss", "leaf", "foliage", "blossom", "wildflower", "shrub", "grass", "flora", "botanical"]
+            ),
+            CoarseBucket(
+                commonName: "Fungus (Coarse Vision Group)",
+                scientificName: "Fungi",
+                taxonomicGroup: "Fungi",
+                rank: .kingdom,
+                keywords: ["fungus", "mushroom", "toadstool", "lichen"]
+            )
+        ]
+
+        var scored: [(bucket: CoarseBucket, score: Double)] = []
+        for bucket in buckets {
+            var best: Float = 0
+            for label in signals.labels {
+                if bucket.keywords.contains(label.identifier) {
+                    best = max(best, label.confidence)
+                }
+            }
+            if best > 0 {
+                scored.append((bucket, Double(best)))
+            }
+        }
+        scored.sort { $0.score > $1.score }
+
+        let primary: SpeciesCandidate
+        let alternatives: [SpeciesCandidate]
+
+        if let top = scored.first {
+            // Cap Tier-0 coarse confidence at 0.85 to reinforce that fine-grained ID requires BioCLIP 2.5.
+            primary = SpeciesCandidate(
+                commonName: top.bucket.commonName,
+                scientificName: top.bucket.scientificName,
+                taxonomicGroup: top.bucket.taxonomicGroup,
+                rank: top.bucket.rank,
+                confidence: min(0.85, top.score),
+                localObservationCount: nil
+            )
+            alternatives = scored.dropFirst().prefix(2).map { item in
+                SpeciesCandidate(
+                    commonName: item.bucket.commonName,
+                    scientificName: item.bucket.scientificName,
+                    taxonomicGroup: item.bucket.taxonomicGroup,
+                    rank: item.bucket.rank,
+                    confidence: min(0.85, item.score),
+                    localObservationCount: nil
+                )
+            }
+        } else {
+            primary = SpeciesCandidate(
+                commonName: signals.isLikelyNonWildlife ? "No Wildlife Detected (Coarse Vision)" : "Unclassified Organism (Coarse Vision)",
+                scientificName: "Biota",
+                taxonomicGroup: "Other",
+                rank: .kingdom,
+                confidence: 0.20,
+                localObservationCount: nil
+            )
+            alternatives = []
+        }
+
+        var notes: [String] = [
+            "Tier-0 Apple Vision coarse grouping only (BioCLIP 2.5 model pack not installed). Install or import the offline BioCLIP 2.5 pack in Settings → Wildlife ID for fine-grained species identification."
+        ]
+        if signals.isLikelyDomesticDog {
+            notes.append("Apple Vision domestic-dog gate triggered (dog confidence \(Int((signals.dogConfidence * 100).rounded()))%).")
+        }
+        if location.ignoredStaleAssetGPS {
+            notes.append("Asset GPS fix was ignored because GPS timestamp drifted >24h from capture time.")
+        } else if location.source == .neighborRecovered, let delta = location.neighborDeltaSeconds {
+            notes.append("Recovered GPS from a neighbor photo captured \(Int((delta / 60.0).rounded())) min away.")
+        }
+
+        return SpeciesPrediction(
+            primary: primary,
+            alternatives: alternatives,
+            hasOverconfidenceWarning: false,
+            isOutOfRangeOrCaptiveWarning: false,
+            diagnosticNote: notes.joined(separator: " "),
+            isOnlineVerified: false
+        )
+    }
+
+    // MARK: - Private Vision Helpers
+
+    private func extractForegroundInstanceBoxes(from cgImage: CGImage) -> [CGRect] {
+        let request = VNGenerateForegroundInstanceMaskRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        guard (try? handler.perform([request])) != nil,
+              let obs = request.results?.first,
+              !obs.allInstances.isEmpty else {
+            return []
+        }
+
+        var boxes: [CGRect] = []
+        let instanceIndices = obs.allInstances
+
+        // Evaluate combined mask first if multiple instances, plus up to 4 individual instances.
+        var candidateSets: [IndexSet] = []
+        for idx in instanceIndices.prefix(Self.maxSubjectCrops) {
+            candidateSets.append(IndexSet(integer: idx))
+        }
+        if instanceIndices.count > 1 {
+            candidateSets.append(instanceIndices)
+        }
+
+        for set in candidateSets {
+            guard let maskBuffer = try? obs.generateMaskedImage(
+                ofInstances: set,
+                from: handler,
+                croppedToInstancesExtent: false
+            ) else {
+                continue
+            }
+            if let rect = Self.alphaBoundingRect(in: maskBuffer) {
+                boxes.append(rect)
+            }
+        }
+
+        return boxes
+    }
+
+    private func extractObjectnessSaliencyBoxes(from cgImage: CGImage) -> [CGRect] {
+        let request = VNGenerateObjectnessBasedSaliencyImageRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        guard (try? handler.perform([request])) != nil,
+              let obs = request.results?.first,
+              let objects = obs.salientObjects else {
+            return []
+        }
+
+        // Convert Vision bottom-left normalized bounding boxes to top-left normalized coordinates.
+        return objects
+            .sorted { $0.confidence > $1.confidence }
+            .prefix(Self.maxSubjectCrops)
+            .compactMap { obj -> CGRect? in
+                let bb = obj.boundingBox
+                let area = bb.width * bb.height
+                guard area >= 0.01, area <= 0.95 else { return nil }
+                return CGRect(
+                    x: max(0.0, bb.minX),
+                    y: max(0.0, 1.0 - bb.maxY),
+                    width: min(1.0, bb.width),
+                    height: min(1.0, bb.height)
+                )
+            }
+    }
+
+    private static func alphaBoundingRect(in pixelBuffer: CVPixelBuffer) -> CGRect? {
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+
+        let w = CVPixelBufferGetWidth(pixelBuffer)
+        let h = CVPixelBufferGetHeight(pixelBuffer)
+        let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        guard w >= 8, h >= 8,
+              let base = CVPixelBufferGetBaseAddress(pixelBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+            return nil
+        }
+
+        var minX = w, minY = h, maxX = -1, maxY = -1
+        let step = max(1, min(w, h) / 160)
+        for y in stride(from: 0, to: h, by: step) {
+            let row = base + y * bpr
+            for x in stride(from: 0, to: w, by: step) {
+                if row[x * 4 + 3] > 32 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+
+        guard maxX > minX, maxY > minY else { return nil }
+        let boxW = CGFloat(maxX - minX) / CGFloat(w)
+        let boxH = CGFloat(maxY - minY) / CGFloat(h)
+        guard boxW * boxH >= 0.01, boxW * boxH <= 0.95 else { return nil }
+
+        return CGRect(
+            x: CGFloat(minX) / CGFloat(w),
+            y: CGFloat(minY) / CGFloat(h),
+            width: boxW,
+            height: boxH
+        )
+    }
+
+    private static func centerSquareNormalizedRect(width: Int, height: Int) -> CGRect {
+        guard width > 0, height > 0 else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let w = CGFloat(width)
+        let h = CGFloat(height)
+        let side = min(w, h)
+        let nw = side / w
+        let nh = side / h
+        return CGRect(x: (1.0 - nw) * 0.5, y: (1.0 - nh) * 0.5, width: nw, height: nh)
+    }
+
+    private static func expandNormalizedRect(_ rect: CGRect, margin: CGFloat) -> CGRect {
+        let dx = rect.width * margin
+        let dy = rect.height * margin
+        let x0 = max(0.0, rect.minX - dx)
+        let y0 = max(0.0, rect.minY - dy)
+        let x1 = min(1.0, rect.maxX + dx)
+        let y1 = min(1.0, rect.maxY + dy)
+        return CGRect(x: x0, y: y0, width: max(0.01, x1 - x0), height: max(0.01, y1 - y0))
+    }
+
+    private static func isDistinctSubjectRect(_ candidate: CGRect, existing: [CGRect]) -> Bool {
+        // Ignore nearly full-frame boxes that duplicate the whole image.
+        guard candidate.width * candidate.height <= 0.92 else { return false }
+        for other in existing {
+            let intersection = candidate.intersection(other)
+            if !intersection.isNull {
+                let interArea = intersection.width * intersection.height
+                let unionArea = candidate.width * candidate.height + other.width * other.height - interArea
+                if unionArea > 0, (interArea / unionArea) > 0.75 {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private static func cropImage(_ cgImage: CGImage, normalizedTopLeftRect rect: CGRect) -> CGImage? {
+        let w = CGFloat(cgImage.width)
+        let h = CGFloat(cgImage.height)
+        let pixelRect = CGRect(
+            x: (rect.minX * w).rounded(.down),
+            y: (rect.minY * h).rounded(.down),
+            width: max(8, (rect.width * w).rounded(.up)),
+            height: max(8, (rect.height * h).rounded(.up))
+        ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+        guard pixelRect.width >= 8, pixelRect.height >= 8 else { return nil }
+        return cgImage.cropping(to: pixelRect)
+    }
+
+    private static func isValidCoordinate(latitude: Double, longitude: Double) -> Bool {
+        latitude.isFinite && longitude.isFinite
+            && latitude >= -90.0 && latitude <= 90.0
+            && longitude >= -180.0 && longitude <= 180.0
+            && !(latitude == 0.0 && longitude == 0.0)
+    }
+}

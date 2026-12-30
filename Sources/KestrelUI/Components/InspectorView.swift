@@ -1,18 +1,390 @@
+import AppKit
+import CoreGraphics
 import KestrelCore
 import SwiftUI
 
+/// `@MainActor` observable controller managing wildlife species identification,
+/// popover presentation, burst label propagation with Undo/Redo, and opt-in online verification
+/// for `InspectorView` without `@State` macros.
+@MainActor
+@Observable
+final class InspectorSpeciesController {
+    private static let store = NSMapTable<KestrelAppState, InspectorSpeciesController>.weakToStrongObjects()
+
+    static func shared(for state: KestrelAppState) -> InspectorSpeciesController {
+        if let existing = store.object(forKey: state) {
+            return existing
+        }
+        let created = InspectorSpeciesController()
+        store.setObject(created, forKey: state)
+        return created
+    }
+
+    var isSpeciesPopoverPresented: Bool = false
+    var isIdentifying: Bool = false
+    var isVerifyingOnline: Bool = false
+    var speciesStatusNote: String?
+
+    private var cachedCatalog: SidecarCatalog?
+    private var activeTask: Task<Void, Never>?
+
+    private func previewCandidates(for asset: PhotoAsset, state: KestrelAppState) -> (highRes: CGImage?, fallback: CGImage?) {
+        var candidates: [CGImage] = []
+        if state.activeFrameAssetID == asset.id, let frameImg = state.activeFrame?.previewCGImage {
+            candidates.append(frameImg)
+        }
+        if state.selectedAssetID == asset.id, let fallback = state.activeFallbackImage {
+            candidates.append(fallback)
+        }
+        if let thumb = state.thumbnails[asset.id] {
+            candidates.append(thumb)
+        }
+        let largest = candidates.max { max($0.width, $0.height) < max($1.width, $1.height) }
+        if let largest, max(largest.width, largest.height) >= 1024 {
+            return (largest, largest)
+        }
+        return (nil, largest)
+    }
+
+    /// Runs offline `state.services.speciesID.identifySpecies` for the given asset and persists the label.
+    ///
+    /// Args:
+    ///   asset: Currently inspected `PhotoAsset`.
+    ///   state: Shared `KestrelAppState` coordinator.
+    func identifySpecies(for asset: PhotoAsset, state: KestrelAppState) {
+        activeTask?.cancel()
+        isIdentifying = true
+        speciesStatusNote = nil
+
+        let speciesService = state.services.speciesID
+        let photoSource = state.services.photoSource
+        let existingPreviews = previewCandidates(for: asset, state: state)
+
+        let neighborAssets: [PhotoAsset]
+        if let group = state.selectedGroup, group.assetIDs.contains(asset.id) {
+            let lookup = Dictionary(uniqueKeysWithValues: state.assets.map { ($0.id, $0) })
+            neighborAssets = group.assetIDs.compactMap { $0 == asset.id ? nil : lookup[$0] }
+        } else {
+            neighborAssets = []
+        }
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let preview: CGImage
+                if let highRes = existingPreviews.highRes {
+                    preview = highRes
+                } else {
+                    do {
+                        preview = try await photoSource.loadThumbnail(for: asset, maxPixelSize: 1280, fastFormat: false)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if let fallback = existingPreviews.fallback {
+                            preview = fallback
+                        } else {
+                            throw error
+                        }
+                    }
+                }
+                try Task.checkCancellation()
+
+                let prediction = try await speciesService.identifySpecies(
+                    for: asset,
+                    preview: preview,
+                    neighborAssets: neighborAssets
+                )
+                try Task.checkCancellation()
+
+                self.applySpeciesChange(
+                    toAssetIDs: [asset.id],
+                    label: prediction.primary.commonName,
+                    prediction: prediction,
+                    actionName: "Identify Species",
+                    hudMessage: prediction.primary.commonName,
+                    state: state
+                )
+                self.isIdentifying = false
+            } catch is CancellationError {
+                self.isIdentifying = false
+            } catch {
+                self.isIdentifying = false
+                self.speciesStatusNote = error.localizedDescription
+            }
+        }
+    }
+
+    /// Promotes an alternative taxon candidate to be the primary identification for `asset`.
+    ///
+    /// Args:
+    ///   candidate: Chosen `SpeciesCandidate` from `prediction.alternatives`.
+    ///   currentPrediction: Existing `SpeciesPrediction`.
+    ///   asset: Target `PhotoAsset`.
+    ///   state: Shared `KestrelAppState` coordinator.
+    func selectAlternative(
+        _ candidate: SpeciesCandidate,
+        from currentPrediction: SpeciesPrediction,
+        for asset: PhotoAsset,
+        state: KestrelAppState
+    ) {
+        var remaining = currentPrediction.alternatives.filter { $0.id != candidate.id }
+        remaining.insert(currentPrediction.primary, at: 0)
+
+        let updatedPrediction = SpeciesPrediction(
+            primary: candidate,
+            alternatives: remaining,
+            hasOverconfidenceWarning: false,
+            isOutOfRangeOrCaptiveWarning: currentPrediction.isOutOfRangeOrCaptiveWarning,
+            diagnosticNote: "Selected manually from top candidates.",
+            isOnlineVerified: currentPrediction.isOnlineVerified
+        )
+
+        applySpeciesChange(
+            toAssetIDs: [asset.id],
+            label: candidate.commonName,
+            prediction: updatedPrediction,
+            actionName: "Set Species to \(candidate.commonName)",
+            hudMessage: candidate.commonName,
+            state: state
+        )
+    }
+
+    /// Propagates the current species label and prediction across every photo in the active burst/group,
+    /// registering full Undo/Redo and persisting to `SidecarCatalog`.
+    ///
+    /// Args:
+    ///   asset: Currently inspected `PhotoAsset`.
+    ///   state: Shared `KestrelAppState` coordinator.
+    func applySpeciesToWholeBurst(from asset: PhotoAsset, state: KestrelAppState) {
+        guard let group = state.selectedGroup, !group.assetIDs.isEmpty else { return }
+        let prediction = state.speciesPredictions[asset.id]
+        guard let label = prediction?.primary.commonName ?? asset.speciesLabel else { return }
+
+        applySpeciesChange(
+            toAssetIDs: group.assetIDs,
+            label: label,
+            prediction: prediction,
+            actionName: "Apply Species to Burst",
+            hudMessage: "Applied \(label) to \(group.count) Photos",
+            state: state
+        )
+        isSpeciesPopoverPresented = false
+        state.isAnyModalPopoverOpen = state.showExportPopover
+    }
+
+    /// Invokes opt-in online species verification via `state.services.speciesID.verifyOnline`.
+    ///
+    /// Args:
+    ///   asset: Target `PhotoAsset`.
+    ///   prediction: Offline `SpeciesPrediction` to ground online verification.
+    ///   state: Shared `KestrelAppState` coordinator.
+    func verifyOnline(asset: PhotoAsset, prediction: SpeciesPrediction, state: KestrelAppState) {
+        guard state.enableOnlineSpeciesVerification else { return }
+        let apiKey = WildlifePreferencesStore.shared(for: state).resolvedAPIKey(for: state)
+        guard !apiKey.isEmpty else {
+            speciesStatusNote = "Add an API key in Settings (⌘,) before verifying online."
+            return
+        }
+
+        activeTask?.cancel()
+        isVerifyingOnline = true
+        speciesStatusNote = nil
+
+        let speciesService = state.services.speciesID
+        let photoSource = state.services.photoSource
+        let provider = state.preferredOnlineVerifier
+        let includeLocation = state.includeCoarseLocationOnline
+        let existingPreviews = previewCandidates(for: asset, state: state)
+
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let crop: CGImage
+                if let highRes = existingPreviews.highRes {
+                    crop = highRes
+                } else {
+                    do {
+                        crop = try await photoSource.loadThumbnail(for: asset, maxPixelSize: 1280, fastFormat: false)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if let fallback = existingPreviews.fallback {
+                            crop = fallback
+                        } else {
+                            throw error
+                        }
+                    }
+                }
+                try Task.checkCancellation()
+
+                let verified = try await speciesService.verifyOnline(
+                    asset: asset,
+                    crop: crop,
+                    offlinePrediction: prediction,
+                    provider: provider,
+                    apiKey: apiKey,
+                    includeCoarseLocation: includeLocation
+                )
+                try Task.checkCancellation()
+
+                self.applySpeciesChange(
+                    toAssetIDs: [asset.id],
+                    label: verified.primary.commonName,
+                    prediction: verified,
+                    actionName: "Verify Species Online",
+                    hudMessage: "Verified: \(verified.primary.commonName)",
+                    state: state
+                )
+                self.isVerifyingOnline = false
+            } catch is CancellationError {
+                self.isVerifyingOnline = false
+            } catch {
+                self.isVerifyingOnline = false
+                self.speciesStatusNote = error.localizedDescription
+            }
+        }
+    }
+
+    private func applySpeciesChange(
+        toAssetIDs assetIDs: [String],
+        label: String?,
+        prediction: SpeciesPrediction?,
+        actionName: String,
+        hudMessage: String,
+        state: KestrelAppState
+    ) {
+        let previousLabels = Dictionary(
+            uniqueKeysWithValues: assetIDs.map { id in
+                (id, state.asset(forID: id)?.speciesLabel)
+            }
+        )
+        let previousPredictions = Dictionary(
+            uniqueKeysWithValues: assetIDs.map { id in
+                (id, state.speciesPredictions[id])
+            }
+        )
+
+        var newLabels: [String: String?] = [:]
+        var newPredictions: [String: SpeciesPrediction?] = [:]
+        for id in assetIDs {
+            newLabels[id] = label
+            newPredictions[id] = prediction
+        }
+
+        commitSpeciesSnapshots(
+            labels: newLabels,
+            predictions: newPredictions,
+            previousLabels: previousLabels,
+            previousPredictions: previousPredictions,
+            actionName: actionName,
+            hudMessage: hudMessage,
+            state: state
+        )
+    }
+
+    private func commitSpeciesSnapshots(
+        labels: [String: String?],
+        predictions: [String: SpeciesPrediction?],
+        previousLabels: [String: String?],
+        previousPredictions: [String: SpeciesPrediction?],
+        actionName: String,
+        hudMessage: String,
+        state: KestrelAppState
+    ) {
+        var persistedPayload: [(assetID: String, pickState: PickState, speciesLabel: String?)] = []
+
+        for idx in state.assets.indices {
+            let id = state.assets[idx].id
+            if let labelUpdate = labels[id] {
+                state.assets[idx].speciesLabel = labelUpdate
+                persistedPayload.append((id, state.assets[idx].pickState, labelUpdate))
+            }
+        }
+        for (id, predUpdate) in predictions {
+            if let predUpdate {
+                state.speciesPredictions[id] = predUpdate
+            } else {
+                state.speciesPredictions.removeValue(forKey: id)
+            }
+        }
+
+        state.showTransientHUD(hudMessage)
+        persistSpeciesUpdates(persistedPayload, state: state)
+
+        state.undoManager.setActionName(actionName)
+        state.undoManager.registerUndo(withTarget: self) { target in
+            Task { @MainActor in
+                target.commitSpeciesSnapshots(
+                    labels: previousLabels,
+                    predictions: previousPredictions,
+                    previousLabels: labels,
+                    previousPredictions: predictions,
+                    actionName: actionName,
+                    hudMessage: "Undid \(actionName)",
+                    state: state
+                )
+            }
+        }
+    }
+
+    private func persistSpeciesUpdates(
+        _ updates: [(assetID: String, pickState: PickState, speciesLabel: String?)],
+        state: KestrelAppState
+    ) {
+        guard !updates.isEmpty else { return }
+        let catalogProvider = state.services.catalogProvider
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let catalog: SidecarCatalog
+                if let existing = self.cachedCatalog {
+                    catalog = existing
+                } else {
+                    let opened = try await catalogProvider()
+                    self.cachedCatalog = opened
+                    catalog = opened
+                }
+                for item in updates {
+                    try await catalog.saveState(
+                        assetID: item.assetID,
+                        pickState: item.pickState,
+                        sharpnessUpdate: .unchanged,
+                        speciesUpdate: .set(item.speciesLabel)
+                    )
+                }
+            } catch {
+                self.speciesStatusNote = "Failed to save species label: \(error.localizedDescription)"
+            }
+        }
+    }
+}
+
 /// Compact Apple Photos–inspired Info & Triage Inspector (`I` / `⌥⌘I`).
 ///
-/// Eliminates duplicate toolbar toggles and raw engineering floats, presenting a clean
-/// file/date header, single-line optical summary strip, triage flag control, and EV preview slider
+/// Features a calm Wildlife Species header at the top (with interactive candidate popover,
+/// burst propagation with Undo, iNaturalist reference links, and strict opt-in online verification),
+/// paired with a clean file/date header, optical summary strip, triage flag control, and EV slider
 /// per Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
-struct InspectorView: View {
+public struct InspectorView: View {
     @Bindable var state: KestrelAppState
+    private let speciesController: InspectorSpeciesController
 
-    var body: some View {
+    /// Creates the contextual Info Inspector view bound to `KestrelAppState`.
+    ///
+    /// Args:
+    ///   state: Shared `@MainActor` `KestrelAppState` coordinator.
+    public init(state: KestrelAppState) {
+        self.state = state
+        self.speciesController = InspectorSpeciesController.shared(for: state)
+    }
+
+    public var body: some View {
         ScrollView {
             if let asset = state.selectedAsset {
                 VStack(alignment: .leading, spacing: 18) {
+                    wildlifeSpeciesSection(for: asset)
+                    Divider()
                     headerCard(for: asset)
                     Divider()
                     triageSection(for: asset)
@@ -33,6 +405,274 @@ struct InspectorView: View {
             }
         }
     }
+
+    // MARK: - Quiet Wildlife Species Header & Popover
+
+    @ViewBuilder
+    private func wildlifeSpeciesSection(for asset: PhotoAsset) -> some View {
+        let prediction = state.speciesPredictions[asset.id]
+        let commonName = prediction?.primary.commonName ?? asset.speciesLabel
+
+        VStack(alignment: .leading, spacing: 6) {
+            if let commonName, !commonName.isEmpty {
+                let hasCaution = (prediction?.isOutOfRangeOrCaptiveWarning == true)
+                    || (prediction?.hasOverconfidenceWarning == true)
+                    || (prediction?.diagnosticNote != nil && prediction?.isOnlineVerified == false)
+
+                Button {
+                    speciesController.isSpeciesPopoverPresented.toggle()
+                    state.isAnyModalPopoverOpen = speciesController.isSpeciesPopoverPresented || state.showExportPopover
+                } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(commonName)
+                                    .font(.headline)
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+
+                                if prediction?.isOnlineVerified == true {
+                                    Image(systemName: "checkmark.seal.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.green)
+                                        .help("Verified online")
+                                } else if hasCaution {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(
+                                            prediction?.isOutOfRangeOrCaptiveWarning == true ? .orange : .secondary
+                                        )
+                                        .help(
+                                            prediction?.isOutOfRangeOrCaptiveWarning == true
+                                                ? "Out-of-range or captive warning"
+                                                : "Offline model caution — click to inspect candidates"
+                                        )
+                                }
+                            }
+
+                            if let scientific = prediction?.primary.scientificName, !scientific.isEmpty {
+                                Text(scientific)
+                                    .font(.caption)
+                                    .italic()
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+
+                            if let primary = prediction?.primary {
+                                Text(speciesCaption(for: primary, verified: prediction?.isOnlineVerified == true))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .padding(.top, 4)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .popover(
+                    isPresented: Binding(
+                        get: { speciesController.isSpeciesPopoverPresented },
+                        set: { newValue in
+                            speciesController.isSpeciesPopoverPresented = newValue
+                            state.isAnyModalPopoverOpen = newValue || state.showExportPopover
+                        }
+                    ),
+                    arrowEdge: .leading
+                ) {
+                    speciesPopoverContent(for: asset, commonName: commonName, prediction: prediction)
+                }
+                .accessibilityLabel("Wildlife species: \(commonName)")
+                .accessibilityHint("Opens species candidates and burst options")
+            } else {
+                HStack(spacing: 8) {
+                    Button {
+                        speciesController.identifySpecies(for: asset, state: state)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if speciesController.isIdentifying {
+                                ProgressView().controlSize(.small)
+                                Text("Identifying…")
+                            } else {
+                                Image(systemName: "bird")
+                                Text("Identify Species")
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .disabled(speciesController.isIdentifying)
+                    .accessibilityLabel("Identify wildlife species offline")
+                }
+            }
+
+            if let note = speciesController.speciesStatusNote {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private func speciesPopoverContent(
+        for asset: PhotoAsset,
+        commonName: String,
+        prediction: SpeciesPrediction?
+    ) -> some View {
+        let topAlternatives = Array((prediction?.alternatives ?? []).prefix(3))
+        let burstCount = state.selectedGroup?.count ?? 1
+
+        return VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(commonName)
+                        .font(.headline)
+                    if prediction?.isOnlineVerified == true {
+                        Label("Verified", systemImage: "checkmark.seal.fill")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.green)
+                    }
+                }
+                if let primary = prediction?.primary {
+                    Text(primary.scientificName)
+                        .font(.caption)
+                        .italic()
+                        .foregroundStyle(.secondary)
+                    Text(speciesCaption(for: primary, verified: prediction?.isOnlineVerified == true))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let prediction {
+                if prediction.isOutOfRangeOrCaptiveWarning {
+                    Label("Species appears out of expected regional range or may be captive.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if let note = prediction.diagnosticNote, !note.isEmpty {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if prediction.hasOverconfidenceWarning {
+                    Label("Offline model confidence can be optimistic; check top alternatives.", systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let prediction, !topAlternatives.isEmpty {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Top Alternatives")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    ForEach(topAlternatives) { candidate in
+                        Button {
+                            speciesController.selectAlternative(
+                                candidate,
+                                from: prediction,
+                                for: asset,
+                                state: state
+                            )
+                        } label: {
+                            HStack(alignment: .firstTextBaseline) {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(candidate.commonName)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.primary)
+                                    Text(candidate.scientificName)
+                                        .font(.caption2)
+                                        .italic()
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text("\(Int((candidate.confidence * 100).rounded()))%")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 3)
+                            .padding(.horizontal, 6)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                if burstCount > 1 {
+                    Button {
+                        speciesController.applySpeciesToWholeBurst(from: asset, state: state)
+                    } label: {
+                        Label("Apply to Whole Burst (\(burstCount))", systemImage: "square.stack.3d.down.right")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 10) {
+                    if let refURL = prediction?.primary.iNaturalistReferenceURL {
+                        Link(destination: refURL) {
+                            Label("iNaturalist", systemImage: "arrow.up.right.square")
+                                .font(.caption)
+                        }
+                    }
+
+                    Spacer()
+
+                    if state.enableOnlineSpeciesVerification, let prediction {
+                        Button {
+                            speciesController.verifyOnline(asset: asset, prediction: prediction, state: state)
+                        } label: {
+                            if speciesController.isVerifyingOnline {
+                                HStack(spacing: 4) {
+                                    ProgressView().controlSize(.mini)
+                                    Text("Verifying…")
+                                        .font(.caption)
+                                }
+                            } else {
+                                Text("Verify Online…")
+                                    .font(.caption)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(speciesController.isVerifyingOnline)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 280)
+    }
+
+    private func speciesCaption(for candidate: SpeciesCandidate, verified: Bool) -> String {
+        let rankTitle = candidate.rank.rawValue.capitalized
+        let pct = Int((candidate.confidence * 100).rounded())
+        var parts = ["\(rankTitle) · \(pct)%"]
+        if let obs = candidate.localObservationCount, obs > 0 {
+            parts.append("\(obs) local obs.")
+        }
+        if verified {
+            parts.append("Online Verified")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: - Core Apple Photos–Style Metadata Sections
 
     private func headerCard(for asset: PhotoAsset) -> some View {
         VStack(alignment: .leading, spacing: 5) {

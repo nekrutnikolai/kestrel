@@ -1,0 +1,325 @@
+import CoreGraphics
+import Foundation
+import KestrelCore
+import OSLog
+
+/// Actor holding the lazily loaded 4-part BioCLIP encoder and species embedding bank for the active model pack version.
+private actor SpeciesRuntimeState {
+    private var loadedVersion: String?
+    private var encoder: BioCLIPNeuralEngineEncoder?
+    private var taxonomyBank: SpeciesTaxonomyBank?
+
+    func invalidate() {
+        loadedVersion = nil
+        encoder = nil
+        taxonomyBank = nil
+    }
+
+    func resolveRuntime(
+        for descriptor: InstalledModelPackDescriptor
+    ) async throws -> (encoder: BioCLIPNeuralEngineEncoder, bank: SpeciesTaxonomyBank?) {
+        if loadedVersion == descriptor.version, let existingEncoder = encoder {
+            return (existingEncoder, taxonomyBank)
+        }
+
+        let loadedEncoder = try await BioCLIPNeuralEngineEncoder.load(from: descriptor.directoryURL)
+        let loadedBank = try? SpeciesTaxonomyBank.load(from: descriptor.directoryURL)
+        self.loadedVersion = descriptor.version
+        self.encoder = loadedEncoder
+        self.taxonomyBank = loadedBank
+        return (loadedEncoder, loadedBank)
+    }
+}
+
+/// Production Phase 4 implementation of `SpeciesIDService` combining:
+/// 1. 4-part split BioCLIP 2.5 Huge (`ViT-H/14`, FP16) Core ML inference on the Apple Neural Engine
+///    (with `MLComputePlan >= 95%` verification and automatic `.cpuAndGPU` fallback).
+/// 2. On-demand model pack management (`importLocalModelPack` & SHA-256-verified `downloadModelPack`)
+///    and automatic cleanup of superseded `com.apple.e5rt.e5bundlecache` compiled caches.
+/// 3. Honest Tier-0 Apple Vision coarse taxonomic grouping (`rank: .classRank` / `.kingdom`) when no pack is installed.
+/// 4. Multi-crop extraction, Vision domestic-dog gating, ±2h neighbor GPS recovery (ignoring >24h stale fixes),
+///    calibrated geo-prior fusion, sparse/worldwide safeguards, `70%` taxonomic roll-up, and `>= 90%` overconfidence warnings.
+/// 5. Strict opt-in online verification (BYO Keychain-backed Candidate-Grounded Vision-LLM & Pl@ntNet v2)
+///    over EXIF-stripped `<= 1024px` crops cached by SHA-256 hash.
+public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
+    private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "LiveSpeciesIDService")
+
+    /// macOS Keychain helper for storing and retrieving BYO online verifier API keys.
+    public let apiKeyStore: SpeciesAPIKeyStore
+
+    private let packManager: SpeciesModelPackManager
+    private let runtimeState: SpeciesRuntimeState
+    private let cropExtractor: SpeciesCropExtractor
+    private let fusionClassifier: SpeciesFusionClassifier
+    private let onlineVerifier: OnlineSpeciesVerifier
+
+    /// Creates a live Phase 4 `SpeciesIDService` instance.
+    ///
+    /// All parameters have production defaults so `LiveSpeciesIDService()` can be injected directly
+    /// into `KestrelServices` with zero configuration, while still supporting isolated directories
+    /// and custom HTTP transports in unit tests.
+    ///
+    /// Args:
+    ///   modelsRootURL: Optional root directory for BioCLIP model packs (defaults to `~/Library/Application Support/Kestrel/Models`).
+    ///   cachesRootURL: Optional root directory for macOS caches (defaults to `~/Library/Caches`).
+    ///   bundleIdentifier: Optional bundle ID for E5 cache cleanup (defaults to `Bundle.main.bundleIdentifier ?? "com.nekrutnikolai.kestrel"`).
+    ///   onlineCacheDirectoryURL: Optional directory for SHA-256 cached online verifications.
+    ///   keychainServiceName: Keychain service identifier (defaults to `"com.nekrutnikolai.kestrel.species-api-key"`).
+    ///   visionLLMConfiguration: Endpoint and model configuration for BYO Vision-LLM requests.
+    ///   urlSession: `URLSession` used for model-pack downloads and online verification requests.
+    ///   onlineTransport: Optional custom HTTP transport closure for deterministic offline testing.
+    public init(
+        modelsRootURL: URL? = nil,
+        cachesRootURL: URL? = nil,
+        bundleIdentifier: String? = nil,
+        onlineCacheDirectoryURL: URL? = nil,
+        keychainServiceName: String = SpeciesAPIKeyStore.defaultServiceName,
+        visionLLMConfiguration: VisionLLMConfiguration = VisionLLMConfiguration(),
+        urlSession: URLSession = .shared,
+        onlineTransport: OnlineSpeciesVerifier.HTTPTransport? = nil
+    ) {
+        let store = SpeciesAPIKeyStore(serviceName: keychainServiceName)
+        self.apiKeyStore = store
+        self.packManager = SpeciesModelPackManager(
+            modelsRootURL: modelsRootURL,
+            cachesRootURL: cachesRootURL,
+            bundleIdentifier: bundleIdentifier,
+            urlSession: urlSession
+        )
+        self.runtimeState = SpeciesRuntimeState()
+        self.cropExtractor = SpeciesCropExtractor()
+        self.fusionClassifier = SpeciesFusionClassifier()
+        self.onlineVerifier = OnlineSpeciesVerifier(
+            keyStore: store,
+            llmConfig: visionLLMConfiguration,
+            cacheDirectoryURL: onlineCacheDirectoryURL,
+            urlSession: urlSession,
+            transport: onlineTransport
+        )
+    }
+
+    /// Returns the current installation and readiness status of the offline BioCLIP 2.5 model pack.
+    ///
+    /// Returns:
+    ///   Current `ModelPackStatus` (`.notInstalled`, `.installing`, `.ready`, or `.failed`).
+    public func modelPackStatus() async -> ModelPackStatus {
+        await packManager.status()
+    }
+
+    /// Imports an offline BioCLIP 2.5 model pack from a local directory, compiles `.mlpackage` parts if needed,
+    /// verifies `MLComputePlan` ANE placement, cleans up superseded E5 caches, and activates the pack.
+    ///
+    /// Args:
+    ///   directoryURL: Local directory containing `part0..part3.mlmodelc` (or `.mlpackage`) and species bank files.
+    ///
+    /// Returns:
+    ///   Updated `ModelPackStatus.ready(version:aneOpFraction:storagePath:)`.
+    ///
+    /// Throws:
+    ///   `SpeciesIDError` if required parts are missing or invalid.
+    public func importLocalModelPack(from directoryURL: URL) async throws -> ModelPackStatus {
+        let status = try await packManager.importLocalModelPack(from: directoryURL)
+        await runtimeState.invalidate()
+        return status
+    }
+
+    /// Downloads and SHA-256-verifies a versioned BioCLIP 2.5 model pack from a JSON manifest URL,
+    /// cleans up superseded E5 caches, and activates the pack.
+    ///
+    /// Args:
+    ///   manifestURL: URL pointing to a `SpeciesModelPackManifest` JSON file.
+    ///   onProgress: Progress callback receiving values in `[0.0, 1.0]`.
+    ///
+    /// Returns:
+    ///   Updated `ModelPackStatus.ready(version:aneOpFraction:storagePath:)`.
+    ///
+    /// Throws:
+    ///   `SpeciesIDError` on network, checksum, or packaging errors.
+    public func downloadModelPack(
+        from manifestURL: URL,
+        onProgress: @Sendable (Double) -> Void
+    ) async throws -> ModelPackStatus {
+        let status = try await packManager.downloadModelPack(from: manifestURL, onProgress: onProgress)
+        await runtimeState.invalidate()
+        return status
+    }
+
+    /// Identifies wildlife offline for `asset` using `preview` and optional temporal `neighborAssets`.
+    ///
+    /// When the 4-part BioCLIP 2.5 model pack and species bank are installed:
+    /// - Extracts whole + center + up to 4 foreground/saliency crops (`margin = 0.15`).
+    /// - Encodes crops on ANE (or `.cpuAndGPU` fallback if `MLComputePlan < 95%`).
+    /// - Recovers missing GPS from `neighborAssets` within `±2 hours` (ignoring `>24h` stale fixes).
+    /// - Applies Vision domestic-dog gating, calibrated geo-prior fusion, sparse/worldwide guards,
+    ///   `70%` taxonomic roll-up, and `>= 90%` overconfidence warnings.
+    ///
+    /// When no BioCLIP 2.5 pack is installed yet, returns an honest Tier-0 Apple Vision coarse
+    /// taxonomic group (`rank: .classRank` or `.kingdom`) prompting the user to install/import the pack.
+    ///
+    /// Args:
+    ///   asset: Target photo asset with EXIF/GPS metadata.
+    ///   preview: Decoded preview `CGImage` for crop extraction and ANE inference.
+    ///   neighborAssets: Neighboring assets from the same shoot for ±2h GPS recovery.
+    ///
+    /// Returns:
+    ///   Calibrated `SpeciesPrediction`.
+    ///
+    /// Throws:
+    ///   `SpeciesIDError` if an installed model pack fails to execute inference.
+    public func identifySpecies(
+        for asset: PhotoAsset,
+        preview: CGImage,
+        neighborAssets: [PhotoAsset]
+    ) async throws -> SpeciesPrediction {
+        let resolvedLocation = SpeciesCropExtractor.resolveEffectiveLocation(
+            for: asset,
+            neighborAssets: neighborAssets
+        )
+        let visionSignals = cropExtractor.analyzeVisionSignals(in: preview)
+
+        guard let installedPack = await packManager.currentInstalledPack() else {
+            return SpeciesCropExtractor.makeTier0FallbackPrediction(
+                signals: visionSignals,
+                location: resolvedLocation
+            )
+        }
+
+        let (encoder, optionalBank) = try await runtimeState.resolveRuntime(for: installedPack)
+        guard let bank = optionalBank else {
+            var fallback = SpeciesCropExtractor.makeTier0FallbackPrediction(
+                signals: visionSignals,
+                location: resolvedLocation
+            )
+            fallback = SpeciesPrediction(
+                primary: fallback.primary,
+                alternatives: fallback.alternatives,
+                hasOverconfidenceWarning: false,
+                isOutOfRangeOrCaptiveWarning: false,
+                diagnosticNote: "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but no species taxonomy/embeddings bank file (`species_bank.json` or `species_taxonomy.json` + `species_embeddings.fp16`) was found in \(installedPack.directoryPath). Showing Tier-0 Apple Vision coarse group.",
+                isOnlineVerified: false
+            )
+            return fallback
+        }
+
+        let crops = cropExtractor.extractMultiCrops(from: preview)
+        let embeddings = try await encoder.encodeBatch(crops.map(\.image))
+        let encoderSummary = encoder.computeSummary
+
+        return try fusionClassifier.classify(
+            cropEmbeddings: embeddings,
+            bank: bank,
+            location: resolvedLocation,
+            visionSignals: visionSignals,
+            encoderDiagnostic: encoderSummary.diagnosticMessage
+        )
+    }
+
+    /// Runs strict opt-in online verification using an EXIF-stripped `<= 1024px` JPEG crop
+    /// cached by SHA-256 crop hash.
+    ///
+    /// Args:
+    ///   asset: Source photo asset (only non-stale coarsened `0.1°` lat/lon + month are sent if `includeCoarseLocation == true`).
+    ///   crop: Subject crop `CGImage` to downscale and strip.
+    ///   offlinePrediction: Offline prediction supplying Top-5 candidate context for Vision-LLM tie-breaking.
+    ///   provider: Online verification provider (`.visionLLM` or `.plantNet`).
+    ///   apiKey: BYO API key (falls back to `apiKeyStore` in macOS Keychain when empty).
+    ///   includeCoarseLocation: Whether to include coarsened `0.1°` (~10 km) coordinates + month.
+    ///
+    /// Returns:
+    ///   Online-verified `SpeciesPrediction` (`isOnlineVerified == true`).
+    ///
+    /// Throws:
+    ///   `SpeciesIDError` on missing API key, network failure, or invalid provider response.
+    public func verifyOnline(
+        asset: PhotoAsset,
+        crop: CGImage,
+        offlinePrediction: SpeciesPrediction,
+        provider: OnlineVerifierKind,
+        apiKey: String,
+        includeCoarseLocation: Bool
+    ) async throws -> SpeciesPrediction {
+        let subjectCrop = extractPrimarySubjectCrop(from: crop)
+        return try await onlineVerifier.verifyOnline(
+            asset: asset,
+            crop: subjectCrop,
+            offlinePrediction: offlinePrediction,
+            provider: provider,
+            apiKey: apiKey,
+            includeCoarseLocation: includeCoarseLocation
+        )
+    }
+
+    /// Loads the stored BYO API key for `provider` from macOS Keychain.
+    ///
+    /// Args:
+    ///   provider: Online verification provider (`OnlineVerifierKind`).
+    ///
+    /// Returns:
+    ///   Stored non-empty API key string, or `nil` if absent or unreadable.
+    public func loadAPIKey(for provider: OnlineVerifierKind) -> String? {
+        do {
+            guard let stored = try apiKeyStore.readAPIKey(for: provider) else { return nil }
+            let trimmed = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        } catch {
+            Self.logger.warning(
+                "Failed reading API key for \(provider.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            return nil
+        }
+    }
+
+    /// Saves, updates, or deletes a BYO API key for `provider` in macOS Keychain.
+    ///
+    /// Passing `nil` or a whitespace-only string removes any stored Keychain entry for `provider`.
+    ///
+    /// Args:
+    ///   apiKey: Secret BYO API key string to persist, or `nil`/empty to delete.
+    ///   provider: Online verification provider (`OnlineVerifierKind`).
+    ///
+    /// Throws:
+    ///   `SpeciesIDError.keychainError` if the Keychain write or deletion fails.
+    public func saveAPIKey(_ apiKey: String?, for provider: OnlineVerifierKind) throws {
+        let trimmed = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if trimmed.isEmpty {
+            try apiKeyStore.deleteAPIKey(for: provider)
+        } else {
+            try apiKeyStore.saveAPIKey(trimmed, for: provider)
+        }
+    }
+
+    // MARK: - Operational Helpers
+
+    /// Extracts the tightest foreground/saliency subject crop from `preview` for opt-in online verification.
+    ///
+    /// Args:
+    ///   preview: Full-frame preview `CGImage`.
+    ///
+    /// Returns:
+    ///   Subject crop `CGImage`.
+    public func extractPrimarySubjectCrop(from preview: CGImage) -> CGImage {
+        cropExtractor.extractPrimarySubjectCrop(from: preview)
+    }
+
+    /// Manually triggers cleanup of superseded compiled Apple E5 caches in `com.apple.e5rt.e5bundlecache`.
+    ///
+    /// Returns:
+    ///   `E5CacheCleanupResult` detailing reclaimed space.
+    @discardableResult
+    public func cleanupSupersededE5Caches() async -> E5CacheCleanupResult {
+        await packManager.cleanupSupersededE5Caches()
+    }
+
+    /// Reports current disk usage of installed BioCLIP weights and macOS E5 compiled caches.
+    ///
+    /// Returns:
+    ///   Tuple `(weightsBytes, e5CacheBytes)` for display in Settings → Wildlife ID.
+    public func diskFootprintBytes() async -> (weightsBytes: Int64, e5CacheBytes: Int64) {
+        await packManager.diskFootprintBytes()
+    }
+
+    /// Clears cached online verification responses from memory and disk.
+    public func clearOnlineVerificationCache() async {
+        await onlineVerifier.clearCache()
+    }
+}

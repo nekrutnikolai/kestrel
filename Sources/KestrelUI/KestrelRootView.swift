@@ -3,14 +3,11 @@ import KestrelCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Primary macOS workspace built on `NavigationSplitView` and on-demand `.inspector(isPresented:)`.
+/// Primary macOS workspace built on `NavigationSplitView`, a centered 3-mode workspace switcher
+/// (`Gallery` `⌘1` / `G`, `Loupe` `⌘2`, `Insights` `⌘3`), and on-demand `.inspector(isPresented:)`.
 ///
 /// Inspired by Apple Photos and Pixelmator Pro and aligned with Apple's Human Interface Guidelines
-/// (https://developer.apple.com/design/human-interface-guidelines):
-/// - Canvas-first cold launch (Inspector hidden until toggled with `I` / `⌥⌘I`).
-/// - Visually scannable sidebar group rows with keyframe thumbnails and capture times.
-/// - Filmstrip auto-collapses on 1-frame Singles to maximize vertical image canvas.
-/// - Whisper-quiet Pixelmator-style floating canvas HUD pill for zoom & triage confirmation.
+/// (https://developer.apple.com/design/human-interface-guidelines).
 public struct KestrelRootView: View {
     @Bindable var state: KestrelAppState
 
@@ -27,10 +24,10 @@ public struct KestrelRootView: View {
             sidebar
                 .navigationSplitViewColumnWidth(min: 225, ideal: 255, max: 320)
         } detail: {
-            canvasColumn
+            detailWorkspace
                 .inspector(isPresented: $state.showInspector) {
                     InspectorView(state: state)
-                        .inspectorColumnWidth(min: 250, ideal: 275, max: 340)
+                        .inspectorColumnWidth(min: 255, ideal: 280, max: 350)
                 }
         }
         .toolbar {
@@ -43,6 +40,19 @@ public struct KestrelRootView: View {
                 .help("Open a local RAW shoot folder (⌘O)")
             }
 
+            if !state.assets.isEmpty {
+                ToolbarItem(placement: .principal) {
+                    Picker("Workspace View", selection: $state.workspaceMode) {
+                        ForEach(WorkspaceMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 220)
+                    .help("Switch between Gallery (⌘1 / G), Loupe (⌘2), and Insights (⌘3)")
+                }
+            }
+
             ToolbarItemGroup(placement: .primaryAction) {
                 if !state.groups.isEmpty {
                     Menu {
@@ -51,18 +61,28 @@ public struct KestrelRootView: View {
                                 Label(filter.rawValue, systemImage: filter.systemImage).tag(filter)
                             }
                         }
+                        if state.speciesFilterLabel != nil || state.insightsDrilldownFilter != nil {
+                            Divider()
+                            Button("Clear Active Filters") {
+                                state.speciesFilterLabel = nil
+                                state.clearInsightsDrilldown()
+                            }
+                        }
                     } label: {
+                        let hasCustomFilter = state.groupFilter != .all ||
+                            state.speciesFilterLabel != nil ||
+                            state.insightsDrilldownFilter != nil
                         Label(
                             state.groupFilter.rawValue,
-                            systemImage: state.groupFilter == .all
-                                ? "line.3.horizontal.decrease.circle"
-                                : "line.3.horizontal.decrease.circle.fill"
+                            systemImage: hasCustomFilter
+                                ? "line.3.horizontal.decrease.circle.fill"
+                                : "line.3.horizontal.decrease.circle"
                         )
                     }
                     .help("Filter displayed groups")
                 }
 
-                if state.selectedAsset != nil {
+                if state.workspaceMode == .loupe && state.selectedAsset != nil {
                     Toggle(isOn: $state.showFocusPeaking) {
                         Label("Focus Peaking", systemImage: "camera.metering.spot")
                     }
@@ -79,6 +99,20 @@ public struct KestrelRootView: View {
                         )
                     }
                     .help("Toggle Fit / Actual Size 1:1 (Space or Z)")
+                }
+
+                if !state.assets.isEmpty {
+                    Button {
+                        state.showExportPopover.toggle()
+                    } label: {
+                        Label("Export", systemImage: "square.and.arrow.up")
+                    }
+                    .help("Send Picks & Merged Masters to Apple Photos or Disk (⇧⌘E)")
+                    .popover(isPresented: $state.showExportPopover, arrowEdge: .bottom) {
+                        ExportPicksPopoverView(state: state) {
+                            state.showExportPopover = false
+                        }
+                    }
                 }
 
                 Button {
@@ -99,14 +133,33 @@ public struct KestrelRootView: View {
         .navigationSubtitle(state.windowSubtitle)
     }
 
+    // MARK: - Detail Workspace Dispatcher
+
+    @ViewBuilder
+    private var detailWorkspace: some View {
+        if state.assets.isEmpty {
+            loupeColumn
+        } else {
+            switch state.workspaceMode {
+            case .gallery:
+                GroupGalleryGridView(state: state)
+            case .loupe:
+                loupeColumn
+            case .insights:
+                ShootInsightsView(state: state)
+            }
+        }
+    }
+
     // MARK: - Scannable Collapsible Sidebar
 
     private var sidebar: some View {
         List(selection: Binding(
             get: { state.selectedGroupID },
             set: { newID in
-                let group = state.groups.first { $0.id == newID }
-                state.selectGroup(group)
+                if let newID, let group = state.groups.first(where: { $0.id == newID }) {
+                    state.selectGroup(group)
+                }
             }
         )) {
             Section(isExpanded: $state.isPhotosSectionExpanded) {
@@ -176,6 +229,31 @@ public struct KestrelRootView: View {
                 }
             }
 
+            let speciesList = state.discoveredSpeciesLabels
+            if !speciesList.isEmpty {
+                Section("Wildlife") {
+                    ForEach(speciesList, id: \.self) { species in
+                        let isSelected = state.speciesFilterLabel == species
+                        Button {
+                            state.speciesFilterLabel = isSelected ? nil : species
+                        } label: {
+                            HStack {
+                                Label(species, systemImage: "bird")
+                                    .fontWeight(isSelected ? .semibold : .regular)
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
             if !state.groups.isEmpty {
                 Section(state.groupFilter == .all ? "Groups" : state.groupFilter.rawValue) {
                     ForEach(state.filteredGroups) { group in
@@ -188,26 +266,32 @@ public struct KestrelRootView: View {
         .listStyle(.sidebar)
     }
 
-    // MARK: - Main Canvas & Floating Pixelmator-Style HUD
+    // MARK: - Loupe Canvas, Contextual Workflow HUDs & Floating Pill
 
-    private var canvasColumn: some View {
+    private var loupeColumn: some View {
         VStack(spacing: 0) {
             ZStack {
                 Color(red: 0.118, green: 0.118, blue: 0.125)
 
-                if state.activeFrame != nil || state.activeFallbackImage != nil {
-                    state.viewportProvider.makeViewport(
-                        frame: state.activeFrame,
-                        fallbackImage: state.activeFallbackImage,
-                        zoomScale: $state.zoomScale,
-                        panOffset: $state.panOffset,
-                        drawableSize: $state.viewportDrawableSize,
-                        exposureEV: state.exposureEV,
-                        focusPeaking: state.showFocusPeaking,
-                        accessibilityDescription: canvasAccessibilityLabel,
-                        onDoubleClick: { state.toggleZoom100() },
-                        onHighZoomRequested: { state.upgradeToFullSensorIfNeeded() }
-                    )
+                if state.isCompareModeActive && (state.selectedGroup?.count ?? 0) > 1 {
+                    LoupeCompareView(state: state)
+                } else if state.activeFrame != nil || state.activeFallbackImage != nil {
+                    ZStack {
+                        state.viewportProvider.makeViewport(
+                            frame: state.activeFrame,
+                            fallbackImage: state.activeFallbackImage,
+                            zoomScale: $state.zoomScale,
+                            panOffset: $state.panOffset,
+                            drawableSize: $state.viewportDrawableSize,
+                            exposureEV: state.exposureEV,
+                            focusPeaking: state.showFocusPeaking,
+                            accessibilityDescription: canvasAccessibilityLabel,
+                            onDoubleClick: { state.toggleZoom100() },
+                            onHighZoomRequested: { state.upgradeToFullSensorIfNeeded() }
+                        )
+
+                        MergedMasterCanvasOverlay(state: state)
+                    }
                 } else if state.isLoadingSource {
                     ProgressView()
                         .controlSize(.regular)
@@ -215,7 +299,6 @@ public struct KestrelRootView: View {
                     emptyOnboardingCanvas
                 }
 
-                // Visual drop-target accent border when dragging a shoot folder over the window.
                 if state.isDropTargeted {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [8, 6]))
@@ -242,40 +325,44 @@ public struct KestrelRootView: View {
                     }
                 }
 
-                // Pixelmator-style bottom-center HUD pill (transient action confirmation or clickable zoom pill).
-                VStack {
-                    Spacer()
-                    if let error = state.errorMessage {
-                        errorCapsule(error)
-                            .padding(.bottom, 14)
-                    } else if let hud = state.transientHUDMessage {
-                        Text(hud)
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .padding(.bottom, 14)
-                            .allowsHitTesting(false)
-                    } else if state.zoomScale > 1.05 {
-                        Button {
-                            state.resetViewportTransform()
-                        } label: {
-                            Text("\(state.formattedZoomPercentage) · Fit")
-                                .font(.caption.monospacedDigit().weight(.medium))
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 5)
+                // Bottom-center floating HUD stack (Contextual Focus Stack / Panorama / Burst HUD + transient feedback).
+                if !state.isCompareModeActive {
+                    VStack(spacing: 8) {
+                        Spacer()
+
+                        if let error = state.errorMessage {
+                            errorCapsule(error)
+                        } else if let hud = state.transientHUDMessage {
+                            Text(hud)
+                                .font(.caption.weight(.medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
                                 .background(.ultraThinMaterial, in: Capsule())
+                                .allowsHitTesting(false)
+                        } else if state.zoomScale > 1.05 {
+                            Button {
+                                state.resetViewportTransform()
+                            } label: {
+                                Text("\(state.formattedZoomPercentage) · Fit")
+                                    .font(.caption.monospacedDigit().weight(.medium))
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 5)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Click to return to Fit View")
                         }
-                        .buttonStyle(.plain)
-                        .help("Click to return to Fit View")
-                        .padding(.bottom, 14)
+
+                        if !state.assets.isEmpty {
+                            ContextualGroupWorkflowHUD(state: state)
+                        }
                     }
+                    .padding(.bottom, 12)
                 }
             }
             .environment(\.colorScheme, .dark)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Auto-collapse filmstrip on single-photo groups so Singles get 100% vertical canvas height.
             if state.displayedFilmstripAssets.count > 1 {
                 Divider()
                 FilmstripView(state: state)
@@ -459,9 +546,11 @@ public struct KestrelSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            WildlifeModelSettingsSection(state: state)
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 230)
+        .frame(width: 520, height: 480)
         .padding(8)
     }
 }

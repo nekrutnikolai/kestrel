@@ -176,7 +176,23 @@ public enum MockKestrelServices {
         }
     }
 
-    private struct MockSpeciesID: SpeciesIDService {
+    private final class MockSpeciesID: SpeciesIDService, @unchecked Sendable {
+        private let lock = NSLock()
+        private var keys: [OnlineVerifierKind: String] = [:]
+
+        func loadAPIKey(for provider: OnlineVerifierKind) -> String? {
+            lock.withLock { keys[provider] }
+        }
+
+        func saveAPIKey(_ apiKey: String?, for provider: OnlineVerifierKind) throws {
+            lock.withLock {
+                if let apiKey, !apiKey.isEmpty {
+                    keys[provider] = apiKey
+                } else {
+                    keys.removeValue(forKey: provider)
+                }
+            }
+        }
         func modelPackStatus() async -> ModelPackStatus { .notInstalled }
         func importLocalModelPack(from directoryURL: URL) async throws -> ModelPackStatus {
             .ready(version: "bioclip-2.5-local", aneOpFraction: 1.0, storagePath: directoryURL.path)

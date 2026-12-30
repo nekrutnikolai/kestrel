@@ -110,6 +110,16 @@ public final class KestrelAppState {
     // MARK: - Viewport & Inspector State (Canvas-First: Inspector Hidden on Cold Launch)
 
     public var showInspector: Bool = false
+    public var showExportPopover: Bool = false {
+        didSet {
+            if showExportPopover {
+                isAnyModalPopoverOpen = true
+            } else {
+                isAnyModalPopoverOpen = InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented
+            }
+        }
+    }
+    public var isAnyModalPopoverOpen: Bool = false
     public var galleryTileSize: Double = 210
     public var gallerySquareAspect: Bool = false
     public var zoomScale: Float = 1.0
@@ -118,13 +128,41 @@ public final class KestrelAppState {
     public var showFocusPeaking: Bool = false
     public var viewportDrawableSize: CGSize = CGSize(width: 1600, height: 1200)
 
-    // MARK: - Settings State
+    // MARK: - Settings State (Persisted via UserDefaults)
 
-    public var preferredExportFormat: ExportMasterFormat = .heif10Bit
-    public var burstMaxGapSeconds: Double = 2.0
-    public var enableOnlineSpeciesVerification: Bool = false
-    public var preferredOnlineVerifier: OnlineVerifierKind = .visionLLM
-    public var includeCoarseLocationOnline: Bool = true
+    private enum PreferenceKey {
+        static let preferredExportFormat = "kestrel.settings.preferredExportFormat"
+        static let burstMaxGapSeconds = "kestrel.settings.burstMaxGapSeconds"
+        static let enableOnlineSpeciesVerification = "kestrel.settings.enableOnlineSpeciesVerification"
+        static let preferredOnlineVerifier = "kestrel.settings.preferredOnlineVerifier"
+        static let includeCoarseLocationOnline = "kestrel.settings.includeCoarseLocationOnline"
+    }
+
+    public var preferredExportFormat: ExportMasterFormat = .heif10Bit {
+        didSet {
+            UserDefaults.standard.set(preferredExportFormat.rawValue, forKey: PreferenceKey.preferredExportFormat)
+        }
+    }
+    public var burstMaxGapSeconds: Double = 2.0 {
+        didSet {
+            UserDefaults.standard.set(burstMaxGapSeconds, forKey: PreferenceKey.burstMaxGapSeconds)
+        }
+    }
+    public var enableOnlineSpeciesVerification: Bool = false {
+        didSet {
+            UserDefaults.standard.set(enableOnlineSpeciesVerification, forKey: PreferenceKey.enableOnlineSpeciesVerification)
+        }
+    }
+    public var preferredOnlineVerifier: OnlineVerifierKind = .visionLLM {
+        didSet {
+            UserDefaults.standard.set(preferredOnlineVerifier.rawValue, forKey: PreferenceKey.preferredOnlineVerifier)
+        }
+    }
+    public var includeCoarseLocationOnline: Bool = true {
+        didSet {
+            UserDefaults.standard.set(includeCoarseLocationOnline, forKey: PreferenceKey.includeCoarseLocationOnline)
+        }
+    }
 
     // MARK: - Injected Decoupled Services
 
@@ -138,6 +176,7 @@ public final class KestrelAppState {
 
     private var sourceGeneration: UInt64 = 0
     private var sourceLoadTask: Task<Void, Never>?
+    private var groupRefinementTask: Task<Void, Never>?
     private var decodeTask: Task<Void, Never>?
     private var burstScoringTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
@@ -162,6 +201,28 @@ public final class KestrelAppState {
         self.services = services
         self.viewportProvider = viewportProvider
         self.bootstrapFactory = bootstrapFactory
+
+        let defaults = UserDefaults.standard
+        if let rawFormat = defaults.string(forKey: PreferenceKey.preferredExportFormat),
+           let parsedFormat = ExportMasterFormat(rawValue: rawFormat) {
+            self.preferredExportFormat = parsedFormat
+        }
+        if defaults.object(forKey: PreferenceKey.burstMaxGapSeconds) != nil {
+            let savedGap = defaults.double(forKey: PreferenceKey.burstMaxGapSeconds)
+            if savedGap >= 0.5 && savedGap <= 6.0 {
+                self.burstMaxGapSeconds = savedGap
+            }
+        }
+        if defaults.object(forKey: PreferenceKey.enableOnlineSpeciesVerification) != nil {
+            self.enableOnlineSpeciesVerification = defaults.bool(forKey: PreferenceKey.enableOnlineSpeciesVerification)
+        }
+        if let rawVerifier = defaults.string(forKey: PreferenceKey.preferredOnlineVerifier),
+           let parsedVerifier = OnlineVerifierKind(rawValue: rawVerifier) {
+            self.preferredOnlineVerifier = parsedVerifier
+        }
+        if defaults.object(forKey: PreferenceKey.includeCoarseLocationOnline) != nil {
+            self.includeCoarseLocationOnline = defaults.bool(forKey: PreferenceKey.includeCoarseLocationOnline)
+        }
     }
 
     /// Asynchronously initializes live services, the WAL SQLite catalog, key monitor, and initial Photos albums.
@@ -174,6 +235,7 @@ public final class KestrelAppState {
             let live = await bootstrapFactory()
             self.services = live.services
             self.viewportProvider = live.viewport
+            WildlifePreferencesStore.shared(for: self).hydrateAPIKey(for: preferredOnlineVerifier, state: self)
         }
 
         do {
@@ -208,8 +270,21 @@ public final class KestrelAppState {
         let disallowed: NSEvent.ModifierFlags = [.command, .control, .option]
         guard event.modifierFlags.intersection(disallowed).isEmpty else { return false }
 
+        if showExportPopover
+            || isAnyModalPopoverOpen
+            || InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented {
+            return false
+        }
+
         if let window = event.window {
             if window.attachedSheet != nil { return false }
+            if window.parent != nil { return false }
+            if window.level != .normal { return false }
+            if window.className.contains("Popover") { return false }
+            if window.title == "Settings"
+                || window.identifier?.rawValue.contains("Settings") == true {
+                return false
+            }
             if let responder = window.firstResponder,
                responder is NSText || responder is NSTextView {
                 return false
@@ -218,12 +293,36 @@ public final class KestrelAppState {
 
         guard !assets.isEmpty else { return false }
 
+        if workspaceMode == .insights {
+            guard let chars = event.charactersIgnoringModifiers?.lowercased(), let ch = chars.first else {
+                return false
+            }
+            switch ch {
+            case "g":
+                workspaceMode = .gallery
+                return true
+            case "i":
+                showInspector.toggle()
+                return true
+            default:
+                return false
+            }
+        }
+
         switch event.keyCode {
         case 123: // Left Arrow
-            selectAdjacentAsset(offset: -1)
+            if workspaceMode == .gallery {
+                selectAdjacentGroup(offset: -1)
+            } else {
+                selectAdjacentAsset(offset: -1)
+            }
             return true
         case 124: // Right Arrow
-            selectAdjacentAsset(offset: 1)
+            if workspaceMode == .gallery {
+                selectAdjacentGroup(offset: 1)
+            } else {
+                selectAdjacentAsset(offset: 1)
+            }
             return true
         case 126: // Up Arrow
             selectAdjacentGroup(offset: -1)
@@ -330,8 +429,21 @@ public final class KestrelAppState {
         return false
     }
 
-    /// Groups matching the active toolbar `groupFilter`, `speciesFilterLabel`, and `insightsDrilldownFilter`.
-    public var filteredGroups: [PhotoGroup] {
+    /// Sorted unique wildlife species names discovered across the active shoot (powers sidebar `By Species` filter).
+    public var discoveredSpeciesLabels: [String] {
+        var names = Set<String>()
+        for asset in assets {
+            if let pred = speciesPredictions[asset.id] {
+                names.insert(pred.primary.commonName)
+            } else if let label = asset.speciesLabel, !label.isEmpty {
+                names.insert(label)
+            }
+        }
+        return names.sorted()
+    }
+
+    /// Groups matching the active toolbar `groupFilter` and sidebar `speciesFilterLabel`.
+    private func groupsMatchingToolbarAndSpeciesFilters() -> [PhotoGroup] {
         var base: [PhotoGroup]
         switch groupFilter {
         case .all:
@@ -349,9 +461,6 @@ public final class KestrelAppState {
             base = groups.filter { $0.assetIDs.contains(where: { pickedSet.contains($0) }) }
         }
 
-        if let drill = insightsDrilldownFilter {
-            base = base.filter { drill.matchingGroupIDs.contains($0.id) }
-        }
         if let species = speciesFilterLabel {
             let matchingAssets = Set(assets.filter {
                 $0.speciesLabel == species || speciesPredictions[$0.id]?.primary.commonName == species
@@ -361,16 +470,19 @@ public final class KestrelAppState {
         return base
     }
 
+    /// Groups matching the active toolbar `groupFilter`, `speciesFilterLabel`, and `insightsDrilldownFilter`.
+    public var filteredGroups: [PhotoGroup] {
+        var base = groupsMatchingToolbarAndSpeciesFilters()
+        if let drill = insightsDrilldownFilter {
+            base = base.filter { drill.matchingGroupIDs.contains($0.id) }
+        }
+        return base
+    }
+
     /// Aggregated `ShootInsightsSnapshot` computed dynamically over currently filtered groups.
     public var currentInsightsSnapshot: ShootInsightsSnapshot {
         let lookup = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
-        let targetGroups: [PhotoGroup]
-        if groupFilter == .picked {
-            let pickedSet = Set(assets.filter { $0.pickState == .picked }.map(\.id))
-            targetGroups = groups.filter { $0.assetIDs.contains(where: { pickedSet.contains($0) }) }
-        } else {
-            targetGroups = groups
-        }
+        let targetGroups = groupsMatchingToolbarAndSpeciesFilters()
         return ShootInsightsAggregator.aggregate(
             groups: targetGroups,
             assetsByID: lookup,
@@ -576,7 +688,9 @@ public final class KestrelAppState {
            selectedGroupID != owningGroup.id {
             selectedGroupID = owningGroup.id
         }
-        resetViewportTransform()
+        if !isCompareModeActive {
+            resetViewportTransform()
+        }
 
         // Immediately clear any prior asset's rendered frame so Photo A never stays visible under Photo B.
         if activeFrameAssetID != id {
@@ -587,10 +701,29 @@ public final class KestrelAppState {
         downloadProgress = nil
         errorMessage = nil
 
-        loadFullResolution(for: id, fullSensorResolution: false)
+        loadFullResolution(for: id, fullSensorResolution: isCompareModeActive && zoomScale > 1.5)
     }
 
     public func selectAdjacentAsset(offset: Int) {
+        if isCompareModeActive,
+           let groupAssetIDs = selectedGroup?.assetIDs,
+           groupAssetIDs.count > 1 {
+            let pinnedID = compareCandidateAssetID ?? selectedGroup?.primaryAssetID
+            let challengers = groupAssetIDs.filter { $0 != pinnedID }
+            guard !challengers.isEmpty else { return }
+
+            guard let currentID = selectedAssetID,
+                  let idx = challengers.firstIndex(of: currentID) else {
+                selectAsset(id: challengers[0])
+                return
+            }
+            let nextIdx = max(0, min(challengers.count - 1, idx + offset))
+            if nextIdx != idx {
+                selectAsset(id: challengers[nextIdx])
+            }
+            return
+        }
+
         let visibleGroups = filteredGroups
         let flatAssetIDs: [String] = !visibleGroups.isEmpty
             ? visibleGroups.flatMap(\.assetIDs)
@@ -869,27 +1002,62 @@ public final class KestrelAppState {
     // MARK: - Decoupled Grouping & Burst Ranking
 
     private func applyLoadedAssets(_ loaded: [PhotoAsset], generation: UInt64) async {
+        groupRefinementTask?.cancel()
         self.assets = loaded
         self.insightsDrilldownFilter = nil
         self.speciesFilterLabel = nil
-        let photoSource = services.photoSource
-        let classified = await services.grouper.classifyGroups(
-            assets: loaded,
-            maxBurstGapSeconds: burstMaxGapSeconds
-        ) { item in
-            try await photoSource.loadThumbnail(for: item, maxPixelSize: 512, fastFormat: false)
-        }
-        guard self.sourceGeneration == generation, !Task.isCancelled else { return }
-        self.groups = classified
 
-        if let firstGroup = groups.first {
+        guard !loaded.isEmpty else {
+            self.groups = []
+            return
+        }
+
+        let grouper = services.grouper
+        let gapSeconds = burstMaxGapSeconds
+
+        // Stage 1 (<50 ms): Immediately paint baseline temporal groups & select the first frame.
+        let baselineGroups = await grouper.classifyGroups(
+            assets: loaded,
+            maxBurstGapSeconds: gapSeconds,
+            loadPreview: nil
+        )
+        guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+        self.groups = baselineGroups
+
+        if let firstGroup = baselineGroups.first {
             selectedGroupID = firstGroup.id
             if let firstAsset = firstGroup.primaryAssetID {
                 selectAsset(id: firstAsset)
             }
         }
 
-        startBackgroundBurstRanking(generation: generation)
+        // Stage 2: Refine multi-signal groups asynchronously with previews, then rank bursts.
+        let photoSource = services.photoSource
+        groupRefinementTask = Task { [weak self] in
+            guard let self else { return }
+            let refined = await grouper.classifyGroups(
+                assets: loaded,
+                maxBurstGapSeconds: gapSeconds
+            ) { item in
+                try await photoSource.loadThumbnail(for: item, maxPixelSize: 512, fastFormat: false)
+            }
+            guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+
+            let currentAssetID = self.selectedAssetID
+            self.groups = refined
+
+            if let currentAssetID,
+               let matchingGroup = refined.first(where: { $0.assetIDs.contains(currentAssetID) }) {
+                self.selectedGroupID = matchingGroup.id
+            } else if let firstGroup = refined.first {
+                self.selectedGroupID = firstGroup.id
+                if self.selectedAssetID == nil, let firstAsset = firstGroup.primaryAssetID {
+                    self.selectAsset(id: firstAsset)
+                }
+            }
+
+            self.startBackgroundBurstRanking(generation: generation)
+        }
     }
 
     private func startBackgroundBurstRanking(generation: UInt64) {
@@ -965,20 +1133,33 @@ public final class KestrelAppState {
     }
 
     private func clearCurrentImages() {
+        groupRefinementTask?.cancel()
+        groupRefinementTask = nil
         decodeTask?.cancel()
         burstScoringTask?.cancel()
+        ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)
+        LoupeCompareController.shared(for: self).teardown()
         thumbnailTasks.values.forEach { $0.cancel() }
         thumbnailTasks.removeAll()
         pendingThumbnailQueue.removeAll()
         thumbnails.removeAll()
         thumbnailLRUOrder.removeAll()
         services.imageRenderer.clearCaches()
+        assets = []
+        groups = []
+        focusStackResults.removeAll()
+        excludedFocusSliceIDs.removeAll()
+        panoramaResults.removeAll()
+        speciesPredictions.removeAll()
+        insightsDrilldownFilter = nil
+        speciesFilterLabel = nil
         activeFrame = nil
         activeFrameAssetID = nil
         activeFallbackImage = nil
         downloadProgress = nil
         isRankingBursts = false
         isCompareModeActive = false
+        compareCandidateAssetID = nil
         selectedGroupID = nil
         selectedAssetID = nil
     }

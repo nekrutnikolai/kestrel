@@ -501,6 +501,8 @@ public protocol SpeciesIDService: Sendable {
         apiKey: String,
         includeCoarseLocation: Bool
     ) async throws -> SpeciesPrediction
+    func loadAPIKey(for provider: OnlineVerifierKind) -> String?
+    func saveAPIKey(_ apiKey: String?, for provider: OnlineVerifierKind) throws
 }
 
 /// Abstracts non-destructive export to Apple Photos (`PhotoKit`) or disk folders and bi-directional Favorite write-back.

@@ -1,0 +1,551 @@
+import AppKit
+import CoreGraphics
+import KestrelCore
+import SwiftUI
+import simd
+
+/// `@MainActor` observable controller backing `LoupeCompareView` without `@State` macros.
+///
+/// Manages decoding of the pinned left-hand candidate frame, preserves locked pan/zoom
+/// coordinates across `←`/`→` challenger switches, and tracks the user's preferred winner side.
+@MainActor
+@Observable
+final class LoupeCompareController {
+    private static let store = NSMapTable<KestrelAppState, LoupeCompareController>.weakToStrongObjects()
+
+    /// Returns the per-window compare controller bound to `state`.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    ///
+    /// Returns:
+    ///   A stable `LoupeCompareController` instance scoped to the lifetime of `state`.
+    static func shared(for state: KestrelAppState) -> LoupeCompareController {
+        if let existing = store.object(forKey: state) {
+            return existing
+        }
+        let created = LoupeCompareController()
+        store.setObject(created, forKey: state)
+        return created
+    }
+
+    /// Which pane is currently highlighted as the preferred winner.
+    enum WinnerSide: Equatable {
+        case candidate
+        case challenger
+    }
+
+    var candidateFrame: RenderedFrame?
+    var candidateFrameAssetID: String?
+    var candidateFallbackImage: CGImage?
+    var isDecodingCandidate: Bool = false
+    var leftDrawableSize: CGSize = CGSize(width: 800, height: 900)
+    var winnerSide: WinnerSide = .candidate
+
+    private var candidateDecodeTask: Task<Void, Never>?
+    private var inFlightCandidateID: String?
+    private var inFlightCandidateFullSensor: Bool = false
+    private var savedLockedZoom: Float = 1.0
+    private var savedLockedPan: SIMD2<Float> = .zero
+    private var lastObservedSelectedAssetID: String?
+
+    /// Ensures a valid pinned candidate exists when compare mode becomes active and aligns
+    /// the challenger pane to an adjacent frame when both panes start on the same photo.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    func prepareCompareSession(state: KestrelAppState) {
+        let group = state.selectedGroup
+        let resolvedCandidateID = state.compareCandidateAssetID
+            ?? group?.primaryAssetID
+            ?? state.selectedAssetID
+
+        if state.compareCandidateAssetID != resolvedCandidateID {
+            state.compareCandidateAssetID = resolvedCandidateID
+        }
+
+        if let candidateID = resolvedCandidateID,
+           state.selectedAssetID == candidateID,
+           let members = group?.assetIDs,
+           members.count > 1,
+           let idx = members.firstIndex(of: candidateID) {
+            let nextIdx = (idx + 1 < members.count) ? (idx + 1) : (idx - 1)
+            state.selectAsset(id: members[nextIdx])
+        }
+
+        lastObservedSelectedAssetID = state.selectedAssetID
+        savedLockedZoom = state.zoomScale
+        savedLockedPan = state.panOffset
+        winnerSide = .candidate
+
+        if let candidateID = state.compareCandidateAssetID {
+            loadCandidateFrame(assetID: candidateID, state: state, fullSensor: state.zoomScale > 1.5)
+        }
+    }
+
+    /// Stops any in-flight candidate decode when leaving compare mode.
+    func teardown() {
+        candidateDecodeTask?.cancel()
+        candidateDecodeTask = nil
+        inFlightCandidateID = nil
+        inFlightCandidateFullSensor = false
+        isDecodingCandidate = false
+    }
+
+    /// Preserves locked zoom and pan offset when cycling the right-hand challenger frame.
+    ///
+    /// Args:
+    ///   newAssetID: Newly selected challenger asset ID.
+    ///   state: Shared `KestrelAppState` coordinator.
+    func handleSelectedAssetChanged(to newAssetID: String?, state: KestrelAppState) {
+        defer { lastObservedSelectedAssetID = newAssetID }
+        guard state.isCompareModeActive, newAssetID != lastObservedSelectedAssetID else { return }
+
+        if savedLockedZoom > 1.05, state.zoomScale <= 1.01, state.panOffset == .zero {
+            state.zoomScale = savedLockedZoom
+            state.panOffset = savedLockedPan
+            state.upgradeToFullSensorIfNeeded()
+        }
+    }
+
+    /// Records user-driven zoom or pan updates so they stay locked across challenger changes.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    func recordViewportTransform(from state: KestrelAppState) {
+        guard state.selectedAssetID == lastObservedSelectedAssetID else { return }
+        savedLockedZoom = state.zoomScale
+        savedLockedPan = state.panOffset
+    }
+
+    /// Loads preview and GPU frame buffers for the pinned left-hand candidate photo.
+    ///
+    /// Args:
+    ///   assetID: Candidate `PhotoAsset.id`.
+    ///   state: Shared `KestrelAppState` coordinator.
+    ///   fullSensor: Whether to decode full 1:1 sensor resolution.
+    func loadCandidateFrame(assetID: String, state: KestrelAppState, fullSensor: Bool) {
+        if candidateFrameAssetID == assetID,
+           let existing = candidateFrame,
+           (!fullSensor || existing.isFullSensor) {
+            return
+        }
+        if isDecodingCandidate,
+           inFlightCandidateID == assetID,
+           (!fullSensor || inFlightCandidateFullSensor) {
+            return
+        }
+
+        candidateDecodeTask?.cancel()
+        guard let asset = state.asset(forID: assetID) else {
+            candidateFrame = nil
+            candidateFrameAssetID = nil
+            candidateFallbackImage = nil
+            inFlightCandidateID = nil
+            inFlightCandidateFullSensor = false
+            return
+        }
+
+        if candidateFrameAssetID != assetID {
+            candidateFrame = nil
+            candidateFrameAssetID = nil
+        }
+        candidateFallbackImage = state.thumbnails[assetID]
+        isDecodingCandidate = true
+        inFlightCandidateID = assetID
+        inFlightCandidateFullSensor = fullSensor
+
+        let renderer = state.services.imageRenderer
+        let photoSource = state.services.photoSource
+
+        candidateDecodeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                if self.candidateFrameAssetID != assetID {
+                    if let thumb = state.thumbnails[assetID] {
+                        self.candidateFallbackImage = thumb
+                        if let preview = try? await renderer.uploadPreview(thumb),
+                           !Task.isCancelled, state.compareCandidateAssetID == assetID {
+                            self.candidateFrame = preview
+                            self.candidateFrameAssetID = assetID
+                        }
+                    } else if let fastThumb = try? await photoSource.loadThumbnail(
+                        for: asset,
+                        maxPixelSize: 640,
+                        fastFormat: true
+                    ), !Task.isCancelled, state.compareCandidateAssetID == assetID {
+                        self.candidateFallbackImage = fastThumb
+                        if let preview = try? await renderer.uploadPreview(fastThumb),
+                           !Task.isCancelled, state.compareCandidateAssetID == assetID {
+                            self.candidateFrame = preview
+                            self.candidateFrameAssetID = assetID
+                        }
+                    }
+                }
+
+                try Task.checkCancellation()
+
+                let decoded = try await renderer.decodeFrame(
+                    for: asset,
+                    fullSensor: fullSensor,
+                    onDownloadProgress: nil
+                )
+                try Task.checkCancellation()
+                guard state.compareCandidateAssetID == assetID else { return }
+
+                self.candidateFrame = decoded.frame
+                self.candidateFrameAssetID = assetID
+                self.isDecodingCandidate = false
+                self.inFlightCandidateID = nil
+                self.inFlightCandidateFullSensor = false
+            } catch is CancellationError {
+                return
+            } catch {
+                guard state.compareCandidateAssetID == assetID else { return }
+                self.isDecodingCandidate = false
+                self.inFlightCandidateID = nil
+                self.inFlightCandidateFullSensor = false
+            }
+        }
+    }
+
+    /// Upgrades the pinned candidate pane to full sensor resolution when zoomed above 1.5x.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    func upgradeCandidateToFullSensor(state: KestrelAppState) {
+        guard let candidateID = state.compareCandidateAssetID ?? state.selectedGroup?.primaryAssetID,
+              candidateFrame?.isFullSensor != true else { return }
+        loadCandidateFrame(assetID: candidateID, state: state, fullSensor: true)
+    }
+
+    /// Swaps the pinned left-hand candidate and right-hand challenger frames while keeping zoom locked.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    func swapCandidate(state: KestrelAppState) {
+        guard let currentSelectedID = state.selectedAssetID else { return }
+        let previousCandidateID = state.compareCandidateAssetID ?? state.selectedGroup?.primaryAssetID
+        guard let previousCandidateID, previousCandidateID != currentSelectedID else { return }
+
+        let zoom = state.zoomScale
+        let pan = state.panOffset
+        let previousCandidateFrame = candidateFrame
+        let previousCandidateFallback = candidateFallbackImage
+
+        // Promote the right-hand challenger to become the new left-hand candidate.
+        candidateFrame = state.activeFrame
+        candidateFrameAssetID = currentSelectedID
+        candidateFallbackImage = state.activeFallbackImage ?? state.thumbnails[currentSelectedID]
+        state.compareCandidateAssetID = currentSelectedID
+
+        // Move the prior candidate to the right-hand pane and preserve locked zoom/pan.
+        savedLockedZoom = zoom
+        savedLockedPan = pan
+        state.selectAsset(id: previousCandidateID)
+        if previousCandidateFrame != nil {
+            state.activeFrame = previousCandidateFrame
+            state.activeFrameAssetID = previousCandidateID
+            state.activeFallbackImage = previousCandidateFallback
+        }
+        state.zoomScale = zoom
+        state.panOffset = pan
+        lastObservedSelectedAssetID = previousCandidateID
+        winnerSide = .candidate
+
+        loadCandidateFrame(assetID: currentSelectedID, state: state, fullSensor: zoom > 1.5)
+        state.showTransientHUD("Swapped Candidate")
+    }
+
+    /// Marks the active winner frame as `.picked` (with Undo registration) and exits Compare Mode.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    func pickWinnerAndExit(state: KestrelAppState) {
+        let candidateID = state.compareCandidateAssetID ?? state.selectedGroup?.primaryAssetID
+        let winnerID: String?
+        switch winnerSide {
+        case .candidate:
+            winnerID = candidateID ?? state.selectedAssetID
+        case .challenger:
+            winnerID = state.selectedAssetID ?? candidateID
+        }
+
+        if let winnerID {
+            let wasAlreadyPicked = state.asset(forID: winnerID)?.pickState == .picked
+            state.setPickState(.picked, forAssetID: winnerID, advance: false)
+            if wasAlreadyPicked {
+                state.showTransientHUD("Winner Kept")
+            }
+            if state.selectedAssetID != winnerID {
+                state.selectAsset(id: winnerID)
+            }
+        }
+
+        state.isCompareModeActive = false
+        state.compareCandidateAssetID = nil
+    }
+}
+
+/// Side-by-side 2-Up Synced 100% Loupe Compare view activated via `C` (`state.isCompareModeActive`).
+///
+/// Pins the candidate frame on the left and displays the active `state.selectedAsset` on the right
+/// (cycled with `←`/`→`), sharing locked `$state.zoomScale` and `$state.panOffset` across both panes.
+/// Adheres to Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+/// with neutral dark surround chrome and a single whisper-quiet floating bottom pill.
+public struct LoupeCompareView: View {
+    @Bindable var state: KestrelAppState
+    private let controller: LoupeCompareController
+
+    /// Creates a 2-up synced compare canvas bound to `KestrelAppState`.
+    ///
+    /// Args:
+    ///   state: Shared `@MainActor` `KestrelAppState` coordinator.
+    public init(state: KestrelAppState) {
+        self.state = state
+        self.controller = LoupeCompareController.shared(for: state)
+    }
+
+    public var body: some View {
+        let candidateID = state.compareCandidateAssetID ?? state.selectedGroup?.primaryAssetID
+        let candidateAsset = state.asset(forID: candidateID)
+        let challengerAsset = state.selectedAsset
+
+        ZStack {
+            Color(red: 0.118, green: 0.118, blue: 0.125)
+
+            HStack(spacing: 1) {
+                comparePane(
+                    roleTitle: "Candidate",
+                    asset: candidateAsset,
+                    frame: controller.candidateFrame,
+                    fallbackImage: controller.candidateFallbackImage ?? candidateID.flatMap { state.thumbnails[$0] },
+                    drawableSize: Binding(
+                        get: { controller.leftDrawableSize },
+                        set: { controller.leftDrawableSize = $0 }
+                    ),
+                    isWinnerSelected: controller.winnerSide == .candidate,
+                    onSelectWinner: { controller.winnerSide = .candidate }
+                )
+
+                Rectangle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(width: 1)
+
+                comparePane(
+                    roleTitle: "Compare",
+                    asset: challengerAsset,
+                    frame: state.activeFrame,
+                    fallbackImage: state.activeFallbackImage ?? challengerAsset.flatMap { state.thumbnails[$0.id] },
+                    drawableSize: $state.viewportDrawableSize,
+                    isWinnerSelected: controller.winnerSide == .challenger,
+                    onSelectWinner: { controller.winnerSide = .challenger }
+                )
+            }
+
+            VStack {
+                Spacer()
+                floatingComparePill(
+                    canSwap: candidateID != nil && challengerAsset?.id != nil && candidateID != challengerAsset?.id
+                )
+                .padding(.bottom, 16)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+        .onAppear {
+            controller.prepareCompareSession(state: state)
+        }
+        .onDisappear {
+            controller.teardown()
+        }
+        .onChange(of: state.compareCandidateAssetID) { _, newCandidateID in
+            if let newCandidateID {
+                controller.loadCandidateFrame(
+                    assetID: newCandidateID,
+                    state: state,
+                    fullSensor: state.zoomScale > 1.5
+                )
+            }
+        }
+        .onChange(of: state.selectedAssetID) { _, newID in
+            controller.handleSelectedAssetChanged(to: newID, state: state)
+        }
+        .onChange(of: state.zoomScale) { _, newZoom in
+            controller.recordViewportTransform(from: state)
+            if newZoom > 1.5 {
+                controller.upgradeCandidateToFullSensor(state: state)
+            }
+        }
+        .onChange(of: state.panOffset) { _, _ in
+            controller.recordViewportTransform(from: state)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("2-Up Synced Compare")
+    }
+
+    private func comparePane(
+        roleTitle: String,
+        asset: PhotoAsset?,
+        frame: RenderedFrame?,
+        fallbackImage: CGImage?,
+        drawableSize: Binding<CGSize>,
+        isWinnerSelected: Bool,
+        onSelectWinner: @escaping () -> Void
+    ) -> some View {
+        let frameIndex = asset.flatMap { target in
+            state.selectedGroup?.assetIDs.firstIndex(of: target.id).map { $0 + 1 }
+        }
+        let isRecommended = asset != nil
+            && state.selectedGroup?.recommendedAssetID == asset?.id
+            && (state.selectedGroup?.count ?? 0) > 1
+
+        return ZStack(alignment: .topLeading) {
+            Color(red: 0.118, green: 0.118, blue: 0.125)
+
+            if frame != nil || fallbackImage != nil {
+                state.viewportProvider.makeViewport(
+                    frame: frame,
+                    fallbackImage: fallbackImage,
+                    zoomScale: $state.zoomScale,
+                    panOffset: $state.panOffset,
+                    drawableSize: drawableSize,
+                    exposureEV: state.exposureEV,
+                    focusPeaking: state.showFocusPeaking,
+                    accessibilityDescription: paneAccessibilityLabel(roleTitle: roleTitle, asset: asset),
+                    onDoubleClick: { state.toggleZoom100() },
+                    onHighZoomRequested: {
+                        state.upgradeToFullSensorIfNeeded()
+                        controller.upgradeCandidateToFullSensor(state: state)
+                    }
+                )
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+
+            Button(action: onSelectWinner) {
+                HStack(spacing: 6) {
+                    Text(roleTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isWinnerSelected ? Color.accentColor : .primary)
+
+                    if let frameIndex {
+                        Text("#\(frameIndex)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let filename = asset?.filename {
+                        Text(filename)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 160, alignment: .leading)
+                    }
+
+                    if isRecommended {
+                        Image(systemName: "crown.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.yellow)
+                    }
+
+                    if let pickState = asset?.pickState, pickState != .undecided {
+                        Image(systemName: pickState == .picked ? "checkmark.circle.fill" : "xmark.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(pickState == .picked ? .green : .red)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isWinnerSelected ? Color.accentColor.opacity(0.8) : Color.white.opacity(0.12),
+                            lineWidth: isWinnerSelected ? 1.5 : 0.75
+                        )
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(12)
+            .help("Click to mark this side as winner")
+            .accessibilityLabel("\(roleTitle) frame selector")
+            .accessibilityAddTraits(isWinnerSelected ? [.isButton, .isSelected] : [.isButton])
+        }
+        .overlay(
+            Rectangle()
+                .strokeBorder(
+                    isWinnerSelected ? Color.accentColor.opacity(0.45) : Color.clear,
+                    lineWidth: 2
+                )
+                .allowsHitTesting(false)
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func floatingComparePill(canSwap: Bool) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                state.toggleZoom100()
+            } label: {
+                Text(state.zoomScale > 1.05 ? "\(state.formattedZoomPercentage) · Fit" : "100%")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+            }
+            .buttonStyle(.plain)
+            .help("Toggle synced Fit / 1:1 Actual Size (Space or Z)")
+
+            Divider()
+                .frame(height: 16)
+
+            Button {
+                controller.swapCandidate(state: state)
+            } label: {
+                Label("Swap Candidate", systemImage: "arrow.left.arrow.right")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!canSwap)
+            .help("Promote the right-hand frame to be the pinned Candidate")
+
+            Button {
+                controller.pickWinnerAndExit(state: state)
+            } label: {
+                Label("Pick Winner & Done", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .keyboardShortcut(.return, modifiers: [])
+            .help("Pick the selected winner frame and exit Compare Mode (Return)")
+
+            Button {
+                state.isCompareModeActive = false
+            } label: {
+                Text("Exit")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .keyboardShortcut(.escape, modifiers: [])
+            .help("Exit Compare Mode (Esc)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.28), radius: 12, y: 4)
+    }
+
+    private func paneAccessibilityLabel(roleTitle: String, asset: PhotoAsset?) -> String {
+        guard let asset else { return "\(roleTitle) pane, no photo selected" }
+        return "\(roleTitle): \(asset.filename), flag \(asset.pickState.rawValue)"
+    }
+}

@@ -20,12 +20,9 @@ final class KestrelAppDelegate: NSObject, NSApplicationDelegate {
 
 /// Main macOS SwiftUI entry point for Kestrel.
 ///
-/// Exposes standard macOS Menu Bar commands (`File`, `View`, `Photo`, and `Settings` `⌘,`)
-/// aligned with Apple's Human Interface Guidelines
+/// Exposes standard macOS Menu Bar commands (`File`, `Edit` Undo/Redo, `View` Gallery/Loupe/Insights,
+/// `Photo`, and `Settings` `⌘,`) aligned with Apple's Human Interface Guidelines
 /// (https://developer.apple.com/design/human-interface-guidelines).
-/// Unmodified single-key culling shortcuts (`P`, `X`, `U`, `F`, `Z`, `I`, `Space`, arrows)
-/// are handled by `KestrelAppState`'s window-level non-text key monitor so they work reliably
-/// across sidebar/filmstrip/canvas clicks while never hijacking text fields.
 @main
 struct KestrelApp: App {
     @NSApplicationDelegateAdaptor(KestrelAppDelegate.self) private var appDelegate
@@ -54,18 +51,69 @@ struct KestrelApp: App {
                     Task { await appState.connectPhotosLibrary() }
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+
+                Divider()
+
+                Button("Export Picks & Masters…") {
+                    appState.showExportPopover = true
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(appState.assets.isEmpty)
+            }
+
+            CommandGroup(replacing: .undoRedo) {
+                Button("Undo") {
+                    appState.undoManager.undo()
+                }
+                .keyboardShortcut("z", modifiers: [.command])
+                .disabled(!appState.undoManager.canUndo)
+
+                Button("Redo") {
+                    appState.undoManager.redo()
+                }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!appState.undoManager.canRedo)
             }
 
             CommandGroup(after: .toolbar) {
+                Button("Gallery") {
+                    appState.workspaceMode = .gallery
+                }
+                .keyboardShortcut("1", modifiers: [.command])
+                .disabled(appState.assets.isEmpty)
+
+                Button("Loupe") {
+                    appState.workspaceMode = .loupe
+                }
+                .keyboardShortcut("2", modifiers: [.command])
+                .disabled(appState.assets.isEmpty)
+
+                Button("Insights & Map") {
+                    appState.workspaceMode = .insights
+                }
+                .keyboardShortcut("3", modifiers: [.command])
+                .disabled(appState.assets.isEmpty)
+
+                Divider()
+
                 Button(appState.showInspector ? "Hide Info Inspector" : "Show Info Inspector") {
                     appState.showInspector.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
 
+                Button(appState.isCompareModeActive ? "Exit 2-Up Compare" : "2-Up Compare") {
+                    appState.isCompareModeActive.toggle()
+                    if appState.isCompareModeActive {
+                        appState.workspaceMode = .loupe
+                    }
+                }
+                .keyboardShortcut("c", modifiers: [.command, .option])
+                .disabled((appState.selectedGroup?.count ?? 0) < 2)
+
                 Button("Actual Size (1:1)") {
                     appState.toggleZoom100()
                 }
-                .keyboardShortcut("1", modifiers: [.command])
+                .keyboardShortcut("1", modifiers: [.command, .option])
 
                 Button("Zoom to Fit") {
                     appState.resetViewportTransform()

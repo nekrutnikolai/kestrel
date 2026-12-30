@@ -10,7 +10,7 @@
 
 **Kestrel** is a native, Apple Silicon hardware-accelerated macOS app for **group-first RAW photo triage**, **focus stacking**, **panorama stitching**, and **wildlife species identification**—designed around [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines).
 
-> **Status:** Phase 0 Foundation Built — Modular SwiftPM + Metal + PhotoKit + HIG Shell
+> **Status:** Phases 0–5 Built, Decoupled & Verified on Apple M2 Metal GPU + Neural Engine
 > **Design & Code Standards:** UI follows [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines); Swift source code uses Google-style docstrings (`Args:`, `Returns:`, `Throws:`, `Note:`).
 
 ---
@@ -60,11 +60,11 @@ Kestrel flips the workflow to **group-first triage**:
 ## Quick Start (Phase 0 Build & Bundle)
 
 ```bash
-# Run Phase 0 unit, SQLite, EXIF, sharpness, and Metal verification suite (works with Command Line Tools or Xcode)
+# Run the 14-check orthogonal verification suite (Core, SQLite, EXIF, Grouping, Focus Stack, Panorama, Species ID, Export, Metal)
 swift run --build-system native --disable-sandbox KestrelVerify
 
-# Build & ad-hoc sign local dist/Kestrel.app (includes Windhover .icns + PhotoKit usage descriptions)
-./scripts/bundle-app.sh
+# Build & ad-hoc sign optimized release (-O) dist/Kestrel.app (includes Windhover .icns + PhotoKit & Dock drag-drop Info.plist)
+./scripts/bundle-app.sh release
 open dist/Kestrel.app
 ```
 

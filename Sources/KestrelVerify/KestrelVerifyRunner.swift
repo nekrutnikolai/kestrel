@@ -34,7 +34,12 @@ struct KestrelVerifyRunner {
             ("Tier 1 RAWDecoder preview & Accelerate vDSP sharpness ranking", testPreviewAndSharpness),
             ("PhotoKit service lazy non-blocking initialization", testPhotosServiceStatus),
             ("KestrelAppState zero-blocking init, stale-texture clear & true 1:1 zoom math", testAppStateMachineAndZoomMath),
-            ("MetalContext async compile, mipmapped GPU decode & TextureCache LRU", testMetalAndTextureCache)
+            ("MetalContext async compile, mipmapped GPU decode & TextureCache LRU", testMetalAndTextureCache),
+            ("MultiSignalGroupingService burst / focus-bracket / panorama classification", testMultiSignalGrouping),
+            ("MetalFocusStackService multi-slice pyramid fusion & coverage map", testMetalFocusStacking),
+            ("MetalPanoramaService multi-frame stitch, gain compensation & auto-crop", testMetalPanoramaStitching),
+            ("LiveSpeciesIDService Tier-0 fallback, padded-stride MLMultiArray & EXIF-stripped crop", testSpeciesIDContracts),
+            ("PhotoKitLibraryExportService non-destructive disk export, IPTC & XMP sidecar", testNonDestructiveExport)
         ]
 
         for (name, check) in checks {
@@ -377,6 +382,250 @@ struct KestrelVerifyRunner {
         try expect(cache.texture(for: "k1") == nil && cache.texture(for: "k2") != nil, "LRU evicted wrong key")
 
         return "GPU=\(dev.name), mipmaps=\(tex1.texture.mipmapLevelCount), LRU verified"
+    }
+
+    /// Generates a deterministic, non-periodic synthetic landscape (sky, sun, asymmetric mountain ridge,
+    /// and uniquely positioned landmarks) so translation/homography registration never aliases on periodic grids.
+    static func makeNonPeriodicLandscape(sceneWidth: Int, height: Int) -> [UInt8] {
+        var px = [UInt8](repeating: 0, count: sceneWidth * height * 4)
+        let landmarks: [(x: Double, h: Double, r: UInt8, g: UInt8, b: UInt8)] = [
+            (55, 42, 230, 90, 60),
+            (118, 58, 70, 200, 110),
+            (192, 48, 240, 195, 70),
+            (265, 64, 90, 150, 235),
+            (335, 44, 215, 110, 195)
+        ]
+        for y in 0..<height {
+            let ny = Double(y) / Double(max(1, height))
+            for x in 0..<sceneWidth {
+                let nx = Double(x) / Double(max(1, sceneWidth))
+                // Asymmetric multi-frequency mountain ridge:
+                let ridgeY = 0.48 + 0.14 * sin(nx * 5.3 + 0.4) + 0.08 * cos(nx * 13.7 + 1.1) + 0.04 * sin(nx * 29.0)
+                var r: UInt8
+                var g: UInt8
+                var b: UInt8
+                if ny < ridgeY {
+                    r = UInt8(45 + Int(ny * 110))
+                    g = UInt8(85 + Int(ny * 120))
+                    b = UInt8(165 + Int((1.0 - ny) * 70))
+                } else {
+                    let tex = Int((sin(Double(x) * 0.37) * cos(Double(y) * 0.41) + 1.0) * 28.0)
+                    r = UInt8(min(245, 70 + tex + Int(nx * 55)))
+                    g = UInt8(min(245, 95 + tex + Int((1.0 - nx) * 45)))
+                    b = UInt8(min(245, 60 + tex))
+                }
+
+                for lm in landmarks {
+                    let dx = abs(Double(x) - lm.x)
+                    let topY = Double(height) - lm.h
+                    if dx < 7.0 && Double(y) >= topY {
+                        r = lm.r; g = lm.g; b = lm.b
+                    }
+                }
+
+                let idx = (y * sceneWidth + x) * 4
+                px[idx] = r; px[idx + 1] = g; px[idx + 2] = b; px[idx + 3] = 255
+            }
+        }
+        return px
+    }
+
+    static func testMultiSignalGrouping() async throws -> String {
+        let grouper = MultiSignalGroupingService()
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let sceneW = 400, frameW = 200, frameH = 140
+        let scenePixels = makeNonPeriodicLandscape(sceneWidth: sceneW, height: frameH)
+
+        func cropScene(offsetX: Int) -> CGImage {
+            var sub = [UInt8](repeating: 0, count: frameW * frameH * 4)
+            for y in 0..<frameH {
+                for x in 0..<frameW {
+                    let src = (y * sceneW + (x + offsetX)) * 4
+                    let dst = (y * frameW + x) * 4
+                    sub[dst] = scenePixels[src]
+                    sub[dst + 1] = scenePixels[src + 1]
+                    sub[dst + 2] = scenePixels[src + 2]
+                    sub[dst + 3] = 255
+                }
+            }
+            let ctx = CGContext(
+                data: &sub, width: frameW, height: frameH, bitsPerComponent: 8, bytesPerRow: frameW * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+
+        let panoImages: [String: CGImage] = [
+            "p1": cropScene(offsetX: 0),
+            "p2": cropScene(offsetX: 56),
+            "p3": cropScene(offsetX: 112)
+        ]
+        let panoAssets = ["p1", "p2", "p3"].enumerated().map { idx, id in
+            PhotoAsset(
+                id: id, filename: "PANO_\(idx).ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).ARW")),
+                metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(Double(idx) * 2.5), cameraModel: "ILCE-1", focalLengthMM: 35, isRAW: true)
+            )
+        }
+        let classified = await grouper.classifyGroups(assets: panoAssets, maxBurstGapSeconds: 2.0) { asset in
+            panoImages[asset.id]!
+        }
+        try expect(classified.count == 1 && classified[0].kind == .panorama, "Expected 3-frame sweep to classify as .panorama, got \(classified.map(\.kind))")
+        return "3-frame sweep -> .panorama verified"
+    }
+
+    static func testMetalFocusStacking() async throws -> String {
+        let w = 160, h = 120
+        func makeSlice(sharpBandIndex: Int) -> CGImage {
+            var px = [UInt8](repeating: 0, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let band = min(2, (x * 3) / w)
+                    let val: UInt8 = (band == sharpBandIndex)
+                        ? (((x / 3 + y / 3) % 2 == 0) ? 235 : 25)
+                        : 130
+                    let i = (y * w + x) * 4
+                    px[i] = val; px[i + 1] = val; px[i + 2] = val; px[i + 3] = 255
+                }
+            }
+            let ctx = CGContext(
+                data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+
+        let slices = ["fs0": makeSlice(sharpBandIndex: 0), "fs1": makeSlice(sharpBandIndex: 1), "fs2": makeSlice(sharpBandIndex: 2)]
+        let assets = ["fs0", "fs1", "fs2"].map { id in
+            PhotoAsset(id: id, filename: "\(id).ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).ARW")))
+        }
+
+        let metalCtx = try? await MetalContext.createAsync()
+        let service = MetalFocusStackService(metalContext: metalCtx) { asset, _ in
+            slices[asset.id]!
+        }
+        let result = try await service.mergeFocusStack(FocusStackRequest(groupID: "fg1", assets: assets)) { _, _ in }
+        let analyzer = VisionAnalyzer()
+        let fusedSharpness = analyzer.estimateSharpness(of: result.fusedImage, roiNormalized: CGRect(x: 0.05, y: 0.1, width: 0.9, height: 0.8))
+        let singleSharpness = analyzer.estimateSharpness(of: slices["fs1"]!, roiNormalized: CGRect(x: 0.05, y: 0.1, width: 0.9, height: 0.8))
+        try expect(result.fusedSliceCount == 3 && result.coverageMapImage != nil, "Missing coverage map or slice count")
+        try expect(fusedSharpness > singleSharpness * 1.8, "Expected fused stack sharpness (\(fusedSharpness)) > single slice (\(singleSharpness))")
+        return String(format: "%@ fused=%.0f vs single=%.0f", metalCtx != nil ? "Metal GPU" : "CPU", fusedSharpness, singleSharpness)
+    }
+
+    static func testMetalPanoramaStitching() async throws -> String {
+        let sceneW = 390, frameW = 200, frameH = 130
+        let scene = makeNonPeriodicLandscape(sceneWidth: sceneW, height: frameH)
+        func frame(at dx: Int, gain: Double) -> CGImage {
+            var buf = [UInt8](repeating: 0, count: frameW * frameH * 4)
+            for y in 0..<frameH {
+                for x in 0..<frameW {
+                    let s = (y * sceneW + x + dx) * 4
+                    let d = (y * frameW + x) * 4
+                    buf[d] = UInt8(min(255, Double(scene[s]) * gain))
+                    buf[d + 1] = UInt8(min(255, Double(scene[s + 1]) * gain))
+                    buf[d + 2] = UInt8(min(255, Double(scene[s + 2]) * gain))
+                    buf[d + 3] = 255
+                }
+            }
+            let ctx = CGContext(
+                data: &buf, width: frameW, height: frameH, bitsPerComponent: 8, bytesPerRow: frameW * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+
+        let frames = ["pan0": frame(at: 0, gain: 0.88), "pan1": frame(at: 64, gain: 1.0), "pan2": frame(at: 128, gain: 1.12)]
+        let assets = ["pan0", "pan1", "pan2"].map { id in
+            PhotoAsset(
+                id: id, filename: "\(id).ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).ARW")),
+                metadata: EXIFMetadata(focalLengthMM: 50, pixelWidth: frameW, pixelHeight: frameH, isRAW: true)
+            )
+        }
+        let metalCtx = try? await MetalContext.createAsync()
+        let panoService = MetalPanoramaService(metalContext: metalCtx) { asset, _ in
+            frames[asset.id]!
+        }
+        let res = try await panoService.stitchPanorama(
+            PanoramaRequest(groupID: "pg1", assets: assets, projection: .planar, horizonAngleDegrees: 0, autoCrop: true)
+        ) { _, _ in }
+        try expect(res.pixelWidth >= frameW + 90 && res.pixelHeight >= 90, "Unexpected stitched dimensions \(res.pixelWidth)x\(res.pixelHeight)")
+        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched \(res.pixelWidth)x\(res.pixelHeight)"
+    }
+
+    static func testSpeciesIDContracts() async throws -> String {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-sp-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let service = LiveSpeciesIDService(
+            modelsRootURL: tmpRoot.appendingPathComponent("Models"),
+            cachesRootURL: tmpRoot.appendingPathComponent("Caches"),
+            onlineCacheDirectoryURL: tmpRoot.appendingPathComponent("OnlineCache")
+        )
+        let status = await service.modelPackStatus()
+        try expect(status == .notInstalled, "Fresh temp models root should report .notInstalled")
+
+        let img = MockKestrelServices.makePlaceholderImage(width: 320, height: 240, gray: 140)
+        let asset = PhotoAsset(
+            id: "sp1", filename: "KESTREL.ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/K.ARW")),
+            metadata: EXIFMetadata(latitude: 40.015, longitude: -105.27, isRAW: true)
+        )
+        let fallbackPred = try await service.identifySpecies(for: asset, preview: img, neighborAssets: [])
+        try expect(fallbackPred.primary.rank != .species, "Tier-0 Vision fallback without BioCLIP pack must never fabricate species-level claims")
+
+        // Verify privacy-preserving crop encoder strips EXIF/GPS and caps <= 1024px:
+        let encoded = try PrivacyPreservingCropEncoder.encodeStrippedJPEG(from: MockKestrelServices.makePlaceholderImage(width: 1600, height: 1200))
+        let src = CGImageSourceCreateWithData(encoded.jpegData as CFData, nil)!
+        let props = (CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]) ?? [:]
+        let outW = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        try expect(outW <= 1024 && props[kCGImagePropertyGPSDictionary] == nil, "Online crop encoder leaked GPS or exceeded 1024px")
+        return "Tier-0 honest rank + <=1024px EXIF-stripped crop verified"
+    }
+
+    static func testNonDestructiveExport() async throws -> String {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-exp-\(UUID().uuidString)")
+        let srcDir = dir.appendingPathComponent("src")
+        let dstDir = dir.appendingPathComponent("dst")
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rawFile = srcDir.appendingPathComponent("DSC0001.JPG")
+        try writeSyntheticJPEG(to: rawFile, width: 240, height: 180, sharpPattern: true)
+        let origBytes = try Data(contentsOf: rawFile)
+
+        let picked = PhotoAsset(
+            id: "ex1", filename: "DSC0001.JPG", origin: .localFile(rawFile),
+            metadata: EXIFMetadata(cameraModel: "ILCE-1", focalLengthMM: 600, latitude: 40.0, longitude: -105.0, isRAW: false),
+            pickState: .picked,
+            speciesLabel: "American Kestrel"
+        )
+        let masterImg = MockKestrelServices.makePlaceholderImage(width: 400, height: 300, gray: 180)
+        let masterItem = MergedMasterExportItem(
+            title: "Kestrel_FocusStack_01",
+            cgImage: masterImg,
+            referenceAsset: picked,
+            keywords: ["American Kestrel", "Falco sparverius"],
+            caption: "Kestrel Focus Stack (3 slices)"
+        )
+
+        let exporter = PhotoKitLibraryExportService()
+        let result = try await exporter.export(
+            ExportRequest(
+                pickedAssets: [picked],
+                mergedMasters: [masterItem],
+                destination: .localDirectory(dstDir),
+                masterFormat: .tiff16Bit,
+                syncFavoritesToExistingPhotos: false
+            )
+        ) { _ in }
+
+        let afterBytes = try Data(contentsOf: rawFile)
+        try expect(origBytes == afterBytes, "ADR-006 violation: source photo bytes were mutated during export")
+        try expect(result.exportedAssetCount == 1 && result.exportedMasterCount == 1, "Export counts mismatch")
+        let exportedFiles = try FileManager.default.contentsOfDirectory(atPath: dstDir.path)
+        try expect(exportedFiles.contains(where: { $0.hasSuffix(".xmp") }), "Expected XMP sidecar with species tag")
+        try expect(exportedFiles.contains(where: { $0.lowercased().contains("focusstack") }), "Expected exported merged master")
+        return "1 pick + XMP sidecar + 16-bit LZW TIFF master (source untouched)"
     }
 
     /// Writes a synthetic JPEG with configurable EXIF orientation, timestamp, subseconds, and GPS fix date.

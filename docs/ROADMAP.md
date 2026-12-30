@@ -94,36 +94,37 @@ flowchart LR
 - [x] 120 Hz Display P3 `MTKView` with exponential zoom, aspect-clamped pan, true 1:1 `100%` loupe, and mip-aware Metal Sobel focus peaking (`F`).
 - [x] Non-destructive WAL SQLite `SidecarCatalog`, baseline temporal burst grouper, ANE foreground-mask + `vDSP` burst sharpness scorer, and Apple M2 GPU verification suite.
 
-### Phase 1 — MVP: Smart Grouping, Gallery, Compare, Insights & Apple Photos Ingest (`🚧 Ready for Wave 0/1`)
+### Phase 1 — MVP: Smart Grouping, Gallery, Compare, Insights & Apple Photos Ingest (`✅ Completed`)
 - [x] WAL SQLite catalog, continuous cross-group keyboard triage, and foreground-masked `vDSP` burst sharpness scorer.
-- [ ] **Wave 0:** Decoupled `KestrelCore/Contracts` protocol boundary + `ShootInsightsAggregator` + `MockKestrelServices`.
-- [ ] **Agent 1:** Multi-signal ANE auto-grouper (**Bursts**, **Focus Brackets**, **Panoramas**, **Singles**) + manual Split/Merge/Reclassify.
-- [ ] **Agent 6:** **Group-First Gallery Grid (`G` / `⌘1`)** with stacked-card edges, multi-frame `[icon count]` pills, hover-skimming, and pinch sizing.
-- [ ] **Agent 6:** **Insights & Sightings Map (`⌘3`)** (`MapKit` clustered thumbnail pins + clickable `SwiftCharts` Focal Length and Camera & Lens filter cards; vanity shutter/ISO/aperture charts excluded).
-- [ ] **Agent 7:** **2-Up Synced 100% Compare (`C` + `Return` commit)** auto-centered on detected subject.
-- [ ] **Agent 5 & 7:** **Send Picks to Apple Photos / Disk (`⌘⇧E`)** preserving full RAW, EXIF, GPS, and IPTC tags.
+- [x] **Wave 0:** Decoupled `KestrelCore/Contracts` protocol boundary + `ShootInsightsAggregator` + `MockKestrelServices`.
+- [x] **Agent 1:** Multi-signal ANE auto-grouper (**Bursts**, **Focus Brackets**, **Panoramas**, **Singles**) + manual Split/Merge/Reclassify.
+- [x] **Agent 6:** **Group-First Gallery Grid (`G` / `⌘1`)** with stacked-card edges, multi-frame `[icon count]` pills, hover-skimming, and pinch sizing.
+- [x] **Agent 6:** **Insights & Sightings Map (`⌘3`)** (`MapKit` clustered thumbnail pins + clickable `SwiftCharts` Focal Length and Camera & Lens filter cards; vanity shutter/ISO/aperture charts excluded).
+- [x] **Agent 7:** **2-Up Synced 100% Compare (`C` + `Return` commit)** with locked pan/zoom and full-sensor 1:1 candidate upgrade.
+- [x] **Agent 5 & 7:** **Send Picks to Apple Photos / Disk (`⌘⇧E`)** preserving full RAW, EXIF, GPS, and IPTC/XMP tags.
 
-### Phase 2 — Metal Focus Stacking Engine (`⏳ Wave 1 — Agent 2 & Agent 7`)
-- [ ] **Agent 2:** Multi-scale GPU affine/homography slice alignment (handheld drift + focus breathing).
-- [ ] **Agent 2:** Streaming multi-scale Laplacian pyramid fusion in MSL (`< 2.5 GB` peak RAM on 15× 45 MP stacks, `< 4 s`) + Focus Coverage Map.
-- [ ] **Agent 7:** Contextual floating `[Merge Stack]` pill, slice exclude toggles, and Result / Split / Coverage preview + master export.
+### Phase 2 — Metal Focus Stacking Engine (`✅ Completed`)
+- [x] **Agent 2:** Multi-scale GPU affine/homography + 4-DOF focus-breathing slice alignment.
+- [x] **Agent 2:** Streaming 13-kernel multi-scale Laplacian pyramid fusion in MSL (`O(1)` memory w.r.t. slice count, `< 2.5 GB` peak RAM) + Turbo Focus Coverage Map.
+- [x] **Agent 7:** Contextual floating `[Merge Stack]` pill, slice exclude toggles, and interactive Result / Split / Source Map preview + master export.
 
-### Phase 3 — Metal Panorama Stitching Engine (`⏳ Wave 1 — Agent 3 & Agent 7`)
-- [ ] **Agent 3:** GPU keypoints + RANSAC homography + `Accelerate` rotation bundle adjustment + Planar/Cylindrical/Spherical projection.
-- [ ] **Agent 3:** Overlap exposure/WB gain compensation + minimum-energy seam + Burt–Adelson multi-band pyramid blending + tiled `>16k px` output (`< 6 s` for 5× 45 MP sweep).
-- [ ] **Agent 7:** Contextual floating `[Stitch]` pill, horizon-leveling dial, projection picker, and auto-crop.
+### Phase 3 — Metal Panorama Stitching Engine (`✅ Completed`)
+- [x] **Agent 3:** Vision + Harris/ZNCC RANSAC homography matching + `Accelerate` rotation bundle adjustment + Planar/Cylindrical/Spherical projection.
+- [x] **Agent 3:** Overlap RGB exposure/WB gain compensation + DP minimum-energy seam + tiled `2048×2048` Burt–Adelson multi-band pyramid blending (`>16k px` safe) + `O(W*H)` auto-crop.
+- [x] **Agent 7:** Contextual floating `[Stitch]` pill, horizon-leveling dial, projection picker, and auto-crop.
 
-### Phase 4 — Wildlife Species ID (`⏳ Wave 1 — Agent 4, Agent 6 & Agent 7`)
-- [ ] **Agent 4:** 4-part split **BioCLIP 2.5 Huge FP16** Core ML loader (`MLComputePlan` ≥95% ANE guard, ~68 ms/crop, padded `MLMultiArray` stride handling, E5 cache cleanup) + local-folder import & SHA-256 download manager.
-- [ ] **Agent 4:** Multi-crop ANE pipeline + `VNClassifyImageRequest` dog/scene gate + offline geo-prior (`50 → 400 km` radius, `≤ 3` sparse-record genus fallback, worldwide sanity check, `70%` roll-up, custom reptile/fish embeddings).
-- [ ] **Agent 4:** Opt-in `OnlineSpeciesProvider` (candidate-grounded BYO Vision-LLM with Keychain API key + optional BYO Pl@ntNet API for flora; read-only iNaturalist `/v1/taxa` links).
-- [ ] **Agent 6 & 7:** Quiet Species header in Info Inspector (`I`) with Top-3 popover & *"Apply to burst"*, sidebar *By Species* filter, **Sighting-counted Species Distribution card + taxonomic map pins in `Insights` (`⌘3`)**, and IPTC/XMP species export tags.
+### Phase 4 — Wildlife Species ID (`✅ Completed`)
+- [x] **Agent 4:** 4-part split **BioCLIP 2.5 Huge FP16** Core ML loader (`MLComputePlan` ≥95% ANE guard, padded `MLMultiArray` stride handling, E5 cache cleanup) + local-folder import & streaming SHA-256 download manager.
+- [x] **Agent 4:** Multi-crop ANE pipeline + `VNClassifyImageRequest` dog/scene gate + offline geo-prior (`50 → 400 km` radius, `≤ 3` sparse-record genus fallback, worldwide sanity check, `70%` roll-up, Latin spelling normalization) + honest Tier-0 Vision fallback when no pack is installed.
+- [x] **Agent 4:** Opt-in `OnlineSpeciesProvider` (candidate-grounded BYO Vision-LLM with macOS Keychain API key + optional BYO Pl@ntNet v2 API for flora; EXIF-stripped `≤1024 px` subject crop; read-only iNaturalist `/v1/taxa` links).
+- [x] **Agent 6 & 7:** Quiet Species header in Info Inspector (`I`) with Top-3 popover & *"Apply to burst"*, sidebar *By Species* filter, **Sighting-counted Species Distribution card + taxonomic map pins in `Insights` (`⌘3`)**, and IPTC/XMP species export tags.
 
-### Phase 5 — Bi-Directional Apple Photos Write-Back & Production Polish (`⏳ Wave 1 & Wave 2`)
+### Phase 5 — Bi-Directional Apple Photos Write-Back & Production Polish (`✅ Completed — Local Release Bundle`)
 - [x] Read-only `PhotoKit` album browser with progressive iCloud download percentage and task cancellation.
-- [ ] **Agent 5:** Bi-directional Apple Photos write-back (Picks → Photos Favorites, merged masters & species captions back to source albums).
-- [ ] **Agent 7:** Full `⌘Z` / `⌘⇧Z` Undo/Redo stack across triage flags, group overrides, and species tags.
-- [ ] **Wave 2:** VoiceOver & Reduced Motion audit, fanless thermal-throttling check, Carbon (High) audit, and Hardened Runtime / release `.dmg` packaging script.
+- [x] **Agent 5:** Bi-directional Apple Photos write-back (Picks → Photos Favorites, merged masters & species captions back to target albums without duplicating existing Photos assets).
+- [x] **Agent 7:** Full `⌘Z` / `⌘⇧Z` Undo/Redo stack across triage flags, group overrides, and species tags.
+- [x] **Wave 2:** VoiceOver & Reduced Motion support, Wave 2 **Gemini Carbon (High)** audit & remediation, and `-O` release `dist/Kestrel.app` packaging script.
+- [ ] Optional external Apple Developer ID notarization & `.dmg` distribution signing (requires paid Developer ID certificate).
 
 ---
 
