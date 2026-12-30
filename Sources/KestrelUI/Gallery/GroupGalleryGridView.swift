@@ -99,9 +99,36 @@ public struct GroupGalleryGridView: View {
             }
 
             if !visibleGroups.isEmpty {
-                floatingDensityHUD
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 16)
+                HStack(spacing: 10) {
+                    if state.isScanningWildlife {
+                        HStack(spacing: 7) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(
+                                state.wildlifeScanCompletedCount == 0
+                                    ? "Preparing Neural Engine…"
+                                    : "Identifying Wildlife · \(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
+                            )
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            Button("Stop") {
+                                state.cancelWildlifeScan()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        )
+                    }
+
+                    floatingDensityHUD
+                }
+                .padding(.trailing, 16)
+                .padding(.bottom, 16)
             }
         }
         .environment(\.colorScheme, .dark)

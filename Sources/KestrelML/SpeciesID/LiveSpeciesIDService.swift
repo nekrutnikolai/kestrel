@@ -174,47 +174,62 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         preview: CGImage,
         neighborAssets: [PhotoAsset]
     ) async throws -> SpeciesPrediction {
-        let resolvedLocation = SpeciesCropExtractor.resolveEffectiveLocation(
-            for: asset,
-            neighborAssets: neighborAssets
-        )
-        let visionSignals = cropExtractor.analyzeVisionSignals(in: preview)
+        let packManager = self.packManager
+        let runtimeState = self.runtimeState
+        let cropExtractor = self.cropExtractor
+        let fusionClassifier = self.fusionClassifier
 
-        guard let installedPack = await packManager.currentInstalledPack() else {
-            return SpeciesCropExtractor.makeTier0FallbackPrediction(
-                signals: visionSignals,
-                location: resolvedLocation
+        // Always execute Vision saliency/mask requests, 80 MB taxonomy bank loading, Core ML ANE inference,
+        // and 36,059-species Accelerate matrix scoring off `@MainActor` so the UI stays 120Hz responsive.
+        return try await Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            let resolvedLocation = SpeciesCropExtractor.resolveEffectiveLocation(
+                for: asset,
+                neighborAssets: neighborAssets
             )
-        }
+            let visionSignals = cropExtractor.analyzeVisionSignals(in: preview)
+            try Task.checkCancellation()
 
-        let (encoder, optionalBank) = try await runtimeState.resolveRuntime(for: installedPack)
-        guard let bank = optionalBank else {
-            var fallback = SpeciesCropExtractor.makeTier0FallbackPrediction(
-                signals: visionSignals,
-                location: resolvedLocation
+            guard let installedPack = await packManager.currentInstalledPack() else {
+                return SpeciesCropExtractor.makeTier0FallbackPrediction(
+                    signals: visionSignals,
+                    location: resolvedLocation
+                )
+            }
+
+            let (encoder, optionalBank) = try await runtimeState.resolveRuntime(for: installedPack)
+            try Task.checkCancellation()
+
+            guard let bank = optionalBank else {
+                var fallback = SpeciesCropExtractor.makeTier0FallbackPrediction(
+                    signals: visionSignals,
+                    location: resolvedLocation
+                )
+                fallback = SpeciesPrediction(
+                    primary: fallback.primary,
+                    alternatives: fallback.alternatives,
+                    hasOverconfidenceWarning: false,
+                    isOutOfRangeOrCaptiveWarning: false,
+                    diagnosticNote: "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but no species taxonomy/embeddings bank file (`species_bank.json` or `species_taxonomy.json` + `species_embeddings.fp16`) was found in \(installedPack.directoryPath). Run `uv run docs/research/species-id/code/build_kestrel_pack.py \"\(installedPack.directoryPath)\"` to generate the offline species bank. Showing Tier-0 Apple Vision coarse group.",
+                    isOnlineVerified: false
+                )
+                return fallback
+            }
+
+            let crops = cropExtractor.extractMultiCrops(from: preview)
+            try Task.checkCancellation()
+            let embeddings = try await encoder.encodeBatch(crops.map(\.image))
+            try Task.checkCancellation()
+            let encoderSummary = encoder.computeSummary
+
+            return try fusionClassifier.classify(
+                cropEmbeddings: embeddings,
+                bank: bank,
+                location: resolvedLocation,
+                visionSignals: visionSignals,
+                encoderDiagnostic: encoderSummary.diagnosticMessage
             )
-            fallback = SpeciesPrediction(
-                primary: fallback.primary,
-                alternatives: fallback.alternatives,
-                hasOverconfidenceWarning: false,
-                isOutOfRangeOrCaptiveWarning: false,
-                diagnosticNote: "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but no species taxonomy/embeddings bank file (`species_bank.json` or `species_taxonomy.json` + `species_embeddings.fp16`) was found in \(installedPack.directoryPath). Run `uv run docs/research/species-id/code/build_kestrel_pack.py \"\(installedPack.directoryPath)\"` to generate the offline species bank. Showing Tier-0 Apple Vision coarse group.",
-                isOnlineVerified: false
-            )
-            return fallback
-        }
-
-        let crops = cropExtractor.extractMultiCrops(from: preview)
-        let embeddings = try await encoder.encodeBatch(crops.map(\.image))
-        let encoderSummary = encoder.computeSummary
-
-        return try fusionClassifier.classify(
-            cropEmbeddings: embeddings,
-            bank: bank,
-            location: resolvedLocation,
-            visionSignals: visionSignals,
-            encoderDiagnostic: encoderSummary.diagnosticMessage
-        )
+        }.value
     }
 
     /// Runs strict opt-in online verification using an EXIF-stripped `<= 1024px` JPEG crop

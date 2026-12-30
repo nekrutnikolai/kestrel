@@ -293,119 +293,122 @@ public struct KestrelRootView: View {
                     }
                 }
 
-                Section {
+                Section("Wildlife") {
                     let familyList = state.discoveredFamilyLabels
                     let speciesList = state.discoveredSpeciesLabels
+                    let unscannedCount = state.unscannedWildlifeGroupCount
 
-                    if familyList.isEmpty && speciesList.isEmpty {
-                        if state.isScanningWildlife {
-                            HStack(spacing: 6) {
-                                Text("Scanning groups for wildlife…")
+                    // Full-row clickable scan control inside the Section body (never inside Section header,
+                    // where macOS NSOutlineView sidebar group headers swallow mouse clicks).
+                    if state.isScanningWildlife {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(
+                                state.wildlifeScanCompletedCount == 0
+                                    ? "Preparing Neural Engine…"
+                                    : "Scanning \(state.wildlifeScanCompletedCount) / \(state.wildlifeScanTotalCount)"
+                            )
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button("Stop") {
+                                state.cancelWildlifeScan()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .accessibilityLabel("Stop wildlife scan")
+                        }
+                        .padding(.vertical, 2)
+                    } else if unscannedCount > 0 {
+                        Button {
+                            state.scanUnscannedWildlife(automaticBackground: false)
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "sparkles")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(Color.accentColor)
+                                Text("Scan Wildlife")
+                                    .fontWeight(.medium)
+                                Spacer()
+                                Text("\(unscannedCount)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Identify wildlife species and families across \(unscannedCount) unscanned groups (⌥⇧⌘I)")
+                        .accessibilityLabel("Scan wildlife in view")
+                    } else {
+                        Button {
+                            state.rescanAllWildlife()
+                        } label: {
+                            HStack(spacing: 7) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                Text(familyList.isEmpty && speciesList.isEmpty ? "Scan Wildlife Again" : "Re-scan Wildlife")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                 Spacer()
                             }
-                        } else if state.unscannedWildlifeGroupCount > 0 {
-                            Button {
-                                state.scanUnscannedWildlife(automaticBackground: false)
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "sparkles")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text("Identify species & families…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .accessibilityHidden(true)
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Scan wildlife groups")
-                        } else {
-                            Text("No wildlife subjects detected")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
+                            .contentShape(Rectangle())
                         }
-                    } else {
-                        ForEach(familyList, id: \.self) { family in
-                            let isSelected = state.speciesFamilyFilterLabel == family
-                            Button {
-                                state.speciesFamilyFilterLabel = isSelected ? nil : family
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Label(family, systemImage: "pawprint")
-                                        .fontWeight(isSelected ? .semibold : .regular)
-                                        .lineLimit(1)
-                                    Spacer(minLength: 4)
-                                    Text("Family")
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(.quaternary.opacity(0.6), in: Capsule())
-                                    if isSelected {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
-                        }
-
-                        ForEach(speciesList, id: \.self) { species in
-                            let isSelected = state.speciesFilterLabel == species
-                            Button {
-                                state.speciesFilterLabel = isSelected ? nil : species
-                            } label: {
-                                HStack {
-                                    Label(species, systemImage: "bird")
-                                        .fontWeight(isSelected ? .semibold : .regular)
-                                        .lineLimit(1)
-                                    Spacer()
-                                    if isSelected {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
-                        }
+                        .buttonStyle(.plain)
+                        .help("Re-run wildlife species and family identification on groups in view")
+                        .accessibilityLabel("Re-scan wildlife in view")
                     }
-                } header: {
-                    HStack(spacing: 6) {
-                        Text("Wildlife")
-                        Spacer()
-                        if state.isScanningWildlife {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("\(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Button("Stop") {
-                                state.cancelWildlifeScan()
+
+                    ForEach(familyList, id: \.self) { family in
+                        let isSelected = state.speciesFamilyFilterLabel == family
+                        Button {
+                            state.speciesFamilyFilterLabel = isSelected ? nil : family
+                        } label: {
+                            HStack(spacing: 6) {
+                                Label(family, systemImage: "pawprint")
+                                    .fontWeight(isSelected ? .semibold : .regular)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text("Family")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(.quaternary.opacity(0.6), in: Capsule())
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
                             }
-                            .buttonStyle(.plain)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .accessibilityLabel("Stop wildlife scan")
-                        } else if state.unscannedWildlifeGroupCount > 0 {
-                            Button("Scan") {
-                                state.scanUnscannedWildlife(automaticBackground: false)
-                            }
-                            .buttonStyle(.plain)
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(Color.accentColor)
-                            .help("Scan \(state.unscannedWildlifeGroupCount) unscanned groups for wildlife")
-                            .accessibilityLabel("Scan wildlife in view")
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+                    }
+
+                    ForEach(speciesList, id: \.self) { species in
+                        let isSelected = state.speciesFilterLabel == species
+                        Button {
+                            state.speciesFilterLabel = isSelected ? nil : species
+                        } label: {
+                            HStack {
+                                Label(species, systemImage: "bird")
+                                    .fontWeight(isSelected ? .semibold : .regular)
+                                    .lineLimit(1)
+                                Spacer()
+                                if isSelected {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
                     }
                 }
             }
@@ -479,6 +482,25 @@ public struct KestrelRootView: View {
 
                         if let error = state.errorMessage {
                             errorCapsule(error)
+                        } else if state.isScanningWildlife {
+                            HStack(spacing: 7) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text(
+                                    state.wildlifeScanCompletedCount == 0
+                                        ? "Preparing Neural Engine…"
+                                        : "Identifying Wildlife · \(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
+                                )
+                                .font(.caption.monospacedDigit().weight(.medium))
+                                Button("Stop") {
+                                    state.cancelWildlifeScan()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
                         } else if let hud = state.transientHUDMessage {
                             Text(hud)
                                 .font(.caption.weight(.medium))

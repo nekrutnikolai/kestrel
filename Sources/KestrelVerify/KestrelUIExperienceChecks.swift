@@ -1338,9 +1338,27 @@ enum KestrelUIExperienceChecks {
                     storagePath == realPackURL.standardizedFileURL.path,
                     "Expected zero-copy in-place path \(realPackURL.path), got \(storagePath)"
                 )
-                let preview = MockKestrelServices.makePlaceholderImage(width: 256, height: 256, gray: 132)
-                let pred = try await liveSpecies.identifySpecies(for: a2, preview: preview, neighborAssets: [])
-                aneSummary = String(format: "ANE=%.0f%%, zero-copy=OK, verdict=%@", aneFraction * 100, pred.primary.commonName)
+                // 6a. Blank flat-gray non-wildlife placeholder MUST be rejected (`isWildlife == false`, never "Plantae (Kingdom)"):
+                let blankPreview = MockKestrelServices.makePlaceholderImage(width: 256, height: 256, gray: 132)
+                let blankPred = try await liveSpecies.identifySpecies(for: a3, preview: blankPreview, neighborAssets: [])
+                try KestrelVerifyRunner.expect(
+                    blankPred.primary.isWildlife == false,
+                    "Blank gray non-wildlife square must return isWildlife == false, got \(blankPred.primary.commonName)"
+                )
+
+                // 6b. Real iNaturalist benchmark photo (when available on local machine) must classify to real species/family:
+                let samplePhotoURL = URL(fileURLWithPath: "/Users/nekrutnikolai/git/wildlife-id/data/val/413016217.jpg")
+                var verdictSummary = "blankRejected=OK"
+                if let src = CGImageSourceCreateWithURL(samplePhotoURL as CFURL, nil),
+                   let realCG = CGImageSourceCreateImageAtIndex(src, 0, nil) {
+                    let realPred = try await liveSpecies.identifySpecies(for: a2, preview: realCG, neighborAssets: [])
+                    try KestrelVerifyRunner.expect(
+                        realPred.primary.isWildlife && realPred.primary.rank != .kingdom,
+                        "Real wildlife/flora sample should classify positively, got \(realPred.primary.commonName) (\(realPred.primary.rank.rawValue))"
+                    )
+                    verdictSummary = "\(realPred.primary.commonName) [\(realPred.primary.familyName ?? realPred.primary.rank.rawValue)] (\(Int((realPred.primary.confidence * 100).rounded()))%)"
+                }
+                aneSummary = String(format: "ANE=%.0f%%, zero-copy=OK, %@", aneFraction * 100, verdictSummary)
             } else {
                 throw KestrelVerifyRunner.CheckFailure(description: "Failed to link real BioCLIP pack: \(linkedStatus)")
             }

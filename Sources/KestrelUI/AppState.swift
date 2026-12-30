@@ -342,6 +342,20 @@ public final class KestrelAppState {
         }
 
         self.modelPackStatus = await services.speciesID.modelPackStatus()
+        if self.modelPackStatus.isReady {
+            // Pre-warm the 4-part Apple Neural Engine encoder & 36,059-species bank off the main actor
+            // so clicking Scan Wildlife starts classifying immediately without a 15-20s cold Core ML compile pause.
+            let speciesService = self.services.speciesID
+            Task.detached(priority: .utility) {
+                let warmImg = MockKestrelServices.makePlaceholderImage(width: 64, height: 64, gray: 128)
+                let warmAsset = PhotoAsset(
+                    id: "__warmup__",
+                    filename: "warmup.jpg",
+                    origin: .localFile(URL(fileURLWithPath: "/tmp/warmup.jpg"))
+                )
+                _ = try? await speciesService.identifySpecies(for: warmAsset, preview: warmImg, neighborAssets: [])
+            }
+        }
         self.photosAccess = services.photoSource.currentAccessState()
         if photosAccess.canRead {
             await refreshPhotosAlbums()
@@ -1435,6 +1449,22 @@ public final class KestrelAppState {
         )
     }
 
+    /// Resets scan completion markers across the active view (or all groups) and re-runs group-first wildlife identification.
+    public func rescanAllWildlife() {
+        cancelWildlifeScan()
+        let targetGroups = !filteredGroups.isEmpty ? filteredGroups : groups
+        let targetAssetIDs = Set(targetGroups.flatMap(\.assetIDs))
+        guard !targetAssetIDs.isEmpty else { return }
+
+        for idx in assets.indices where targetAssetIDs.contains(assets[idx].id) {
+            assets[idx].wildlifeScanCompleted = false
+            assets[idx].speciesLabel = nil
+            assets[idx].speciesFamily = nil
+            speciesPredictions.removeValue(forKey: assets[idx].id)
+        }
+        scanUnscannedWildlife(automaticBackground: false)
+    }
+
     /// Scans unscanned photo groups newest-first, running one keyframe wildlife classification per group
     /// and propagating wildlife species & family labels across member frames while marking non-wildlife
     /// groups as scanned so they are never tagged or re-scanned.
@@ -2174,15 +2204,19 @@ public final class KestrelAppState {
                 if let state = saved[item.id] {
                     copy.pickState = state.pickState
                     copy.sharpnessScore = state.sharpnessScore
-                    copy.speciesLabel = state.speciesLabel
+                    let isStaleKingdomLabel = state.speciesLabel?.hasSuffix("(Kingdom)") == true
+                        || state.speciesLabel == "No Wildlife Detected"
+                    if !isStaleKingdomLabel {
+                        copy.speciesLabel = state.speciesLabel
+                        if let fam = state.speciesFamily {
+                            copy.speciesFamily = fam
+                        }
+                        if state.wildlifeScanCompleted {
+                            copy.wildlifeScanCompleted = true
+                        }
+                    }
                     if let fav = state.isFavorite {
                         copy.isFavorite = fav
-                    }
-                    if let fam = state.speciesFamily {
-                        copy.speciesFamily = fam
-                    }
-                    if state.wildlifeScanCompleted {
-                        copy.wildlifeScanCompleted = true
                     }
                 }
                 return copy

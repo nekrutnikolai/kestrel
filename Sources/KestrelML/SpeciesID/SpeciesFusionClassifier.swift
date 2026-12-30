@@ -22,7 +22,10 @@ public struct SpeciesFusionClassifier: Sendable {
     public static let rollUpConfidenceThreshold: Double = 0.70
     /// Similarity margin (`0.05`) above which a worldwide species beating the local pool triggers `isOutOfRangeOrCaptiveWarning`.
     public static let worldwideSanityMargin: Double = 0.05
-    /// Margin (`0.02`) by which a non-wildlife negative prompt must exceed the best wildlife similarity when Vision signals are neutral.
+    /// Minimum required wildlife cosine margin (`worldMax - negMax >= 0.08`) over negative non-wildlife prompts
+    /// when negative prompts are loaded and Apple Vision does not strongly confirm a close wildlife subject (`classify.py:67`).
+    public static let minimumWildlifeMarginOverNegative: Double = 0.08
+    /// Margin (`0.02`) by which a non-wildlife negative prompt must exceed the best wildlife similarity even when Vision signals are neutral.
     public static let negativePromptGateMargin: Double = 0.02
     /// Weak wildlife cosine similarity ceiling (`0.24`) below which strong Apple Vision non-wildlife scene signals reject wildlife ID.
     public static let weakWildlifeSimilarityCeiling: Double = 0.24
@@ -115,18 +118,29 @@ public struct SpeciesFusionClassifier: Sendable {
         }
         let worldTopTaxon = taxa[worldBestIdx]
 
-        // 2. Non-wildlife negative prompt / Vision gate.
+        // 2. Non-wildlife negative prompt / Vision gate (`classify.py:56-68`).
         // Returns `isWildlife: false` when negative non-wildlife prompts or strong Vision non-wildlife signals
         // outweigh biological taxa so batch auto-ID leaves buildings, people, vehicles, documents, and blank scenes untagged.
+        let hasStrongVisionAnimalSignal: Bool = visionSignals.labels.contains { item in
+            let id = item.identifier.lowercased()
+            return item.confidence >= 0.25 && (
+                id.contains("animal") || id.contains("bird") || id.contains("mammal") ||
+                id.contains("insect") || id.contains("reptile") || id.contains("amphibian") ||
+                id.contains("fish") || id.contains("wildlife")
+            )
+        }
         let negativePromptOutweighsWildlife: Bool = {
             guard let negSim = maxNegativePromptSimilarity else { return false }
-            let neg = Double(negSim)
-            if visionSignals.isLikelyNonWildlife {
-                return neg >= worldMax - 0.01
+            let margin = worldMax - Double(negSim)
+            if visionSignals.isLikelyNonWildlife && !hasStrongVisionAnimalSignal {
+                return margin < Self.minimumWildlifeMarginOverNegative + 0.04
             }
-            return neg > worldMax + Self.negativePromptGateMargin
+            if !hasStrongVisionAnimalSignal {
+                return margin < Self.minimumWildlifeMarginOverNegative
+            }
+            return margin < -Self.negativePromptGateMargin
         }()
-        let visionRejectsWeakWildlife = visionSignals.isLikelyNonWildlife && worldMax < Self.weakWildlifeSimilarityCeiling
+        let visionRejectsWeakWildlife = visionSignals.isLikelyNonWildlife && !hasStrongVisionAnimalSignal && worldMax < Self.weakWildlifeSimilarityCeiling
 
         if negativePromptOutweighsWildlife || visionRejectsWeakWildlife {
             let nonWildlifeConfidence: Double
@@ -199,14 +213,26 @@ public struct SpeciesFusionClassifier: Sendable {
             )
         }
 
-        // 5. Compute calibrated logits: logit_i = 50.0 * s_i + 0.3 * ln(1.0 + localObs_i).
-        // When worldwide sanity trips (`isOutOfRangeOrCaptive`), drop the local boost so the true
-        // out-of-range/captive species isn't crushed by a forced local look-alike.
+        // 5. Compute calibrated logits: logit_i = 50.0 * s_i + 0.3 * ln(1.0 + obs_i) (`classify.py:113,142`).
+        // When local H3 cells exist (and worldwide sanity didn't trip), weight by local observations;
+        // otherwise weight by national / global iNaturalist observation counts so obscure 2-record worldwide
+        // taxa don't artificially dilute common wildlife confidence below the 70% roll-up threshold.
         var logits = [Double](repeating: 0, count: taxa.count)
         let applyLocalBoost = hasLocalPool && !isOutOfRangeOrCaptive
+        let nationalMap = bank.geoPrior.nationalCountsByCanonicalKey
+        let hasNationalCounts = !nationalMap.isEmpty
         for i in 0..<taxa.count {
             let s = Double(aggregatedSimilarities[i])
-            let obsBoost = applyLocalBoost ? Self.localPriorWeight * log(1.0 + Double(localCountsByIndex[i])) : 0.0
+            let obsBoost: Double
+            if applyLocalBoost {
+                obsBoost = Self.localPriorWeight * log(1.0 + Double(localCountsByIndex[i]))
+            } else if hasNationalCounts, let natObs = nationalMap[taxa[i].canonicalKey], natObs > 0 {
+                obsBoost = Self.localPriorWeight * log(1.0 + Double(natObs))
+            } else if taxa[i].globalObservationCount > 0 {
+                obsBoost = Self.localPriorWeight * log(1.0 + Double(taxa[i].globalObservationCount))
+            } else {
+                obsBoost = 0.0
+            }
             logits[i] = Self.visualLogitScale * s + obsBoost
         }
 
@@ -299,14 +325,38 @@ public struct SpeciesFusionClassifier: Sendable {
             }
         }
 
-        // 8. Execute 70% cumulative probability taxonomic roll-up (`species -> genus -> family -> order -> class -> kingdom`).
-        let (primary, alternatives) = Self.rollUpTaxonomy(
+        // 8. Execute 70% cumulative probability taxonomic roll-up (`species -> genus -> family -> order -> class`).
+        // Never emit `.kingdom` ("Plantae (Kingdom)" / "Animalia (Kingdom)") as a positive wildlife tag (`classify.py:48-52`):
+        // if not even a taxonomic class reaches 70% confidence, report `isWildlife: false` ("No Wildlife Detected").
+        let (rolledPrimary, alternatives) = Self.rollUpTaxonomy(
             taxa: taxa,
             probabilities: probabilities,
             localCounts: hasLocalPool ? localCountsByIndex : nil,
             minimumRank: minimumRank,
             threshold: Self.rollUpConfidenceThreshold
         )
+        if rolledPrimary.rank == .kingdom || !rolledPrimary.isWildlife {
+            notes.append("No taxonomic class reached 70% confidence; skipping uncertain wildlife tag.")
+            let uncertain = SpeciesCandidate(
+                commonName: "No Wildlife Detected",
+                scientificName: "",
+                taxonomicGroup: "Non-Wildlife",
+                familyName: nil,
+                rank: .kingdom,
+                confidence: rolledPrimary.confidence,
+                localObservationCount: nil,
+                isWildlife: false
+            )
+            return SpeciesPrediction(
+                primary: uncertain,
+                alternatives: alternatives,
+                hasOverconfidenceWarning: false,
+                isOutOfRangeOrCaptiveWarning: false,
+                diagnosticNote: notes.joined(separator: " "),
+                isOnlineVerified: false
+            )
+        }
+        let primary = rolledPrimary
 
         // 9. Overconfidence caveat when confidence >= 0.90 (`README.md`: all 4 likely errors scored 97-98%).
         let hasOverconfidenceWarning = primary.confidence >= Self.overconfidenceWarningThreshold
@@ -402,8 +452,20 @@ public struct SpeciesFusionClassifier: Sendable {
         localCounts: [Int]?
     ) -> [SpeciesCandidate] {
         if rank == .species {
-            let indexed = (0..<taxa.count).sorted { probabilities[$0] > probabilities[$1] }
-            return indexed.prefix(5).map { idx in
+            // Fast O(N) top-5 selection across 36,000+ taxa without sorting all 36,000 indices.
+            var topIndices: [Int] = []
+            topIndices.reserveCapacity(6)
+            for idx in 0..<taxa.count {
+                let p = probabilities[idx]
+                if topIndices.count < 5 || p > probabilities[topIndices[topIndices.count - 1]] {
+                    let insertPos = topIndices.firstIndex { p > probabilities[$0] } ?? topIndices.count
+                    topIndices.insert(idx, at: insertPos)
+                    if topIndices.count > 5 {
+                        topIndices.removeLast()
+                    }
+                }
+            }
+            return topIndices.map { idx in
                 let t = taxa[idx]
                 return SpeciesCandidate(
                     commonName: t.commonName,

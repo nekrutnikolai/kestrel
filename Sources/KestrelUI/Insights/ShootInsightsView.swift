@@ -274,9 +274,13 @@ public struct ShootInsightsView: View {
                     HStack(spacing: 5) {
                         ProgressView()
                             .controlSize(.mini)
-                        Text("Scanning \(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        Text(
+                            state.wildlifeScanCompletedCount == 0
+                                ? "Preparing ANE…"
+                                : "Scanning \(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
+                        )
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
                         Button("Stop") {
                             state.cancelWildlifeScan()
                         }
@@ -290,6 +294,13 @@ public struct ShootInsightsView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     .help("Identify wildlife species and families across \(state.unscannedWildlifeGroupCount) unscanned groups")
+                } else if snapshot.totalGroups > 0 {
+                    Button("Re-scan") {
+                        state.rescanAllWildlife()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .help("Re-run wildlife species and family identification on groups in view")
                 }
             }
 
