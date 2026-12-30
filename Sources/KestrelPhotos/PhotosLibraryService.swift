@@ -324,6 +324,176 @@ public final class PhotosLibraryService: @unchecked Sendable {
         }
     }
 
+    /// Reads header-only optical and exposure EXIF metadata (`cameraMake`, `cameraModel`, `lensModel`,
+    /// `focalLengthMM`, `apertureFNumber`, `shutterSpeedSeconds`, `iso`) for an Apple Photos asset without
+    /// demosaicing RAW pixels, rendering adjustments, or downloading iCloud payloads.
+    ///
+    /// Uses `PHAsset.requestContentEditingInput` with `canHandleAdjustmentData = { _ in true }` and
+    /// `isNetworkAccessAllowed = false` to obtain the local file URL directly, reading only the 4–32 KB
+    /// TIFF/EXIF header off the main thread via `EXIFExtractor.extract(from:)`, with a local derivative
+    /// `requestImageDataAndOrientation` fallback when `fullSizeImageURL` is unavailable.
+    ///
+    /// Args:
+    ///   localIdentifier: Target `PHAsset.localIdentifier`.
+    ///
+    /// Returns:
+    ///   Extracted `EXIFMetadata` when locally available, or `nil` if evicted to iCloud / cancelled.
+    public func loadOpticalMetadata(localIdentifier: String) async -> EXIFMetadata? {
+        if Task.isCancelled { return nil }
+        guard let phAsset = resolvePHAsset(localIdentifier: localIdentifier) else {
+            return nil
+        }
+        let fallbackDate = phAsset.creationDate
+        let fallbackSize = (width: phAsset.pixelWidth, height: phAsset.pixelHeight)
+        let fallbackLoc = phAsset.location.map { (latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude) }
+
+        if let viaContentInput = await loadOpticalMetadataViaContentEditingInput(
+            for: phAsset,
+            fallbackDate: fallbackDate,
+            fallbackSize: fallbackSize,
+            fallbackLocation: fallbackLoc
+        ) {
+            return viaContentInput
+        }
+        if Task.isCancelled { return nil }
+
+        return await loadOpticalMetadataViaLocalImageData(
+            for: phAsset,
+            fallbackDate: fallbackDate,
+            fallbackSize: fallbackSize,
+            fallbackLocation: fallbackLoc
+        )
+    }
+
+    private func loadOpticalMetadataViaContentEditingInput(
+        for phAsset: PHAsset,
+        fallbackDate: Date?,
+        fallbackSize: (width: Int, height: Int),
+        fallbackLocation: (latitude: Double, longitude: Double)?
+    ) async -> EXIFMetadata? {
+        struct Gate {
+            var resumed = false
+            var cancelled = false
+            var requestID: PHContentEditingInputRequestID?
+        }
+        let gate = OSAllocatedUnfairLock(initialState: Gate())
+        let boxedAsset = UncheckedSendableBox(value: phAsset)
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<EXIFMetadata?, Never>) in
+                let options = PHContentEditingInputRequestOptions()
+                options.isNetworkAccessAllowed = false
+                // Returning `true` prevents PhotoKit from rendering adjustments into a temporary JPEG.
+                options.canHandleAdjustmentData = { _ in true }
+
+                let reqID = boxedAsset.value.requestContentEditingInput(with: options) { input, _ in
+                    let shouldResume = gate.withLock { state -> Bool in
+                        guard !state.resumed else { return false }
+                        state.resumed = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+
+                    guard let fileURL = input?.fullSizeImageURL else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+
+                    DispatchQueue.global(qos: .utility).async {
+                        var meta = EXIFExtractor.extract(from: fileURL)
+                        if meta.captureDate == nil { meta.captureDate = fallbackDate }
+                        if meta.pixelWidth == nil { meta.pixelWidth = fallbackSize.width }
+                        if meta.pixelHeight == nil { meta.pixelHeight = fallbackSize.height }
+                        if meta.latitude == nil { meta.latitude = fallbackLocation?.latitude }
+                        if meta.longitude == nil { meta.longitude = fallbackLocation?.longitude }
+                        continuation.resume(returning: meta)
+                    }
+                }
+
+                let cancelNow = gate.withLock { state -> PHContentEditingInputRequestID? in
+                    state.requestID = reqID
+                    return state.cancelled ? reqID : nil
+                }
+                if let cancelID = cancelNow {
+                    boxedAsset.value.cancelContentEditingInputRequest(cancelID)
+                }
+            }
+        } onCancel: {
+            let cancelID = gate.withLock { state -> PHContentEditingInputRequestID? in
+                state.cancelled = true
+                return state.requestID
+            }
+            if let cancelID {
+                boxedAsset.value.cancelContentEditingInputRequest(cancelID)
+            }
+        }
+    }
+
+    private func loadOpticalMetadataViaLocalImageData(
+        for phAsset: PHAsset,
+        fallbackDate: Date?,
+        fallbackSize: (width: Int, height: Int),
+        fallbackLocation: (latitude: Double, longitude: Double)?
+    ) async -> EXIFMetadata? {
+        let manager = cachingManager()
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = false
+        options.version = .current
+        options.deliveryMode = .fastFormat
+
+        struct Gate {
+            var resumed = false
+            var cancelled = false
+            var requestID: PHImageRequestID?
+        }
+        let gate = OSAllocatedUnfairLock(initialState: Gate())
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<EXIFMetadata?, Never>) in
+                let reqID = manager.requestImageDataAndOrientation(for: phAsset, options: options) { data, uti, _, _ in
+                    let shouldResume = gate.withLock { state -> Bool in
+                        guard !state.resumed else { return false }
+                        state.resumed = true
+                        return true
+                    }
+                    guard shouldResume else { return }
+
+                    guard let data else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    let isRAW = EXIFExtractor.isRAWIdentifier(utiString: uti)
+                    DispatchQueue.global(qos: .utility).async {
+                        let meta = EXIFExtractor.extract(
+                            from: data,
+                            isRAWHint: isRAW,
+                            fallbackDate: fallbackDate,
+                            fallbackSize: fallbackSize,
+                            fallbackLocation: fallbackLocation
+                        )
+                        continuation.resume(returning: meta)
+                    }
+                }
+
+                let cancelNow = gate.withLock { state -> PHImageRequestID? in
+                    state.requestID = reqID
+                    return state.cancelled ? reqID : nil
+                }
+                if let cancelID = cancelNow {
+                    manager.cancelImageRequest(cancelID)
+                }
+            }
+        } onCancel: {
+            let cancelID = gate.withLock { state -> PHImageRequestID? in
+                state.cancelled = true
+                return state.requestID
+            }
+            if let cancelID {
+                manager.cancelImageRequest(cancelID)
+            }
+        }
+    }
+
     /// Returns the current macOS Photos Library authorization state without blocking UI launch.
     ///
     /// Returns:

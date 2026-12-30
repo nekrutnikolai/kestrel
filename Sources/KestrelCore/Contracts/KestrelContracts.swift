@@ -467,6 +467,9 @@ public protocol PhotoSourceService: Sendable {
         allowNetworkAccess: Bool
     ) async throws -> CGImage
     func updatePreheatWindow(focused: [PhotoAsset], targetPixelSize: Int)
+    /// Fast header-only optical EXIF reader (`cameraMake`, `cameraModel`, `lensModel`, `focalLengthMM`, exposure)
+    /// that never downloads full iCloud RAWs or renders adjustments, powering whole-library `Insights` & search.
+    func loadOpticalMetadata(for asset: PhotoAsset) async -> EXIFMetadata?
     /// Releases transient source proxy/preheat/ring-buffer caches when switching to another photo source.
     func clearSourceCaches()
 }
@@ -485,6 +488,11 @@ public extension PhotoSourceService {
     /// Default no-op preheat hook for non-PhotoKit or mock sources.
     func updatePreheatWindow(focused: [PhotoAsset], targetPixelSize: Int) {
         _ = (focused, targetPixelSize)
+    }
+
+    /// Default optical metadata fallback returning `asset.metadata` when already populated.
+    func loadOpticalMetadata(for asset: PhotoAsset) async -> EXIFMetadata? {
+        asset.metadata
     }
 
     /// Default no-op source cache release hook.

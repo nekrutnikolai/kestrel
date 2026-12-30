@@ -1130,13 +1130,12 @@ enum KestrelUIExperienceChecks {
         /// Cleanly tears down mounted views, closes popovers/windows, and empties `state.assets`
         /// so any residual weak local `NSEvent` monitor never intercepts subsequent checks.
         func teardown() {
-            state.cancelWildlifeScan()
+            state.cancelAllBackgroundTasks()
             state.showExportPopover = false
             state.showWildlifeProgressPopover = false
             state.isAnyModalPopoverOpen = false
             state.isCompareModeActive = false
             state.isSearchFieldFocused = false
-            ContextualWorkflowController.shared(for: state).cancelAllOperations(state: state)
             state.assets = []
             state.groups = []
             if let children = window.childWindows {
@@ -2214,7 +2213,125 @@ enum KestrelUIExperienceChecks {
             "Escape failed to dismiss subject highlight while staying in .loupe (active=\(harness.state.isSubjectHighlightActive), mode=\(harness.state.workspaceMode))"
         )
 
-        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash & Loupe species box verified"
+        // --- H. Whole-Gallery Apple Photos Optical EXIF Indexing & SQLite Persistence in Insights ---
+        final class DeferredOpticsPhotosMockSource: PhotoSourceService, @unchecked Sendable {
+            let base: any PhotoSourceService
+            let album = LibraryAlbum(
+                id: "mock-all-photos",
+                title: "All Photos",
+                estimatedCount: 6,
+                isSmartAlbum: true,
+                systemImage: "photo.on.rectangle.angled"
+            )
+            private let lock = NSLock()
+            private(set) var opticalLoadCalls: Int = 0
+            private let opticsByID: [String: EXIFMetadata]
+
+            init(base: any PhotoSourceService, t0: Date) {
+                self.base = base
+                self.opticsByID = [
+                    "ph-opt-1": EXIFMetadata(captureDate: t0, cameraMake: "Canon", cameraModel: "Canon EOS 7D Mark II", lensModel: "EF100-400mm f/4.5-5.6L IS II USM", focalLengthMM: 400, isRAW: true),
+                    "ph-opt-2": EXIFMetadata(captureDate: t0.addingTimeInterval(0.3), cameraMake: "Canon", cameraModel: "Canon EOS 7D Mark II", lensModel: "EF100-400mm f/4.5-5.6L IS II USM", focalLengthMM: 400, isRAW: true),
+                    "ph-opt-3": EXIFMetadata(captureDate: t0.addingTimeInterval(0.6), cameraMake: "Canon", cameraModel: "Canon EOS 7D Mark II", lensModel: "EF100-400mm f/4.5-5.6L IS II USM", focalLengthMM: 400, isRAW: true),
+                    "ph-opt-4": EXIFMetadata(captureDate: t0.addingTimeInterval(30), cameraMake: "Canon", cameraModel: "Canon EOS 7D Mark II", lensModel: "EF50mm f/1.8 STM", focalLengthMM: 50, isRAW: true),
+                    "ph-opt-5": EXIFMetadata(captureDate: t0.addingTimeInterval(90), cameraMake: "FUJIFILM", cameraModel: "X-T5", lensModel: "XF16-80mmF4 R OIS WR", focalLengthMM: 35, isRAW: false),
+                    "ph-opt-6": EXIFMetadata(captureDate: t0.addingTimeInterval(90.4), cameraMake: "FUJIFILM", cameraModel: "X-T5", lensModel: "XF16-80mmF4 R OIS WR", focalLengthMM: 55, isRAW: false)
+                ]
+            }
+
+            func currentAccessState() -> LibraryAccessState { .authorized }
+            func requestAccess() async -> LibraryAccessState { .authorized }
+            func fetchAlbums() async throws -> [LibraryAlbum] { [album] }
+
+            func fetchAlbumAssets(albumID: String, limit: Int) async throws -> [PhotoAsset] {
+                _ = (albumID, limit)
+                // Mirrors PhotoKit's fast `PHAsset` enumeration: cameraModel, lensModel, and focalLengthMM start nil!
+                return opticsByID.keys.sorted().compactMap { id in
+                    guard let full = opticsByID[id] else { return nil }
+                    return PhotoAsset(
+                        id: id,
+                        filename: "\(id).CR2",
+                        origin: .photoLibrary(localIdentifier: id),
+                        metadata: EXIFMetadata(
+                            captureDate: full.captureDate,
+                            pixelWidth: 5472,
+                            pixelHeight: 3648,
+                            isRAW: full.isRAW
+                        )
+                    )
+                }
+            }
+
+            func scanFolder(url: URL) async throws -> [PhotoAsset] { try await base.scanFolder(url: url) }
+
+            func loadThumbnail(
+                for asset: PhotoAsset,
+                maxPixelSize: Int,
+                fastFormat: Bool,
+                allowNetworkAccess: Bool
+            ) async throws -> CGImage {
+                try await base.loadThumbnail(
+                    for: asset,
+                    maxPixelSize: maxPixelSize,
+                    fastFormat: fastFormat,
+                    allowNetworkAccess: allowNetworkAccess
+                )
+            }
+
+            func loadOpticalMetadata(for asset: PhotoAsset) async -> EXIFMetadata? {
+                lock.withLock { opticalLoadCalls += 1 }
+                return opticsByID[asset.id]
+            }
+        }
+
+        let opticsCatalogURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-c20-optics-\(UUID().uuidString).sqlite")
+        defer {
+            try? FileManager.default.removeItem(at: opticsCatalogURL)
+            try? FileManager.default.removeItem(atPath: opticsCatalogURL.path + "-wal")
+            try? FileManager.default.removeItem(atPath: opticsCatalogURL.path + "-shm")
+        }
+
+        var opticsServices = MockKestrelServices.make()
+        let deferredOpticsSource = DeferredOpticsPhotosMockSource(base: opticsServices.photoSource, t0: t0)
+        opticsServices.photoSource = deferredOpticsSource
+        opticsServices.catalogProvider = { try SidecarCatalog(databaseURL: opticsCatalogURL) }
+
+        let opticsHarness = try HostedWindowHarness(services: opticsServices)
+        defer { opticsHarness.teardown() }
+        // `bootstrapAndActivateKeyHandling()` automatically opens `"All Photos"` when authorized.
+        await opticsHarness.bootstrapAndActivateKeyHandling()
+        opticsHarness.state.workspaceMode = .insights
+
+        try await opticsHarness.waitUntil(timeoutSeconds: 2.5, stage: "whole-gallery PhotoKit optical EXIF indexing") {
+            let snap = opticsHarness.state.currentInsightsSnapshot
+            let focalTotal = snap.focalLengthBins.reduce(0) { $0 + $1.photoCount }
+            let gearTotal = snap.gearBins.reduce(0) { $0 + $1.photoCount }
+            return snap.totalPhotos == 6
+                && focalTotal == 6
+                && gearTotal == 6
+                && !opticsHarness.state.isIndexingOpticalMetadata
+                && opticsHarness.state.assets.allSatisfy(\.opticalMetadataIndexed)
+        }
+
+        let callsAfterColdIndex = deferredOpticsSource.opticalLoadCalls
+        try KestrelVerifyRunner.expect(
+            callsAfterColdIndex == 6,
+            "Expected whole-gallery optical indexer to enrich all 6 PhotoKit assets on cold open, got \(callsAfterColdIndex)"
+        )
+
+        // Reload the album and verify SidecarCatalog restores all 6 optical EXIF records with 0 new PhotoKit calls.
+        opticsHarness.state.openPhotosAlbum(deferredOpticsSource.album)
+        try await opticsHarness.waitUntil(timeoutSeconds: 2.0, stage: "warm SQLite optical EXIF restore") {
+            !opticsHarness.state.isLoadingSource
+                && opticsHarness.state.currentInsightsSnapshot.focalLengthBins.reduce(0, { $0 + $1.photoCount }) == 6
+        }
+        try KestrelVerifyRunner.expect(
+            deferredOpticsSource.opticalLoadCalls == callsAfterColdIndex,
+            "Expected 0 additional PhotoKit optical calls on warm SQLite reload, got \(deferredOpticsSource.opticalLoadCalls - callsAfterColdIndex)"
+        )
+
+        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Loupe species box & whole-gallery EXIF Insights verified"
     }
 
     /// Synthesizes a deterministic non-periodic scene frame for Check #20D where either the entire frame is

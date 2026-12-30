@@ -212,7 +212,7 @@ private struct WildlifeToolbarStatusView: View {
 
         // Stable single-root `HStack` + unconditional `.popover` without nested custom glass capsules
         // prevents macOS SwiftUI `glassEffect()` multi-update faults when `workspaceMode` switches mid-scan.
-        HStack(spacing: 5) {
+        HStack(spacing: 6) {
             Button {
                 if isScanning {
                     state.showWildlifeProgressPopover.toggle()
@@ -254,11 +254,10 @@ private struct WildlifeToolbarStatusView: View {
                 Button {
                     state.cancelWildlifeScan()
                 } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12, weight: .medium))
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
                 .help("Stop wildlife identification")
                 .accessibilityLabel("Stop wildlife identification")
             }

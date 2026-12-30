@@ -244,6 +244,9 @@ public final class KestrelAppState {
     // MARK: - Calm Progress, HUD & Diagnostics State
 
     public var isLoadingSource: Bool = false
+    public var isIndexingOpticalMetadata: Bool = false
+    public var opticalMetadataIndexedCount: Int = 0
+    public var opticalMetadataTotalCount: Int = 0
     public var downloadProgress: Double?
     public var transientHUDMessage: String?
     public var errorMessage: String?
@@ -365,6 +368,7 @@ public final class KestrelAppState {
     private var sourceLoadTask: Task<Void, Never>?
     private var groupRefinementTask: Task<Void, Never>?
     private var sceneTagIndexingTask: Task<Void, Never>?
+    private var opticalMetadataIndexingTask: Task<Void, Never>?
     private var activeGroupScoringTask: Task<Void, Never>?
     private var wildlifeScanTask: Task<Void, Never>?
     private var wildlifeResetPersistenceTask: Task<Void, Never>?
@@ -2939,18 +2943,31 @@ public final class KestrelAppState {
                 try Task.checkCancellation()
                 guard self.selectedAssetID == assetID else { return }
 
+                var pendingOpticalWrite: CatalogBatchWrite?
                 if let idx = self.assetIndexByID[assetID], self.assets.indices.contains(idx) {
                     let metaChanged = decoded.updatedMetadata != nil && self.assets[idx].metadata != decoded.updatedMetadata
                     let nameChanged = decoded.resolvedFilename != nil && self.assets[idx].filename != decoded.resolvedFilename
                     if metaChanged || nameChanged {
                         let hasSearch = !self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        var persistedPickState = self.assets[idx].pickState
+                        var persistedOptical: PersistedOpticalEXIF?
                         self.mutateAssetInPlace(id: assetID, invalidatesFilters: hasSearch) { target in
                             if let updatedMeta = decoded.updatedMetadata {
                                 target.metadata = updatedMeta
+                                target.opticalMetadataIndexed = true
+                                persistedOptical = PersistedOpticalEXIF(from: updatedMeta)
                             }
                             if let resolvedName = decoded.resolvedFilename {
                                 target.filename = resolvedName
                             }
+                            persistedPickState = target.pickState
+                        }
+                        if let persistedOptical {
+                            pendingOpticalWrite = CatalogBatchWrite(
+                                assetID: assetID,
+                                pickState: persistedPickState,
+                                opticalEXIFUpdate: .set(persistedOptical)
+                            )
                         }
                     }
                 }
@@ -2958,6 +2975,11 @@ public final class KestrelAppState {
                 self.activeFrame = decoded.frame
                 self.activeFrameAssetID = assetID
                 self.downloadProgress = nil
+
+                if let pendingOpticalWrite,
+                   let activeCatalog = try? await self.resolveCatalog() {
+                    try? await activeCatalog.saveStatesBatch([pendingOpticalWrite])
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -3009,6 +3031,7 @@ public final class KestrelAppState {
     private func applyLoadedAssets(_ loaded: [PhotoAsset], generation: UInt64) async {
         groupRefinementTask?.cancel()
         sceneTagIndexingTask?.cancel()
+        opticalMetadataIndexingTask?.cancel()
         activeGroupScoringTask?.cancel()
         cancelWildlifeScan()
         self.assets = loaded
@@ -3018,6 +3041,9 @@ public final class KestrelAppState {
 
         guard !loaded.isEmpty else {
             self.groups = []
+            self.isIndexingOpticalMetadata = false
+            self.opticalMetadataIndexedCount = 0
+            self.opticalMetadataTotalCount = 0
             return
         }
 
@@ -3032,6 +3058,11 @@ public final class KestrelAppState {
         )
         guard self.sourceGeneration == generation, !Task.isCancelled else { return }
         self.groups = baselineGroups
+
+        // Immediately begin 8-way concurrent header-only optical EXIF indexing for Apple Photos assets
+        // lacking cached camera/lens/focal-length metadata (zero ANE/GPU usage, so it runs concurrently
+        // even during wildlife scans and populates whole-gallery Insights & ⌘F search within seconds).
+        self.startBackgroundOpticalMetadataIndexing(generation: generation)
 
         // For Smart Albums (Recents, RAW, Favorites), select the newest group at the bottom just like Apple Photos;
         // for shoot folders and user albums, start at the first group.
@@ -3144,6 +3175,10 @@ public final class KestrelAppState {
                 }
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
                 let chunk = chunks[chunkIndex]
+                guard chunk.assetRange.lowerBound >= 0,
+                      chunk.assetRange.upperBound <= self.assets.count else {
+                    return
+                }
                 // Pull latest asset metadata/scores (in case catalog or on-demand scoring already populated scores).
                 let chunkAssets = Array(self.assets[chunk.assetRange])
 
@@ -3344,6 +3379,223 @@ public final class KestrelAppState {
         }
     }
 
+    /// Streams header-only optical & exposure EXIF metadata (`cameraMake`, `cameraModel`, `lensModel`,
+    /// `focalLengthMM`, `apertureFNumber`, `shutterSpeedSeconds`, `iso`) across all un-indexed Apple Photos
+    /// assets using 8-way concurrent non-network header reads and persists them in `SidecarCatalog`.
+    ///
+    /// Runs in two progressive passes newest-first:
+    /// 1. **Pass 1 (Group Keyframes):** Enriches one primary keyframe per group first and provisionally copies
+    ///    camera/lens/focal-length to un-indexed sibling frames in the same burst so whole-gallery `Insights`
+    ///    charts (`Focal Length Reach`, `Camera & Lens`) reflect 100% of the gallery within seconds.
+    /// 2. **Pass 2 (Burst Siblings):** Refines exact per-frame focal length and exposure on remaining burst
+    ///    members and persists every asset's optical EXIF to SQLite WAL so future launches take `< 5 ms`.
+    private func startBackgroundOpticalMetadataIndexing(generation: UInt64) {
+        opticalMetadataIndexingTask?.cancel()
+
+        let lookup = assetsByIDSnapshot
+        var keyframeTargets: [(asset: PhotoAsset, siblingIDs: [String])] = []
+        var keyframeIDSet = Set<String>()
+
+        for grp in groups.reversed() {
+            guard let keyID = grp.primaryAssetID ?? grp.assetIDs.first,
+                  let keyAsset = lookup[keyID] else { continue }
+            let unindexedSiblings = grp.assetIDs.filter { id in
+                id != keyID && lookup[id]?.opticalMetadataIndexed == false
+            }
+            if !keyAsset.opticalMetadataIndexed {
+                keyframeTargets.append((keyAsset, unindexedSiblings))
+                keyframeIDSet.insert(keyID)
+            }
+        }
+
+        var siblingTargets: [PhotoAsset] = []
+        for asset in assets.reversed() where !asset.opticalMetadataIndexed && !keyframeIDSet.contains(asset.id) {
+            siblingTargets.append(asset)
+        }
+
+        let totalUnindexed = keyframeTargets.count + siblingTargets.count
+        guard totalUnindexed > 0 else {
+            isIndexingOpticalMetadata = false
+            opticalMetadataIndexedCount = assets.count
+            opticalMetadataTotalCount = assets.count
+            return
+        }
+
+        let alreadyIndexedCount = max(0, assets.count - totalUnindexed)
+        isIndexingOpticalMetadata = true
+        opticalMetadataTotalCount = assets.count
+        opticalMetadataIndexedCount = alreadyIndexedCount
+
+        let photoSource = services.photoSource
+
+        opticalMetadataIndexingTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.sourceGeneration == generation {
+                    self.isIndexingOpticalMetadata = false
+                }
+            }
+
+            let activeCatalog = try? await self.resolveCatalog()
+            let maxConcurrency = 8
+
+            struct OpticalResult: Sendable {
+                let assetID: String
+                let siblingIDs: [String]
+                let metadata: EXIFMetadata?
+            }
+
+            var completedNew = 0
+            var pendingResults: [OpticalResult] = []
+            pendingResults.reserveCapacity(48)
+            var lastFlushTime = CFAbsoluteTimeGetCurrent()
+
+            @MainActor
+            func flushOpticalBatch() async {
+                guard !pendingResults.isEmpty else { return }
+                let batch = pendingResults
+                pendingResults.removeAll(keepingCapacity: true)
+                lastFlushTime = CFAbsoluteTimeGetCurrent()
+
+                guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+
+                var exactByID: [String: PersistedOpticalEXIF] = [:]
+                var provisionalByID: [String: PersistedOpticalEXIF] = [:]
+                var targetIDs: [String] = []
+                var seenIDs = Set<String>()
+
+                for item in batch {
+                    guard let meta = item.metadata else { continue }
+                    let optical = PersistedOpticalEXIF(from: meta)
+                    exactByID[item.assetID] = optical
+                    if seenIDs.insert(item.assetID).inserted {
+                        targetIDs.append(item.assetID)
+                    }
+                    if optical.hasAnyOpticalField {
+                        for sibID in item.siblingIDs where exactByID[sibID] == nil {
+                            provisionalByID[sibID] = optical
+                            if seenIDs.insert(sibID).inserted {
+                                targetIDs.append(sibID)
+                            }
+                        }
+                    }
+                }
+
+                self.opticalMetadataIndexedCount = min(
+                    self.opticalMetadataTotalCount,
+                    alreadyIndexedCount + completedNew
+                )
+                guard !targetIDs.isEmpty else { return }
+
+                var catalogWrites: [CatalogBatchWrite] = []
+                catalogWrites.reserveCapacity(exactByID.count)
+                let hasActiveSearch = !self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+                self.mutateAssetsInPlace(ids: targetIDs, invalidatesFilters: hasActiveSearch) { asset in
+                    if let exact = exactByID[asset.id] {
+                        asset.metadata = exact.merged(into: asset.metadata)
+                        asset.opticalMetadataIndexed = true
+                        catalogWrites.append(
+                            CatalogBatchWrite(
+                                assetID: asset.id,
+                                pickState: asset.pickState,
+                                opticalEXIFUpdate: .set(exact)
+                            )
+                        )
+                    } else if !asset.opticalMetadataIndexed, let provisional = provisionalByID[asset.id] {
+                        // Provisional burst-sibling enrichment updates Insights immediately while leaving
+                        // `opticalMetadataIndexed = false` so Pass 2 records exact per-frame zoom/exposure to SQLite.
+                        asset.metadata = provisional.merged(into: asset.metadata)
+                    }
+                }
+
+                if let activeCatalog, !catalogWrites.isEmpty, !Task.isCancelled {
+                    try? await activeCatalog.saveStatesBatch(catalogWrites)
+                }
+            }
+
+            // Pass 1: Group keyframes (8-way concurrent) + instant burst-sibling optical propagation.
+            await withTaskGroup(of: OpticalResult.self) { group in
+                var nextIdx = 0
+                while nextIdx < min(maxConcurrency, keyframeTargets.count) {
+                    let entry = keyframeTargets[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let meta = await photoSource.loadOpticalMetadata(for: entry.asset)
+                        return OpticalResult(assetID: entry.asset.id, siblingIDs: entry.siblingIDs, metadata: meta)
+                    }
+                }
+
+                while let res = await group.next() {
+                    if Task.isCancelled || self.sourceGeneration != generation {
+                        group.cancelAll()
+                        return
+                    }
+                    completedNew += 1
+                    pendingResults.append(res)
+
+                    if nextIdx < keyframeTargets.count {
+                        let entry = keyframeTargets[nextIdx]
+                        nextIdx += 1
+                        group.addTask {
+                            let meta = await photoSource.loadOpticalMetadata(for: entry.asset)
+                            return OpticalResult(assetID: entry.asset.id, siblingIDs: entry.siblingIDs, metadata: meta)
+                        }
+                    }
+
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if pendingResults.count >= 32 || (now - lastFlushTime) >= 0.25 {
+                        await flushOpticalBatch()
+                        await Task.yield()
+                    }
+                }
+            }
+            await flushOpticalBatch()
+
+            guard !Task.isCancelled, self.sourceGeneration == generation, !siblingTargets.isEmpty else {
+                return
+            }
+
+            // Pass 2: Exact per-frame optical EXIF & SQLite persistence for remaining multi-frame burst siblings.
+            await withTaskGroup(of: OpticalResult.self) { group in
+                var nextIdx = 0
+                while nextIdx < min(maxConcurrency, siblingTargets.count) {
+                    let sibling = siblingTargets[nextIdx]
+                    nextIdx += 1
+                    group.addTask {
+                        let meta = await photoSource.loadOpticalMetadata(for: sibling)
+                        return OpticalResult(assetID: sibling.id, siblingIDs: [], metadata: meta)
+                    }
+                }
+
+                while let res = await group.next() {
+                    if Task.isCancelled || self.sourceGeneration != generation {
+                        group.cancelAll()
+                        return
+                    }
+                    completedNew += 1
+                    pendingResults.append(res)
+
+                    if nextIdx < siblingTargets.count {
+                        let sibling = siblingTargets[nextIdx]
+                        nextIdx += 1
+                        group.addTask {
+                            let meta = await photoSource.loadOpticalMetadata(for: sibling)
+                            return OpticalResult(assetID: sibling.id, siblingIDs: [], metadata: meta)
+                        }
+                    }
+
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if pendingResults.count >= 48 || (now - lastFlushTime) >= 0.30 {
+                        await flushOpticalBatch()
+                        await Task.yield()
+                    }
+                }
+            }
+            await flushOpticalBatch()
+        }
+    }
+
     private func applyAndPersistSceneTagBatch(
         _ batch: [(memberIDs: [String], tags: [String])],
         generation: UInt64,
@@ -3485,6 +3737,12 @@ public final class KestrelAppState {
                     if let bbox = state.subjectBoundingBox {
                         copy.subjectBoundingBox = bbox
                     }
+                    if let optical = state.opticalEXIF {
+                        copy.metadata = optical.merged(into: copy.metadata)
+                    }
+                    if state.opticalMetadataIndexed {
+                        copy.opticalMetadataIndexed = true
+                    }
                 }
                 return copy
             }
@@ -3495,11 +3753,51 @@ public final class KestrelAppState {
         }
     }
 
+    /// Cancels all active background indexing, refinement, decode, wildlife scan, and local key-monitor tasks.
+    public func cancelAllBackgroundTasks() {
+        sourceGeneration &+= 1
+        sourceLoadTask?.cancel()
+        sourceLoadTask = nil
+        groupRefinementTask?.cancel()
+        groupRefinementTask = nil
+        sceneTagIndexingTask?.cancel()
+        sceneTagIndexingTask = nil
+        opticalMetadataIndexingTask?.cancel()
+        opticalMetadataIndexingTask = nil
+        isIndexingOpticalMetadata = false
+        activeGroupScoringTask?.cancel()
+        activeGroupScoringTask = nil
+        subjectBoxDetectionTask?.cancel()
+        subjectBoxDetectionTask = nil
+        activeSubjectBoxTaskID = nil
+        isDetectingSubjectBox = false
+        decodeTask?.cancel()
+        decodeTask = nil
+        hudDismissTask?.cancel()
+        hudDismissTask = nil
+        cancelWildlifeScan()
+        ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)
+        InspectorSpeciesController.shared(for: self).cancelActiveTasks()
+        LoupeCompareController.shared(for: self).teardown()
+        thumbnailTasks.values.forEach { $0.cancel() }
+        thumbnailTasks.removeAll()
+        pendingThumbnailQueue.removeAll()
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+    }
+
     private func clearCurrentImages() {
         groupRefinementTask?.cancel()
         groupRefinementTask = nil
         sceneTagIndexingTask?.cancel()
         sceneTagIndexingTask = nil
+        opticalMetadataIndexingTask?.cancel()
+        opticalMetadataIndexingTask = nil
+        isIndexingOpticalMetadata = false
+        opticalMetadataIndexedCount = 0
+        opticalMetadataTotalCount = 0
         activeGroupScoringTask?.cancel()
         activeGroupScoringTask = nil
         cancelWildlifeScan()

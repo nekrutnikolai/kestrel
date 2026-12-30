@@ -64,6 +64,74 @@ public enum PickState: String, Codable, CaseIterable, Sendable {
     case rejected
 }
 
+/// Compact persisted optical & exposure EXIF fields cached in `SidecarCatalog` for Apple Photos assets.
+///
+/// Allows `Insights` (`Focal Length Reach`, `Camera & Lens`) and `⌘F` optical search (`"400mm"`, `"Canon"`, `"X-T5"`)
+/// to aggregate across the entire photo library in `< 5 ms` on warm launches without repeating PhotoKit header reads.
+public struct PersistedOpticalEXIF: Hashable, Codable, Sendable {
+    public var cameraMake: String?
+    public var cameraModel: String?
+    public var lensModel: String?
+    public var focalLengthMM: Double?
+    public var apertureFNumber: Double?
+    public var shutterSpeedSeconds: Double?
+    public var iso: Int?
+
+    /// Creates a persisted optical EXIF record from raw fields.
+    public init(
+        cameraMake: String? = nil,
+        cameraModel: String? = nil,
+        lensModel: String? = nil,
+        focalLengthMM: Double? = nil,
+        apertureFNumber: Double? = nil,
+        shutterSpeedSeconds: Double? = nil,
+        iso: Int? = nil
+    ) {
+        self.cameraMake = cameraMake
+        self.cameraModel = cameraModel
+        self.lensModel = lensModel
+        self.focalLengthMM = focalLengthMM
+        self.apertureFNumber = apertureFNumber
+        self.shutterSpeedSeconds = shutterSpeedSeconds
+        self.iso = iso
+    }
+
+    /// Extracts optical fields from a full `EXIFMetadata` value.
+    public init(from metadata: EXIFMetadata) {
+        self.cameraMake = metadata.cameraMake
+        self.cameraModel = metadata.cameraModel
+        self.lensModel = metadata.lensModel
+        self.focalLengthMM = metadata.focalLengthMM
+        self.apertureFNumber = metadata.apertureFNumber
+        self.shutterSpeedSeconds = metadata.shutterSpeedSeconds
+        self.iso = metadata.iso
+    }
+
+    /// Whether at least one optical or exposure field is populated.
+    public var hasAnyOpticalField: Bool {
+        cameraMake != nil
+            || cameraModel != nil
+            || lensModel != nil
+            || focalLengthMM != nil
+            || apertureFNumber != nil
+            || shutterSpeedSeconds != nil
+            || iso != nil
+    }
+
+    /// Merges non-nil persisted optical fields onto `metadata`.
+    public func merged(into metadata: EXIFMetadata) -> EXIFMetadata {
+        var copy = metadata
+        if let cameraMake, !cameraMake.isEmpty { copy.cameraMake = cameraMake }
+        if let cameraModel, !cameraModel.isEmpty { copy.cameraModel = cameraModel }
+        if let lensModel, !lensModel.isEmpty { copy.lensModel = lensModel }
+        if let focalLengthMM, focalLengthMM > 0 { copy.focalLengthMM = focalLengthMM }
+        if let apertureFNumber, apertureFNumber > 0 { copy.apertureFNumber = apertureFNumber }
+        if let shutterSpeedSeconds, shutterSpeedSeconds > 0 { copy.shutterSpeedSeconds = shutterSpeedSeconds }
+        if let iso, iso > 0 { copy.iso = iso }
+        return copy
+    }
+}
+
 /// Core EXIF, optics, and geolocation metadata extracted without full RAW demosaicing.
 public struct EXIFMetadata: Hashable, Codable, Sendable {
     public var captureDate: Date?
@@ -196,6 +264,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     public var sceneTags: [String]
     public var sceneTagsIndexed: Bool
     public var subjectBoundingBox: NormalizedBoundingBox?
+    public var opticalMetadataIndexed: Bool
 
     /// Creates a tracked photographic asset.
     ///
@@ -213,6 +282,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     ///   sceneTags: Optional coarse Apple Vision biological & scene tags (e.g., `["bird", "animal"]`, `["plant", "flower"]`).
     ///   sceneTagsIndexed: Optional flag indicating coarse Apple Vision scene tagging has already run (even if 0 tags matched).
     ///   subjectBoundingBox: Optional top-left normalized `[0, 1]` bounding box of the primary identified wildlife subject.
+    ///   opticalMetadataIndexed: Optional flag indicating optical EXIF headers (`cameraModel`, `lensModel`, `focalLengthMM`) have been read.
     public init(
         id: String,
         filename: String,
@@ -226,7 +296,8 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         wildlifeScanCompleted: Bool = false,
         sceneTags: [String] = [],
         sceneTagsIndexed: Bool? = nil,
-        subjectBoundingBox: NormalizedBoundingBox? = nil
+        subjectBoundingBox: NormalizedBoundingBox? = nil,
+        opticalMetadataIndexed: Bool? = nil
     ) {
         self.id = id
         self.filename = filename
@@ -241,6 +312,18 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         self.sceneTags = sceneTags
         self.sceneTagsIndexed = sceneTagsIndexed ?? !sceneTags.isEmpty
         self.subjectBoundingBox = subjectBoundingBox
+        if let opticalMetadataIndexed {
+            self.opticalMetadataIndexed = opticalMetadataIndexed
+        } else {
+            switch origin {
+            case .localFile:
+                self.opticalMetadataIndexed = true
+            case .photoLibrary:
+                self.opticalMetadataIndexed = metadata.cameraModel != nil
+                    || metadata.lensModel != nil
+                    || metadata.focalLengthMM != nil
+            }
+        }
     }
 
     /// Local filesystem URL when `origin` is `.localFile`; otherwise `nil`.

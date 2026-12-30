@@ -414,16 +414,23 @@ public struct ShootInsightsView: View {
     // MARK: - Card 2: Focal Length Reach (Native SwiftCharts BarMark)
 
     private func focalLengthReachCard(bins: [FocalLengthBin]) -> some View {
-        InsightsCardContainer(
+        let subtitle = state.isIndexingOpticalMetadata
+            ? "Indexing EXIF \(state.opticalMetadataIndexedCount)/\(state.opticalMetadataTotalCount)…"
+            : "Photos by optical range"
+        return InsightsCardContainer(
             title: "Focal Length Reach",
-            subtitle: "Photos by optical range",
+            subtitle: subtitle,
             systemImage: "camera.aperture"
         ) {
             if bins.isEmpty {
-                Text("No focal length EXIF metadata recorded in this shoot.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 10)
+                Text(
+                    state.isIndexingOpticalMetadata
+                        ? "Reading optical EXIF headers across your gallery…"
+                        : "No focal length EXIF metadata recorded in this shoot."
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 10)
             } else {
                 VStack(alignment: .leading, spacing: 12) {
                     Chart(bins) { bin in
@@ -537,16 +544,23 @@ public struct ShootInsightsView: View {
     // MARK: - Card 3: Camera & Lens Breakdown
 
     private func cameraAndLensCard(bins: [GearUsageBin]) -> some View {
-        InsightsCardContainer(
+        let subtitle = state.isIndexingOpticalMetadata
+            ? "Indexing EXIF \(state.opticalMetadataIndexedCount)/\(state.opticalMetadataTotalCount)…"
+            : "Share of shoot"
+        return InsightsCardContainer(
             title: "Camera & Lens",
-            subtitle: "Share of shoot",
+            subtitle: subtitle,
             systemImage: "camera"
         ) {
             if bins.isEmpty {
-                Text("No camera body or lens metadata recorded in this shoot.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 10)
+                Text(
+                    state.isIndexingOpticalMetadata
+                        ? "Reading camera & lens EXIF across your gallery…"
+                        : "No camera body or lens metadata recorded in this shoot."
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 10)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     ForEach(bins.prefix(8)) { bin in
@@ -565,7 +579,7 @@ public struct ShootInsightsView: View {
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(.primary)
                                         .lineLimit(1)
-                                        .truncationMode(.middle)
+                                        .truncationMode(.tail)
 
                                     Spacer(minLength: 6)
 

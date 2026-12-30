@@ -20,6 +20,8 @@ public struct PersistedAssetState: Equatable, Sendable {
     public let sceneTags: [String]
     public let sceneTagsIndexed: Bool
     public let subjectBoundingBox: NormalizedBoundingBox?
+    public let opticalEXIF: PersistedOpticalEXIF?
+    public let opticalMetadataIndexed: Bool
 
     /// Creates a persisted asset state record.
     ///
@@ -33,6 +35,8 @@ public struct PersistedAssetState: Equatable, Sendable {
     ///   sceneTags: Optional persisted coarse Apple Vision biological/scene tags for instant search.
     ///   sceneTagsIndexed: Whether coarse Apple Vision scene tagging has already evaluated this asset.
     ///   subjectBoundingBox: Optional persisted top-left normalized `[0, 1]` wildlife subject bounding box.
+    ///   opticalEXIF: Optional persisted camera/lens/focal-length/exposure EXIF metadata.
+    ///   opticalMetadataIndexed: Whether optical EXIF headers have already been evaluated for this asset.
     public init(
         pickState: PickState,
         sharpnessScore: Double?,
@@ -42,7 +46,9 @@ public struct PersistedAssetState: Equatable, Sendable {
         wildlifeScanCompleted: Bool = false,
         sceneTags: [String] = [],
         sceneTagsIndexed: Bool? = nil,
-        subjectBoundingBox: NormalizedBoundingBox? = nil
+        subjectBoundingBox: NormalizedBoundingBox? = nil,
+        opticalEXIF: PersistedOpticalEXIF? = nil,
+        opticalMetadataIndexed: Bool? = nil
     ) {
         self.pickState = pickState
         self.sharpnessScore = sharpnessScore
@@ -53,6 +59,8 @@ public struct PersistedAssetState: Equatable, Sendable {
         self.sceneTags = sceneTags
         self.sceneTagsIndexed = sceneTagsIndexed ?? !sceneTags.isEmpty
         self.subjectBoundingBox = subjectBoundingBox
+        self.opticalEXIF = opticalEXIF
+        self.opticalMetadataIndexed = opticalMetadataIndexed ?? (opticalEXIF != nil)
     }
 }
 
@@ -67,6 +75,7 @@ public struct CatalogBatchWrite: Sendable {
     public let wildlifeScannedUpdate: CatalogFieldUpdate<Bool>
     public let sceneTagsUpdate: CatalogFieldUpdate<String>
     public let subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox>
+    public let opticalEXIFUpdate: CatalogFieldUpdate<PersistedOpticalEXIF>
 
     /// Creates an explicit batch-upsert item for `SidecarCatalog.saveStatesBatch(_:)`.
     public init(
@@ -78,7 +87,8 @@ public struct CatalogBatchWrite: Sendable {
         familyUpdate: CatalogFieldUpdate<String> = .unchanged,
         wildlifeScannedUpdate: CatalogFieldUpdate<Bool> = .unchanged,
         sceneTagsUpdate: CatalogFieldUpdate<String> = .unchanged,
-        subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox> = .unchanged
+        subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox> = .unchanged,
+        opticalEXIFUpdate: CatalogFieldUpdate<PersistedOpticalEXIF> = .unchanged
     ) {
         self.assetID = assetID
         self.pickState = pickState
@@ -89,6 +99,7 @@ public struct CatalogBatchWrite: Sendable {
         self.wildlifeScannedUpdate = wildlifeScannedUpdate
         self.sceneTagsUpdate = sceneTagsUpdate
         self.subjectBBoxUpdate = subjectBBoxUpdate
+        self.opticalEXIFUpdate = opticalEXIFUpdate
     }
 
     /// Convenience factory encoding `[String]` scene tags (`""` when empty so 0-tag assets mark `sceneTagsIndexed = true`).
@@ -163,6 +174,7 @@ public actor SidecarCatalog {
             wildlife_scanned INTEGER NOT NULL DEFAULT 0,
             scene_tags TEXT,
             subject_bbox TEXT,
+            optical_exif TEXT,
             updated_at REAL NOT NULL
         );
         """
@@ -181,7 +193,8 @@ public actor SidecarCatalog {
             ("species_family", "ALTER TABLE asset_state ADD COLUMN species_family TEXT;"),
             ("wildlife_scanned", "ALTER TABLE asset_state ADD COLUMN wildlife_scanned INTEGER NOT NULL DEFAULT 0;"),
             ("scene_tags", "ALTER TABLE asset_state ADD COLUMN scene_tags TEXT;"),
-            ("subject_bbox", "ALTER TABLE asset_state ADD COLUMN subject_bbox TEXT;")
+            ("subject_bbox", "ALTER TABLE asset_state ADD COLUMN subject_bbox TEXT;"),
+            ("optical_exif", "ALTER TABLE asset_state ADD COLUMN optical_exif TEXT;")
         ]
         for migration in migrations where !existingColumns.contains(migration.column) {
             var migErr: UnsafeMutablePointer<CChar>?
@@ -312,9 +325,9 @@ public actor SidecarCatalog {
 
         let sql = """
         INSERT INTO asset_state (
-            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, updated_at
+            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?5)
+        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?18, ?5)
         ON CONFLICT(asset_id) DO UPDATE SET
             pick_state = excluded.pick_state,
             sharpness_score = CASE WHEN ?6 != 0 THEN excluded.sharpness_score ELSE asset_state.sharpness_score END,
@@ -324,6 +337,7 @@ public actor SidecarCatalog {
             wildlife_scanned = CASE WHEN ?13 != 0 THEN COALESCE(?12, 0) ELSE asset_state.wildlife_scanned END,
             scene_tags = CASE WHEN ?15 != 0 THEN excluded.scene_tags ELSE asset_state.scene_tags END,
             subject_bbox = CASE WHEN ?17 != 0 THEN excluded.subject_bbox ELSE asset_state.subject_bbox END,
+            optical_exif = CASE WHEN ?19 != 0 THEN excluded.optical_exif ELSE asset_state.optical_exif END,
             updated_at = excluded.updated_at;
         """
         var stmt: OpaquePointer?
@@ -413,6 +427,19 @@ public actor SidecarCatalog {
                     sqlite3_bind_int(stmt, 17, 1)
                 }
 
+                switch item.opticalEXIFUpdate {
+                case .unchanged:
+                    sqlite3_bind_null(stmt, 18)
+                    sqlite3_bind_int(stmt, 19, 0)
+                case let .set(optical):
+                    if let optical, let encoded = Self.encodeOpticalEXIF(optical) {
+                        sqlite3_bind_text(stmt, 18, encoded, -1, transient)
+                    } else {
+                        sqlite3_bind_null(stmt, 18)
+                    }
+                    sqlite3_bind_int(stmt, 19, 1)
+                }
+
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
                 }
@@ -479,7 +506,7 @@ public actor SidecarCatalog {
         // filtered by an in-memory Set is ~8–10× faster than compiling & probing hundreds of `IN (...)` B-tree queries.
         if assetIDs.count >= 4_096 {
             let requested = Set(assetIDs)
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox FROM asset_state;"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif FROM asset_state;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
                 throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -501,7 +528,7 @@ public actor SidecarCatalog {
             let end = min(start + chunkSize, assetIDs.count)
             let slice = assetIDs[start..<end]
             let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox FROM asset_state WHERE asset_id IN (\(placeholders));"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif FROM asset_state WHERE asset_id IN (\(placeholders));"
 
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -528,7 +555,7 @@ public actor SidecarCatalog {
     ///   `CatalogError.statementFailed` if the query fails or terminates before `SQLITE_DONE`.
     public func loadAllStates() throws -> [String: PersistedAssetState] {
         guard let db else { throw CatalogError.openFailed("Database handle is closed") }
-        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox FROM asset_state;"
+        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif FROM asset_state;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -569,6 +596,10 @@ public actor SidecarCatalog {
                     ? nil
                     : sqlite3_column_text(stmt, 8).map { String(cString: $0) }
                 let subjectBBox = decodeBoundingBox(rawBBox)
+                let opticalColType = sqlite3_column_type(stmt, 9)
+                let opticalIndexed = opticalColType != SQLITE_NULL
+                let rawOptical: String? = opticalIndexed ? sqlite3_column_text(stmt, 9).map { String(cString: $0) } : nil
+                let opticalEXIF = decodeOpticalEXIF(rawOptical)
                 result[id] = PersistedAssetState(
                     pickState: pick,
                     sharpnessScore: sharpness,
@@ -578,7 +609,9 @@ public actor SidecarCatalog {
                     wildlifeScanCompleted: scanned,
                     sceneTags: sceneTags,
                     sceneTagsIndexed: sceneTagsIndexed,
-                    subjectBoundingBox: subjectBBox
+                    subjectBoundingBox: subjectBBox,
+                    opticalEXIF: opticalEXIF,
+                    opticalMetadataIndexed: opticalIndexed
                 )
             } else if rc == SQLITE_DONE {
                 break
@@ -630,5 +663,15 @@ public actor SidecarCatalog {
             return nil
         }
         return NormalizedBoundingBox(x: x, y: y, width: w, height: h)
+    }
+
+    private static func encodeOpticalEXIF(_ optical: PersistedOpticalEXIF) -> String? {
+        guard let data = try? JSONEncoder().encode(optical) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func decodeOpticalEXIF(_ raw: String?) -> PersistedOpticalEXIF? {
+        guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(PersistedOpticalEXIF.self, from: data)
     }
 }

@@ -384,6 +384,22 @@ struct LivePhotoSourceAdapter: PhotoSourceService {
         )
     }
 
+    func loadOpticalMetadata(for asset: PhotoAsset) async -> EXIFMetadata? {
+        switch asset.origin {
+        case let .localFile(url):
+            if asset.metadata.cameraModel != nil
+                || asset.metadata.lensModel != nil
+                || asset.metadata.focalLengthMM != nil {
+                return asset.metadata
+            }
+            return await Task.detached(priority: .utility) {
+                EXIFExtractor.extract(from: url)
+            }.value
+        case let .photoLibrary(localID):
+            return await photosService.loadOpticalMetadata(localIdentifier: localID)
+        }
+    }
+
     /// Releases transient PhotoKit `PHAsset` proxies, active preheat windows, and APFS RAW ring-buffer files.
     func clearSourceCaches() {
         photosService.clearCaches()
