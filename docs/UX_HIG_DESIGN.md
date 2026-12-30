@@ -13,21 +13,25 @@ Kestrel is designed to feel like a first-party Apple pro utility—calm, dark-ne
 
 ---
 
-## 2. Main Window Layout (`NavigationSplitView`)
+## 2. Main Window Layout (`NavigationSplitView` + 3-View Workspace Switcher)
+
+A centered Apple Photos–style segmented control in the unified toolbar switches the main detail area seamlessly between three views (`⌘1` **Gallery**, `⌘2` **Loupe**, `⌘3` **Insights**; `G` toggles Gallery ↔ Loupe at any time):
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ ● ● ●  [Source: SD Card ▾]   [Mode: Triage | Compare | Stack | Pano]  [Send] │  ← Unified Toolbar
+│ ● ● ●  [Open]          [ Gallery | Loupe | Insights ]       [Filter] [Info]  │  ← Unified Toolbar
 ├─────────────────┬───────────────────────────────────────┬────────────────────┤
-│ SMART GROUPS    │                                       │ INSPECTOR          │
-│ ▸ All Groups 42 │                                       │                    │
-│ ▸ Bursts     18 │                                       │ 🦅 American Kestrel │
-│ ▸ Focus (4)   4 │         120Hz Metal Viewport          │ Falco sparverius   │
-│ ▸ Panoramas   3 │      (Display P3 Color Managed)       │ 94% Offline (ANE)  │
-│ ▸ Singles    17 │                                       │ [Verify Online]    │
-│                 │       [Focus Peaking] [100%]          │                    │
-│ WILDLIFE        │                                       │ GROUP ACTION       │
-│ ▸ Birds      14 │                                       │ Burst · 9 frames   │
+│ APPLE PHOTOS    │                                       │ INFO INSPECTOR (I) │
+│ ▸ RAW       412 │                                       │ (Collapsed default)│
+│ ▸ Recents  1840 │         120Hz Metal Viewport          │                    │
+│                 │      or Group-First Gallery Grid      │ 🦅 American Kestrel │
+│ GROUPS       42 │      or Sightings Map & Insights      │ Falco sparverius   │
+│ ▸ [img] Burst 9 │                                       │                    │
+│ ▸ [img] Stack 14│           [ 100% · Fit ]              │ SONY A1 · 200-600G │
+│ ▸ [img] Pano  5 │───────────────────────────────────────│ 600mm f/5.6 1/2000 │
+│ ▸ [img] DSC01   │  [★1] [ 2 ] [ 3 ] [ 4 ]  ← Filmstrip  │ [Pick|None|Reject] │
+└─────────────────┴───────────────────────────────────────┴────────────────────┘
+```
 │ ▸ Mammals     5 │                                       │ Best: Frame #4 ★   │
 │ ▸ Insects     3 │                                       │ Sharpness: 92/100  │
 │                 ├───────────────────────────────────────┤                    │
@@ -114,3 +118,43 @@ To keep Kestrel feeling like a lightweight, fast native macOS creative instrumen
 3. **Continuous One-Handed Culling Rhythm:** Window-level non-text key monitoring ensures `←`/`→`, `↑`/`↓`, `P`, `X`, `U`, `Space`, `Z`, `F`, and `I` work reliably even after clicking thumbnails or sidebar rows, and `←`/`→` steps seamlessly across group boundaries so you can cull an entire shoot continuously.
 4. **Zero Telemetry Jargon:** Never flash bit-depth/pipeline badges (like `"16-bit GPU RAW"`) on photo navigation—show progress pills only for genuine iCloud network transfers.
 5. **Contextual Phase 1–4 Workflows (No Mode Wizards):** Burst Compare (`C` 2-up locked-pan/zoom), Focus Stack (`[Merge Stack]`), Panorama (`[Stitch]`), and Species ID (quiet header in Info Inspector with 1-click popover for alternates & opt-in online verify) activate contextually on the selected group inside the same single canvas.
+
+---
+
+## 7. Group-First Gallery Grid (`G` / `⌘1`) — Audited Minimalist Spec
+
+Traditional photo grids dump 800 repetitive burst frames onto screen. Kestrel's **Gallery** shows **one tile per `PhotoGroup`**:
+
+- **Visual Group Identifiers (High Signal, Zero Confetti):**
+  - **Singles:** Clean borderless thumbnail tile with **zero** type badge (absence of a badge immediately distinguishes Singles).
+  - **Bursts, Focus Stacks & Panoramas:** Subtle 2-layer stacked-card top edge behind the keyframe thumbnail + **one** compact translucent `.ultraThinMaterial` pill in the top-left corner:
+    - **Burst:** `square.stack.3d.down.right` + count (e.g., `12`)
+    - **Focus Stack:** `camera.metering.multispot` + slice count (e.g., `14`; subtle accent tint once merged)
+    - **Panorama:** `pano` + frame count (e.g., `5`)
+  - **Keeper Cue:** Quiet green checkmark dot in the bottom-right corner only when a group contains ≥1 Picked keeper; whole-group rejects dim to `35%` opacity.
+- **Native Apple Photos Ergonomics:**
+  - **Hover-Skimming:** Moving the pointer horizontally across a Burst or Focus Stack tile skims smoothly through its member frames in place without opening the group.
+  - **Pinch / Slider Sizing & Aspect Toggle:** Trackpad pinch (or subtle toolbar size slider + Square/Aspect toggle) scales grid density smoothly from compact contact-sheet overview to large cards.
+  - **Instant Dive & Return:** Double-click, `Return`, or `G` dives straight into the 120 Hz Metal **Loupe** on that group; pressing `G` or `Escape` returns to the exact scroll offset in the Gallery.
+- **Explicitly Cut (Audit Exclusions):** No filenames, EXIF text lines, star bars, or multi-corner badge clutter printed beneath grid tiles (all detailed metadata lives on demand in the `I` Info Inspector).
+
+---
+
+## 8. Insights & Sightings Map (`⌘3`) — Audited Minimalist Spec
+
+Accessible via **`Insights` (`⌘3`)** in the centered toolbar switcher and automatically scoped to the active shoot/album (and active toolbar filter, so toggling **`Picked`** instantly shows insights for your keepers only):
+
+- **What Is Included (Actionable Visual Lenses, Not Dead Ink):**
+  1. **Interactive Sightings Map (`MapKit`, Top ~55%):**
+     - Clustered circular thumbnail pins (Apple Photos *Places* style), optionally color-accented by taxonomic group once Species ID runs.
+     - Automatically excludes coordinates flagged with `hasLikelyStaleGPSFix` (>24h camera GPS drift) from plotting false pins, and **auto-collapses cleanly** into a 1-line note when a shoot contains zero geotagged photos (never rendering a blank `(0°, 0°)` ocean).
+  2. **Wildlife & Species Distribution (`SwiftCharts` Card 1):**
+     - Ranked horizontal bar list of identified species/taxa **counted by distinct Sightings (Groups), not raw burst frames**—so a 40-frame burst of one duck never outweighs 10 single raptor sightings.
+  3. **Focal Length Distribution (`SwiftCharts` Card 2):**
+     - Binned optical histogram (`<35`, `35–85`, `85–200`, `200–400`, `400–600`, `600+ mm`) revealing real field reach and teleconverter/lens usage.
+  4. **Camera & Lens Breakdown (`SwiftCharts` Card 3):**
+     - Proportional bar breakdown of bodies and lenses used across the shoot.
+  5. **Every Bar & Pin Filters the Gallery:** Clicking any map cluster, species bar, focal-length bin, or lens row immediately opens the **Gallery Grid** filtered to those matching groups—making Insights an interactive visual search lens rather than passive telemetry.
+- **Explicitly Cut (Audit Exclusions):**
+  - Cut shutter-speed, aperture, and ISO charts (vanity telemetry that rarely informs decisions).
+  - Cut raw frame-count species charts (skewed by high-FPS bursts), time-of-day heatmaps, file-size/storage donuts, and RGB histograms.

@@ -30,6 +30,8 @@ This roadmap breaks Kestrel into six incremental, testable phases. Each phase pr
   - [ ] Decoupled service protocol layer (`KestrelCore/Contracts`) separating `KestrelUI` from all compute, ML, and `PhotoKit` backends.
   - [ ] Multi-signal ANE auto-grouper: EXIF timestamps + `VNGenerateImageFeaturePrintRequest` + `VNTranslationalImageRegistrationRequest` + tile focus-shift check → classifies **Bursts**, **Focus Bracket Candidates**, **Panorama Candidates**, and **Singles** (plusVision aesthetics composite scoring).
   - [ ] Manual group overrides (Split, Merge, Reclassify) and `Return` (Commit Group & advance).
+  - [ ] **Group-First Gallery Grid (`G` / `⌘1`):** Zoomed-out Apple Photos–style grid rendering **one tile per group** with subtle stacked-card edges and a single top-left `[icon count]` pill on Bursts, Focus Stacks, and Panoramas (zero badge clutter on Singles), hover-skimming across bursts, and pinch/slider tile sizing.
+  - [ ] **Insights & Sightings Map (`⌘3` — Optics & Map Foundation):** Native `MapKit` clustered thumbnail map (auto-collapsing when a shoot has no GPS and filtering stale `>24h` GPS fixes) + `SwiftCharts` **Focal Length** and **Camera & Lens** cards where clicking any pin/bar filters the Gallery Grid.
   - [ ] **2-Up Synced 100% Compare (`C` key):** Side-by-side locked-pan/locked-zoom Metal viewports auto-centered on the detected subject.
   - [ ] **Stage & Ingest to Apple Photos (`⌘⇧E`):** `PhotoKit` `PHAssetCreationRequest` & disk export pipeline sending picked RAWs/exports into Apple Photos with album creation and IPTC metadata.
 - **Acceptance Criteria:**
@@ -74,7 +76,7 @@ This roadmap breaks Kestrel into six incremental, testable phases. Each phase pr
   - [ ] Two-stage ANE pipeline: multi-crop subject extractor (`Vision` foreground mask/saliency + `VNClassifyImageRequest` domestic-dog/scene gate + optional MegaDetector once benchmarked) → **BioCLIP 2.5 Huge FP16 (4-part ANE split)** with `MLComputePlan` verification and padded `MLMultiArray` stride handling.
   - [ ] On-demand model pack manager in Settings (download, SHA-256 verify, versioned storage in Application Support, and `com.apple.e5rt.e5bundlecache` cleanup for superseded versions).
   - [ ] Offline spatiotemporal geo-prior (EXIF GPS + `50 → 400 km` adaptive radius + `≤ 3` sparse-record genus fallback + worldwide sanity check + `70%` taxonomic roll-up + custom reptile/fish embeddings).
-  - [ ] Quiet Species header in Info Inspector (`I`) with Top-3 popover, 1-click *"Apply to whole burst"*, overconfidence caveat, sidebar **By Species** filter, and IPTC/XMP species tags on export.
+  - [ ] Quiet Species header in Info Inspector (`I`) with Top-3 popover, 1-click *"Apply to whole burst"*, overconfidence caveat, sidebar **By Species** filter, **Sighting-counted Species Distribution card + taxonomic map pins in `Insights` (`⌘3`)**, and IPTC/XMP species tags on export.
   - [ ] Optional opt-in online verification (`OnlineSpeciesProvider`: candidate-grounded BYO Vision-LLM with Keychain API key + optional BYO Pl@ntNet API for flora; read-only iNaturalist `/v1/taxa` reference links).
 - **Acceptance Criteria:**
   - [ ] Offline species ID runs at **~68 ms per crop (~200 ms ANE model time per 3-crop photo)** on M2 ANE with zero network traffic by default.
