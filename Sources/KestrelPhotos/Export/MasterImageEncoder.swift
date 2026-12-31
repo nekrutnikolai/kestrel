@@ -76,84 +76,117 @@ public enum MasterImageEncoder {
         destinationURL: URL
     ) throws -> EncodedMasterResult {
         let baseMetadata = buildImageProperties(for: item)
+        let exceeds16BitDimensionLimit = max(item.cgImage.width, item.cgImage.height) > 65_535
 
         switch format {
         case .heif10Bit:
-            let heicURL = replacingExtension(of: destinationURL, with: "heic")
-            // Primary attempt: Display P3 preserving or promoting bit depth for 10-bit HEIC.
-            let primaryImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 16, allowAlpha: false)
-                ?? item.cgImage
-            if writeImage(
-                primaryImage,
-                to: heicURL,
-                utType: .heic,
-                properties: merging(baseMetadata, extra: [
-                    kCGImageDestinationLossyCompressionQuality: heicCompressionQuality,
-                    kCGImagePropertyPixelWidth: primaryImage.width,
-                    kCGImagePropertyPixelHeight: primaryImage.height
-                ])
-            ) {
-                return EncodedMasterResult(url: heicURL, utType: .heic, didFallbackFormat: false)
+            if !exceeds16BitDimensionLimit {
+                let heicURL = replacingExtension(of: destinationURL, with: "heic")
+                // Primary attempt: Display P3 preserving or promoting bit depth for 10-bit HEIC.
+                let wrotePrimary: Bool = autoreleasepool {
+                    let primaryImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 16, allowAlpha: false)
+                        ?? item.cgImage
+                    return writeImage(
+                        primaryImage,
+                        to: heicURL,
+                        utType: .heic,
+                        properties: merging(baseMetadata, extra: [
+                            kCGImageDestinationLossyCompressionQuality: heicCompressionQuality,
+                            kCGImagePropertyPixelWidth: primaryImage.width,
+                            kCGImagePropertyPixelHeight: primaryImage.height
+                        ])
+                    )
+                }
+                if wrotePrimary {
+                    return EncodedMasterResult(url: heicURL, utType: .heic, didFallbackFormat: false)
+                }
+
+                // Fallback 1: 8-bit Display P3 HEIC (handles environments rejecting 16-bit/float HEIC input).
+                let wroteHEIC8: Bool = autoreleasepool {
+                    let heic8Image = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 8, allowAlpha: false)
+                        ?? item.cgImage
+                    return writeImage(
+                        heic8Image,
+                        to: heicURL,
+                        utType: .heic,
+                        properties: merging(baseMetadata, extra: [
+                            kCGImageDestinationLossyCompressionQuality: heicCompressionQuality,
+                            kCGImagePropertyPixelWidth: heic8Image.width,
+                            kCGImagePropertyPixelHeight: heic8Image.height
+                        ])
+                    )
+                }
+                if wroteHEIC8 {
+                    return EncodedMasterResult(url: heicURL, utType: .heic, didFallbackFormat: true)
+                }
+
+                // Fallback 2: Full-quality JPEG.
+                let jpegURL = replacingExtension(of: destinationURL, with: "jpg")
+                let wroteJPEG: Bool = autoreleasepool {
+                    let jpegImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 8, allowAlpha: false)
+                        ?? item.cgImage
+                    return writeImage(
+                        jpegImage,
+                        to: jpegURL,
+                        utType: .jpeg,
+                        properties: merging(baseMetadata, extra: [
+                            kCGImageDestinationLossyCompressionQuality: jpegCompressionQuality,
+                            kCGImagePropertyPixelWidth: jpegImage.width,
+                            kCGImagePropertyPixelHeight: jpegImage.height
+                        ])
+                    )
+                }
+                if wroteJPEG {
+                    return EncodedMasterResult(url: jpegURL, utType: .jpeg, didFallbackFormat: true)
+                }
             }
 
-            // Fallback 1: 8-bit Display P3 HEIC (handles environments rejecting 16-bit/float HEIC input).
-            let heic8Image = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 8, allowAlpha: false)
-                ?? item.cgImage
-            if writeImage(
-                heic8Image,
-                to: heicURL,
-                utType: .heic,
-                properties: merging(baseMetadata, extra: [
-                    kCGImageDestinationLossyCompressionQuality: heicCompressionQuality,
-                    kCGImagePropertyPixelWidth: heic8Image.width,
-                    kCGImagePropertyPixelHeight: heic8Image.height
-                ])
-            ) {
-                return EncodedMasterResult(url: heicURL, utType: .heic, didFallbackFormat: true)
+            // Fallback 3: Lossless 16-bit LZW TIFF (handles ultra-wide >65,535 px full-sensor panoramas).
+            let tiffFallbackURL = replacingExtension(of: destinationURL, with: "tiff")
+            let wroteTIFF: Bool = autoreleasepool {
+                let tiffFallbackProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
+                    kCGImagePropertyPixelWidth: item.cgImage.width,
+                    kCGImagePropertyPixelHeight: item.cgImage.height
+                ]))
+                return writeImage(item.cgImage, to: tiffFallbackURL, utType: .tiff, properties: tiffFallbackProps)
             }
-
-            // Fallback 2: Full-quality JPEG.
-            let jpegURL = replacingExtension(of: destinationURL, with: "jpg")
-            let jpegImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 8, allowAlpha: false)
-                ?? item.cgImage
-            if writeImage(
-                jpegImage,
-                to: jpegURL,
-                utType: .jpeg,
-                properties: merging(baseMetadata, extra: [
-                    kCGImageDestinationLossyCompressionQuality: jpegCompressionQuality,
-                    kCGImagePropertyPixelWidth: jpegImage.width,
-                    kCGImagePropertyPixelHeight: jpegImage.height
-                ])
-            ) {
-                return EncodedMasterResult(url: jpegURL, utType: .jpeg, didFallbackFormat: true)
+            if wroteTIFF {
+                return EncodedMasterResult(url: tiffFallbackURL, utType: .tiff, didFallbackFormat: true)
             }
 
             throw LibraryExportError.encodingFailed(
                 title: item.title,
                 format: format,
-                reason: "HEIC (10-bit and 8-bit) and JPEG ImageIO destinations all failed to finalize."
+                reason: "HEIC (10-bit and 8-bit), JPEG, and TIFF ImageIO destinations all failed to finalize."
             )
 
         case .tiff16Bit:
             let tiffURL = replacingExtension(of: destinationURL, with: "tiff")
-            let tiffImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 16, allowAlpha: true)
-                ?? item.cgImage
-            let tiffProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
-                kCGImagePropertyPixelWidth: tiffImage.width,
-                kCGImagePropertyPixelHeight: tiffImage.height
-            ]))
-            if writeImage(tiffImage, to: tiffURL, utType: .tiff, properties: tiffProps) {
+            var convertedPrimary = false
+            let wrotePrimary: Bool = autoreleasepool {
+                let tiffImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 16, allowAlpha: true)
+                    ?? item.cgImage
+                convertedPrimary = tiffImage !== item.cgImage
+                let tiffProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
+                    kCGImagePropertyPixelWidth: tiffImage.width,
+                    kCGImagePropertyPixelHeight: tiffImage.height
+                ]))
+                return writeImage(tiffImage, to: tiffURL, utType: .tiff, properties: tiffProps)
+            }
+            if wrotePrimary {
                 return EncodedMasterResult(url: tiffURL, utType: .tiff, didFallbackFormat: false)
             }
 
             // Fallback: original CGImage with lossless LZW TIFF compression.
-            let origProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
-                kCGImagePropertyPixelWidth: item.cgImage.width,
-                kCGImagePropertyPixelHeight: item.cgImage.height
-            ]))
-            if writeImage(item.cgImage, to: tiffURL, utType: .tiff, properties: origProps) {
-                return EncodedMasterResult(url: tiffURL, utType: .tiff, didFallbackFormat: tiffImage !== item.cgImage)
+            let wroteFallback: Bool = autoreleasepool {
+                let origProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
+                    kCGImagePropertyPixelWidth: item.cgImage.width,
+                    kCGImagePropertyPixelHeight: item.cgImage.height
+                ]))
+                return writeImage(item.cgImage, to: tiffURL, utType: .tiff, properties: origProps)
+            }
+            if wroteFallback {
+                return EncodedMasterResult(url: tiffURL, utType: .tiff, didFallbackFormat: convertedPrimary)
             }
 
             throw LibraryExportError.encodingFailed(
@@ -163,26 +196,44 @@ public enum MasterImageEncoder {
             )
 
         case .jpegFull:
-            let jpegURL = replacingExtension(of: destinationURL, with: "jpg")
-            let jpegImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 8, allowAlpha: false)
-                ?? item.cgImage
-            if writeImage(
-                jpegImage,
-                to: jpegURL,
-                utType: .jpeg,
-                properties: merging(baseMetadata, extra: [
-                    kCGImageDestinationLossyCompressionQuality: jpegCompressionQuality,
-                    kCGImagePropertyPixelWidth: jpegImage.width,
-                    kCGImagePropertyPixelHeight: jpegImage.height
-                ])
-            ) {
-                return EncodedMasterResult(url: jpegURL, utType: .jpeg, didFallbackFormat: false)
+            if !exceeds16BitDimensionLimit {
+                let jpegURL = replacingExtension(of: destinationURL, with: "jpg")
+                let wroteJPEG: Bool = autoreleasepool {
+                    let jpegImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 8, allowAlpha: false)
+                        ?? item.cgImage
+                    return writeImage(
+                        jpegImage,
+                        to: jpegURL,
+                        utType: .jpeg,
+                        properties: merging(baseMetadata, extra: [
+                            kCGImageDestinationLossyCompressionQuality: jpegCompressionQuality,
+                            kCGImagePropertyPixelWidth: jpegImage.width,
+                            kCGImagePropertyPixelHeight: jpegImage.height
+                        ])
+                    )
+                }
+                if wroteJPEG {
+                    return EncodedMasterResult(url: jpegURL, utType: .jpeg, didFallbackFormat: false)
+                }
+            }
+
+            // Fallback: Lossless 16-bit LZW TIFF for ultra-wide panoramas exceeding JPEG's 65,535 px bound.
+            let tiffFallbackURL = replacingExtension(of: destinationURL, with: "tiff")
+            let wroteTIFF: Bool = autoreleasepool {
+                let tiffFallbackProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
+                    kCGImagePropertyPixelWidth: item.cgImage.width,
+                    kCGImagePropertyPixelHeight: item.cgImage.height
+                ]))
+                return writeImage(item.cgImage, to: tiffFallbackURL, utType: .tiff, properties: tiffFallbackProps)
+            }
+            if wroteTIFF {
+                return EncodedMasterResult(url: tiffFallbackURL, utType: .tiff, didFallbackFormat: true)
             }
 
             throw LibraryExportError.encodingFailed(
                 title: item.title,
                 format: format,
-                reason: "JPEG ImageIO destination failed to finalize."
+                reason: "JPEG and fallback TIFF ImageIO destinations failed to finalize."
             )
         }
     }

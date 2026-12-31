@@ -395,6 +395,30 @@ public struct GroupGalleryGridView: View {
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
+
+            Divider()
+                .frame(height: 14)
+
+            Button {
+                state.toggleGallerySortOrder()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .accessibilityHidden(true)
+                    Text(state.gallerySortOrder.rawValue)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundStyle(.primary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Switch Gallery order between Oldest First and Newest First")
+            .accessibilityIdentifier("gallerySortOrderToggle")
+            .accessibilityLabel("Gallery Sort Order")
+            .accessibilityValue(state.gallerySortOrder.rawValue)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)

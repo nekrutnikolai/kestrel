@@ -69,9 +69,9 @@ public enum FrameQualityTier: Int, Comparable, Sendable {
     case thumbnail = 0
     /// Fast `1600–2048 px` embedded RAW JPEG or preheated PhotoKit Display P3 `.bgra8Unorm` texture (`< 8 ms`).
     case fastScrub = 1
-    /// Working `4096 px` 16-bit `CIRAWFilter` Display P3 `.rgba16Float` mipmapped texture.
+    /// Working `4096 px` 10-bit Display P3 `.bgr10a2Unorm` mipmapped GPU texture.
     case working4K = 2
-    /// Full native `1:1` sensor-resolution 16-bit `CIRAWFilter` Display P3 `.rgba16Float` mipmapped texture.
+    /// Full native `1:1` sensor-resolution 10-bit Display P3 `.bgr10a2Unorm` GPU texture.
     case fullSensor = 3
 
     public static func < (lhs: FrameQualityTier, rhs: FrameQualityTier) -> Bool {
@@ -267,10 +267,24 @@ public struct PanoramaRequest: Sendable {
     }
 }
 
+/// Chronological display and navigation ordering for `GroupGalleryGridView`.
+public enum GallerySortOrder: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Chronological ascending order (`Oldest → Newest`).
+    case oldestFirst = "Oldest First"
+    /// Reverse-chronological descending order (`Newest → Oldest`).
+    case newestFirst = "Newest First"
+
+    public var id: String { rawValue }
+}
+
 /// Output produced by `PanoramaService` after stitching a panorama sweep.
 public struct PanoramaResult: @unchecked Sendable {
     public let groupID: String
+    /// Full-resolution 16-bit Display P3 stitched master `CGImage` used for saving and exporting.
     public let stitchedImage: CGImage
+    /// Optional GPU-safe (`<= 15,360 px` longest edge) preview `CGImage` populated when `stitchedImage`
+    /// exceeds Apple Silicon's `16,384 px` 2D Metal texture dimension ceiling so Loupe renders at 120 Hz.
+    public let displayPreviewImage: CGImage?
     public let alignmentMapImage: CGImage?
     public let matchedFeatureCount: Int
     public let resolvedProjection: PanoramaProjection
@@ -283,12 +297,13 @@ public struct PanoramaResult: @unchecked Sendable {
     /// Args:
     ///   groupID: Owning `PhotoGroup.id`.
     ///   stitchedImage: Final 16-bit Display P3 stitched panorama `CGImage`.
-    ///   alignmentMapImage: Optional diagnostic overlay showing warped frame footprints, Graph-Cut seams, and matched RANSAC inlier features.
-    ///   matchedFeatureCount: Total number of inlier feature correspondences used across frame overlaps.
     ///   resolvedProjection: Concrete projection chosen when `request.projection == .auto`.
     ///   pixelWidth: Output panorama pixel width.
     ///   pixelHeight: Output panorama pixel height.
     ///   elapsedSeconds: End-to-end stitch wall duration in seconds.
+    ///   alignmentMapImage: Optional diagnostic overlay showing warped frame footprints, Graph-Cut seams, and matched RANSAC inlier features.
+    ///   matchedFeatureCount: Total number of inlier feature correspondences used across frame overlaps.
+    ///   displayPreviewImage: Optional `<= 15,360 px` GPU-safe canvas preview when `stitchedImage` exceeds `16,384 px`.
     public init(
         groupID: String,
         stitchedImage: CGImage,
@@ -297,10 +312,12 @@ public struct PanoramaResult: @unchecked Sendable {
         pixelHeight: Int,
         elapsedSeconds: Double,
         alignmentMapImage: CGImage? = nil,
-        matchedFeatureCount: Int = 0
+        matchedFeatureCount: Int = 0,
+        displayPreviewImage: CGImage? = nil
     ) {
         self.groupID = groupID
         self.stitchedImage = stitchedImage
+        self.displayPreviewImage = displayPreviewImage
         self.alignmentMapImage = alignmentMapImage
         self.matchedFeatureCount = matchedFeatureCount
         self.resolvedProjection = resolvedProjection
@@ -585,12 +602,18 @@ public protocol ImageRenderService: Sendable {
         scrubPixelSize: Int,
         promoteAdjacentTo4K: Bool
     )
+    /// Cancels background `.utility` neighbor `#4k` prefetches so an interactive foreground decode or zoom
+    /// acquires the GPU demosaic gate without head-of-line FIFO waiting.
+    func prioritizeInteractiveDecode(for assetID: String)
     func clearCaches()
     /// Trims GPU `TextureCache` down to `targetBytes` and clears Core Image intermediate render caches.
     func trimCaches(targetBytes: Int)
 }
 
 public extension ImageRenderService {
+    func prioritizeInteractiveDecode(for assetID: String) {
+        _ = assetID
+    }
     func trimCaches(targetBytes: Int) {
         if targetBytes <= 0 {
             clearCaches()

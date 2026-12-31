@@ -3798,14 +3798,14 @@ enum KestrelUIExperienceChecks {
             "handleMemoryWatchdogPressure(.elevated) failed to preserve selected g-k-2 master or trim non-selected masters/thumbnails (focus=\(memState.focusStackResults.keys), pano=\(memState.panoramaResults.keys), thumbs=\(memState.thumbnails.count))"
         )
 
-        // 6. Verify directional +28-group Gallery scroll lookahead, 2-stage fast+crisp promotion & CIContext recycle.
+        // 6. Verify persistent single-CIContext graphics slab invariant, directional +28-group Gallery scroll lookahead,
+        // 2-stage fast+crisp promotion, Gallery sort toggle, and interactive zoom preemption.
         if let metalCtx = try? await MetalContext.createAsync() {
-            let ciBefore = metalCtx.ciContext
-            metalCtx.recycleCIContext()
-            let ciAfter = metalCtx.ciContext
+            let ctxBefore = metalCtx.ciContext
+            metalCtx.clearCoreImageCaches()
             try KestrelVerifyRunner.expect(
-                ciBefore !== ciAfter,
-                "MetalContext.recycleCIContext() failed to rotate the underlying CIContext instance"
+                metalCtx.ciContext === ctxBefore,
+                "MetalContext.clearCoreImageCaches() must retain a single persistent CIContext instance (preventing duplicate CI::MetalContext MTLHeap slab leaks)"
             )
         }
 
@@ -3879,7 +3879,139 @@ enum KestrelUIExperienceChecks {
             "Gallery directional lookahead + 2-stage fast->crisp thumbnail pipeline failed (thumbs=\(galleryState.thumbnails.count), gl0W=\(String(describing: galleryState.thumbnails["gl-0"]?.width)), stats=\(gStats))"
         )
 
-        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + 2-stage Gallery lookahead) verified"
+        // 7. Verify Gallery chronological sort toggle (Oldest First <-> Newest First).
+        let sortState = KestrelAppState(services: MockKestrelServices.make())
+        defer { sortState.cancelAllBackgroundTasks() }
+        let sortT0 = Date(timeIntervalSince1970: 1_700_000_000)
+        let sortT1 = sortT0.addingTimeInterval(600)
+        let sortT2 = sortT0.addingTimeInterval(1_200)
+        let sortAssets = [
+            PhotoAsset(
+                id: "sort-a0",
+                filename: "S0.RAF",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/S0.RAF")),
+                metadata: EXIFMetadata(captureDate: sortT0, isRAW: true)
+            ),
+            PhotoAsset(
+                id: "sort-a1",
+                filename: "S1.RAF",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/S1.RAF")),
+                metadata: EXIFMetadata(captureDate: sortT1, isRAW: true)
+            ),
+            PhotoAsset(
+                id: "sort-a2",
+                filename: "S2.RAF",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/S2.RAF")),
+                metadata: EXIFMetadata(captureDate: sortT2, isRAW: true)
+            )
+        ]
+        let sortGroups = [
+            PhotoGroup(id: "G0", kind: .single, assetIDs: ["sort-a0"]),
+            PhotoGroup(id: "G1", kind: .single, assetIDs: ["sort-a1"]),
+            PhotoGroup(id: "G2", kind: .single, assetIDs: ["sort-a2"])
+        ]
+        sortState.assets = sortAssets
+        sortState.groups = sortGroups
+        sortState.workspaceMode = .gallery
+        try KestrelVerifyRunner.expect(
+            sortState.gallerySortOrder == .oldestFirst && sortState.filteredGroups.map(\.id) == ["G0", "G1", "G2"],
+            "Expected default gallerySortOrder == .oldestFirst with order [G0, G1, G2], got \(sortState.gallerySortOrder) \(sortState.filteredGroups.map(\.id))"
+        )
+        sortState.toggleGallerySortOrder()
+        try KestrelVerifyRunner.expect(
+            sortState.gallerySortOrder == .newestFirst && sortState.filteredGroups.map(\.id) == ["G2", "G1", "G0"],
+            "Expected toggled gallerySortOrder == .newestFirst with order [G2, G1, G0], got \(sortState.gallerySortOrder) \(sortState.filteredGroups.map(\.id))"
+        )
+        sortState.toggleGallerySortOrder()
+        try KestrelVerifyRunner.expect(
+            sortState.gallerySortOrder == .oldestFirst && sortState.filteredGroups.map(\.id) == ["G0", "G1", "G2"],
+            "Expected second toggle to restore gallerySortOrder == .oldestFirst [G0, G1, G2], got \(sortState.gallerySortOrder) \(sortState.filteredGroups.map(\.id))"
+        )
+
+        // 8. Verify interactive zoom preemption & direct #full sensor upgrade on > 4096 px asset.
+        final class InteractiveZoomTrackingRenderer: ImageRenderService, @unchecked Sendable {
+            private let lock = OSAllocatedUnfairLock(initialState: [String]())
+            private let img = MockKestrelServices.makePlaceholderImage(width: 64, height: 48, gray: 128)
+            func isHardwareAccelerated() -> Bool { true }
+            func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame? { nil }
+            func uploadPreview(_ cgImage: CGImage) async throws -> RenderedFrame {
+                RenderedFrame(backendObject: cgImage, previewCGImage: cgImage, pixelWidth: cgImage.width, pixelHeight: cgImage.height, isFullSensor: false, tier: .thumbnail)
+            }
+            func decodeScrubPreviewFrame(for asset: PhotoAsset, maxPixelSize: Int) async throws -> RenderedFrame {
+                let w = min(maxPixelSize, asset.metadata.pixelWidth ?? 3840)
+                let h = max(1, w * 2 / 3)
+                return RenderedFrame(backendObject: img, previewCGImage: img, pixelWidth: w, pixelHeight: h, isFullSensor: false, tier: .fastScrub)
+            }
+            func decodeFrame(
+                for asset: PhotoAsset,
+                fullSensor: Bool,
+                onDownloadProgress: (@Sendable (Double) -> Void)?
+            ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
+                _ = onDownloadProgress
+                let w = fullSensor ? (asset.metadata.pixelWidth ?? 7728) : 4096
+                let h = fullSensor ? (asset.metadata.pixelHeight ?? 5152) : 2731
+                let frame = RenderedFrame(
+                    backendObject: img,
+                    previewCGImage: img,
+                    pixelWidth: w,
+                    pixelHeight: h,
+                    isFullSensor: fullSensor,
+                    tier: fullSensor ? .fullSensor : .working4K
+                )
+                return (frame, nil, nil)
+            }
+            func prioritizeInteractiveDecode(for assetID: String) {
+                lock.withLock { $0.append(assetID) }
+            }
+            func clearCaches() {}
+            func prioritizedAssetIDs() -> [String] { lock.withLock { $0 } }
+        }
+
+        let zoomRenderer = InteractiveZoomTrackingRenderer()
+        var zoomServices = MockKestrelServices.make()
+        zoomServices.imageRenderer = zoomRenderer
+        let zoomState = KestrelAppState(services: zoomServices)
+        defer { zoomState.cancelAllBackgroundTasks() }
+
+        let hiResAsset = PhotoAsset(
+            id: "zoom-hi-40mp",
+            filename: "XT5_40MP.RAF",
+            origin: .localFile(URL(fileURLWithPath: "/tmp/XT5_40MP.RAF")),
+            metadata: EXIFMetadata(pixelWidth: 7728, pixelHeight: 5152, isRAW: true)
+        )
+        let hiResGroup = PhotoGroup(id: "g-zoom-hi", kind: .single, assetIDs: [hiResAsset.id])
+        zoomState.assets = [hiResAsset]
+        zoomState.groups = [hiResGroup]
+        zoomState.workspaceMode = .loupe
+        zoomState.selectGroup(hiResGroup)
+        zoomState.selectAsset(id: hiResAsset.id)
+        zoomState.activeFrame = RenderedFrame(
+            backendObject: placeholderMaster,
+            previewCGImage: placeholderMaster,
+            pixelWidth: 2048,
+            pixelHeight: 1365,
+            isFullSensor: false,
+            tier: .fastScrub
+        )
+        zoomState.activeFrameAssetID = hiResAsset.id
+        zoomState.zoomScale = 2.0
+        zoomState.upgradeToFullSensorIfNeeded()
+
+        let zoomDeadline = CFAbsoluteTimeGetCurrent() + 1.5
+        while CFAbsoluteTimeGetCurrent() < zoomDeadline {
+            if zoomRenderer.prioritizedAssetIDs().contains(hiResAsset.id),
+               zoomState.activeFrame?.isFullSensor == true {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try KestrelVerifyRunner.expect(
+            zoomRenderer.prioritizedAssetIDs().contains(hiResAsset.id)
+                && zoomState.activeFrame?.isFullSensor == true,
+            "Interactive zoom upgrade failed to preempt queue or load full-sensor frame (prioritized=\(zoomRenderer.prioritizedAssetIDs()), isFullSensor=\(String(describing: zoomState.activeFrame?.isFullSensor)))"
+        )
+
+        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + persistent CIContext + 2-stage Gallery lookahead + sort toggle + interactive zoom preemption) verified"
     }
 
     /// RGB & luminance summary computed over a centered image patch.

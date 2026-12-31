@@ -36,7 +36,7 @@ MODEL_PACK_SRC="${KESTREL_MODEL_PACK_DIR:-${ROOT_DIR}/dist/model-pack}"
 if [[ -d "${MODEL_PACK_SRC}/part0.mlmodelc" && -d "${MODEL_PACK_SRC}/part3.mlmodelc" ]]; then
   echo "==> Embedding BioCLIP 2.5 Neural Engine model pack from ${MODEL_PACK_SRC}..."
   mkdir -p "${RESOURCES_DIR}/ModelPack"
-  cp -R "${MODEL_PACK_SRC}/." "${RESOURCES_DIR}/ModelPack/"
+  cp -cR "${MODEL_PACK_SRC}/." "${RESOURCES_DIR}/ModelPack/" 2>/dev/null || cp -R "${MODEL_PACK_SRC}/." "${RESOURCES_DIR}/ModelPack/"
 fi
 
 # Copy Dark & Light icon PNGs into Resources and generate Kestrel.icns

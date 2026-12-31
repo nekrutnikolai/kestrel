@@ -34,6 +34,11 @@ public final class TextureCache: @unchecked Sendable {
         var lastAccess: UInt64
     }
 
+    /// Default GPU texture cache ceiling (`384 MiB`), retaining two 40 MP 10-bit `#full` textures,
+    /// mipmapped `#4k` working textures, and `#scrub` previews while preserving Unified Memory headroom
+    /// per Apple's Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`).
+    public static let defaultMaxBytes: Int = 384 * 1024 * 1024
+
     public let maxBytes: Int
     private let lock = NSLock()
     private var currentBytes: Int = 0
@@ -44,16 +49,17 @@ public final class TextureCache: @unchecked Sendable {
     /// Creates a bounded GPU texture cache with an explicit byte budget.
     ///
     /// Args:
-    ///   maxBytes: Maximum total GPU texture memory budget in bytes (default 768 MB).
+    ///   maxBytes: Maximum total GPU texture memory budget in bytes (default `384 MiB`).
     ///   observeMemoryPressure: If `true`, listens to macOS system memory-pressure events to purge textures.
-    public init(maxBytes: Int = 768 * 1024 * 1024, observeMemoryPressure: Bool = true) {
+    public init(maxBytes: Int = TextureCache.defaultMaxBytes, observeMemoryPressure: Bool = true) {
         self.maxBytes = max(65_536, maxBytes)
         if observeMemoryPressure {
             installMemoryPressureHandler()
         }
     }
 
-    /// Creates a bounded GPU texture cache sized to 12.5% of the Metal device's recommended working set (capped at 512 MB).
+    /// Creates a bounded GPU texture cache sized to 12.5% of the Metal device's recommended working set
+    /// (capped at `384 MiB`).
     ///
     /// Keeps Unified Memory headroom responsive per Apple Human Interface Guidelines
     /// (`https://developer.apple.com/design/human-interface-guidelines`).
@@ -62,7 +68,7 @@ public final class TextureCache: @unchecked Sendable {
     ///   device: Active Apple Silicon `MTLDevice`.
     public convenience init(device: MTLDevice) {
         let recommendedEighth = Int(device.recommendedMaxWorkingSetSize / 8)
-        let clamped = min(512 * 1024 * 1024, max(192 * 1024 * 1024, recommendedEighth))
+        let clamped = min(Self.defaultMaxBytes, max(192 * 1024 * 1024, recommendedEighth))
         self.init(maxBytes: clamped, observeMemoryPressure: true)
     }
 
@@ -189,7 +195,8 @@ public final class TextureCache: @unchecked Sendable {
         }
     }
 
-    /// Estimates uncompressed GPU memory footprint for a 2D `MTLTexture`, including mipmap levels.
+    /// Estimates uncompressed GPU memory footprint for a 2D `MTLTexture`, including mipmap levels
+    /// only when `texture.mipmapLevelCount > 1`.
     ///
     /// Args:
     ///   texture: Metal texture to measure.
@@ -199,10 +206,15 @@ public final class TextureCache: @unchecked Sendable {
     public static func estimatedByteSize(for texture: MTLTexture) -> Int {
         let bpp: Int
         switch texture.pixelFormat {
-        case .rgba16Float, .rgba16Unorm: bpp = 8
-        case .rgba32Float: bpp = 16
-        case .bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb: bpp = 4
-        default: bpp = 8
+        case .rgba16Float, .rgba16Unorm:
+            bpp = 8
+        case .rgba32Float:
+            bpp = 16
+        case .bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb,
+             .bgr10a2Unorm, .rgb10a2Unorm, .bgr10_xr, .bgr10_xr_srgb:
+            bpp = 4
+        default:
+            bpp = 8
         }
         let base = texture.width * texture.height * bpp
         return texture.mipmapLevelCount > 1 ? (base * 4) / 3 : base

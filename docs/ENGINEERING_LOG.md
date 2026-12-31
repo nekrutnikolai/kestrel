@@ -98,6 +98,44 @@
   - **12+ Frame RAW Decode Peak Memory Trim (`LiveServicesWiring.swift`, `MetalPanoramaService.swift`):** Rotated `metalContext.recycleCIContext()` every 4 multi-frame `CIRAWFilter` decodes + at end of Stage 1, and scaled default per-frame decode cap smoothly on `7+` frame sweeps (`3072 px` on `11–16` frames -> `~20,000 px` master at ~44% lower peak RAM).
 - **Verification:** Check #12 (`KestrelVerifyRunner.swift`) now stitches both a 4-frame planar sweep and a 12-frame 400 mm diagonal ridge-following sweep (`dy = 0 -> 66 px` on `110 px` frames), proving `.cylindrical` resolution and full vertical height preservation without ribbon collapse or vertical stretch; Check #17 verifies the new `Adjust` popover state machine.
 
+### 12.12 Eliminating the `13–16.5 GB` `owned unmapped (graphics)` Leak & `MDB_MAP_FULL` Shader-Cache Overflow
+- **Source:** `[User Observed]` (`"hmm kestrel crashed again"` / `"kestrel is somehow again using 13gb of memory"`) + `[Agent Audit]` (Live `vmmap` + Unified Log forensic capture).
+- **Root Cause:** Forensic `vmmap` snapshots captured `101+` `115.1 MiB` and `458.0 MiB` `owned unmapped (graphics)` slabs alongside Unified Log `(Metal) mdb_txn_commit error: MDB_MAP_FULL` shader-cache overflow errors. Calling `MetalContext.recycleCIContext()` (§12.6) rotated and recreated multiple `CIContext` instances on the same shared `MTLCommandQueue` inside a feedback loop with `UnifiedMemoryWatchdog`—retaining orphaned internal `CI::MetalContext` `MTLHeap` slab pools and thrashing Metal's on-disk LMDB shader cache until memory hit `13–16.5 GB` and the process crashed. Compounding the graphics footprint, Loupe `#full` textures allocated full mipmap pyramids on 16-bit float backing stores (`~458 MiB` per 40 MP frame) and concurrent startup optical EXIF reads saturated XPC workers.
+- **How We Fixed It:**
+  - **Single Persistent Immutable `CIContext` (`MetalContext.swift`):** Deleted `MetalContext.recycleCIContext()` completely and kept `metalCtx.ciContext` as a single immutable persistent instance; `metalCtx.clearCoreImageCaches()` calls `metalCtx.ciContext.clearCaches()` in place without ever rotating `MTLHeap` slab pools.
+  - **10-Bit Display P3 `.bgr10a2Unorm` & Un-Mipmapped `#full` Textures (`RAWDecoder.swift`):** Switched Loupe `#full` textures to un-mipmapped `.bgr10a2Unorm` (`mipmapLevelCount == 1`, cutting per-frame graphics slab footprint **`458 MiB → 152 MiB`**) and `#4k` working textures to mipmapped `.bgr10a2Unorm` (`mipmapLevelCount > 1`, **`115 MiB → 56 MiB`**).
+  - **Tighter `TextureCache` & Startup EXIF Gate (`TextureCache.swift`, `PhotosLibraryService.swift`):** Lowered the `TextureCache` ceiling to **`384 MiB`** and gated startup optical EXIF XPC reads to **4 concurrent slots**.
+- **Verification:** Check #20K (`KestrelUIExperienceChecks.swift`) replaces the legacy `recycleCIContext()` rotation check with a **Persistent Single-`CIContext` Graphics Slab Invariant** (`metalCtx.ciContext === ctxBefore` across `metalCtx.clearCoreImageCaches()`).
+
+### 12.13 Sub-25ms Crisp Loupe Zoom Bridge & Foreground Demosaic Preemption
+- **Source:** `[User Observed]` + `[Agent Audit]` (Loupe pinch-to-zoom responsiveness trace on 40 MP `.RAF` assets).
+- **Root Cause:** Four compounding bottlenecks delayed sharp detail when zooming into RAWs:
+  1. `maxPixelSize: 2048 < 2560` bypassed the embedded-RAW-JPEG hardware decode path for fast scrub frames.
+  2. There was no **`3840 px`** instant pinch-zoom bridge between the low-res scrub preview and full-sensor demosaic.
+  3. `DemosaicConcurrencyGate` served requests strictly FIFO, stalling interactive foreground zoom decodes behind background `.utility` neighbor `#4k` prefetches.
+  4. When jumping directly to `zoomScale >= 1.45`, Loupe sequentially queued both a `#4k` demosaic and a `#full` demosaic instead of jumping straight to `#full`.
+- **How We Fixed It:**
+  - Raised the scrub decode sizing threshold so embedded RAW JPEGs take the hardware decode path instead of falling back early.
+  - Fired a **`3840 px` scrub zoom bridge** immediately on zoom gesture start for sub-25 ms crisp intermediate detail.
+  - Added `ImageRenderService.prioritizeInteractiveDecode(for:)` (`KestrelContracts.swift`, `LiveServicesWiring.swift`) and `RAWDecoder.decode(..., isInteractive: Bool = true)` to cancel/preempt background `.utility` neighbor `#4k` prefetches ahead of foreground interactive decodes.
+  - Updated `AppState.upgradeToFullSensorIfNeeded()` to preempt background prefetches and trigger a direct `#full` jump when `zoomScale >= 1.45` (skipping redundant sequential `#4k` work).
+- **Verification:** Check #20K (`KestrelUIExperienceChecks.swift`) uses a tracking `ImageRenderService` on a `7728 × 5152` asset at `zoomScale = 2.0`, asserting `prioritizeInteractiveDecode(for:)` is called for the selected asset ID and `activeFrame?.isFullSensor == true`.
+
+### 12.14 Full Native Vertical Sensor Resolution Panoramas via Two-Pass Column Streaming
+- **Source:** `[User Observed]` + `[Agent Audit]` (Multi-frame panorama output resolution vs native sensor height & Metal `16,384 px` 2D texture limits).
+- **Root Cause:** Holding all full-resolution source frames and intermediate 16-bit panorama buffers simultaneously in Unified Memory forced aggressive per-frame working-dimension downscaling on multi-frame sweeps, reducing vertical resolution well below native sensor height. Additionally, ultra-wide full-sensor panoramas exceed Apple Silicon's `16,384 px` 2D Metal texture dimension ceiling when uploaded directly to Loupe.
+- **How We Fixed It:**
+  - **Two-Pass Proxy → Full-Sensor Column Streaming (`MetalPanoramaService`):** Pass 1 performs feature registration, bundle adjustment, and Graph-Cut seam solving on lightweight **`1024 px`** proxies; a deterministic **`upscaleLayout`** maps solved transforms and seam coordinates back to full sensor scale; Pass 2 streams Stage 6 tiles in **column-major order (`tx` outer, `ty` inner)** on demand when `maxWorkingDimension == nil`, preserving full native `~5,000 px` vertical sensor height within **`< 500 MB`** transient RAM.
+  - **Fused Mask-First Cropped Stage 7 & GPU-Safe Preview (`PanoramaResult.displayPreviewImage`):** Executes Stage 7 blending/cropping on 16-bit masked valid regions and emits an optional `<= 15,360 px` GPU-safe `displayPreviewImage` whenever `stitchedImage` exceeds `15,360 px` so Loupe renders at 120 Hz while exporting the full-resolution master.
+- **Verification:** Check #12 (`KestrelVerifyRunner.swift`) stitches a synthetic 3-frame overlapping `1800 × 1200` sweep with `maxWorkingDimension: nil` and asserts `fullResResult.pixelHeight >= 1050` (proving Stage 6 streams full-resolution tiles rather than truncating to the `1024 px` proxy's `682 px` height).
+
+### 12.15 Gallery `Oldest First ↔ Newest First` Chronological Sort Toggle
+- **Source:** `[User Observed]` (Requested ability to browse shoots in reverse-chronological order starting from newest captures without leaving Gallery).
+- **How We Fixed It:**
+  - Added `GallerySortOrder` (`.oldestFirst`, `.newestFirst`) in `KestrelContracts.swift` and `gallerySortOrder` (default `.oldestFirst`), `setGallerySortOrder(_:)`, and `toggleGallerySortOrder()` on `AppState`.
+  - Exposed a compact sort toggle in the floating Gallery HUD, reversed `filteredGroups` in `O(N)` when `.newestFirst` is active, and kept directional **`+28`-group thumbnail lookahead** aligned with the active display order.
+- **Verification:** Check #20K (`KestrelUIExperienceChecks.swift`) populates 3 groups across ascending timestamps `T0 < T1 < T2` and asserts `.oldestFirst` (`[G0, G1, G2]`) → toggle → `.newestFirst` (`[G2, G1, G0]`) → toggle → `.oldestFirst` (`[G0, G1, G2]`).
+
 ---
 
 ## Sprint 11 (`ee5077d`, 2026-12-31) — Zero-Popup Staged Apple Photos Trash, Cursor-Anchored Zoom & Zero-Copy APFS RAW Staging

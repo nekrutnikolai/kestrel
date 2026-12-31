@@ -188,12 +188,72 @@ public final class PhotosLibraryService: @unchecked Sendable {
         let value: Value
     }
 
+    private actor OpticalMetadataXPCGate {
+        private struct Waiter {
+            let id: UUID
+            let continuation: CheckedContinuation<Bool, Never>
+        }
+
+        private let maxConcurrent: Int
+        private var activeCount: Int = 0
+        private var waiters: [Waiter] = []
+
+        init(maxConcurrent: Int = 4) {
+            self.maxConcurrent = max(1, maxConcurrent)
+        }
+
+        func acquire() async -> Bool {
+            if Task.isCancelled { return false }
+            if activeCount < maxConcurrent {
+                activeCount += 1
+                return true
+            }
+
+            let waiterID = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    if Task.isCancelled {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    if activeCount < maxConcurrent {
+                        activeCount += 1
+                        continuation.resume(returning: true)
+                        return
+                    }
+                    waiters.append(Waiter(id: waiterID, continuation: continuation))
+                }
+            } onCancel: {
+                Task {
+                    await self.cancelWaiter(id: waiterID)
+                }
+            }
+        }
+
+        func release() {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.continuation.resume(returning: true)
+            } else {
+                activeCount = max(0, activeCount - 1)
+            }
+        }
+
+        private func cancelWaiter(id: UUID) {
+            if let index = waiters.firstIndex(where: { $0.id == id }) {
+                let waiter = waiters.remove(at: index)
+                waiter.continuation.resume(returning: false)
+            }
+        }
+    }
+
     private static let maxPreheatWindowCount = 12
     private static let minScrubOpportunisticDimension = 768
     private static let maxCachedPHAssets = 1_024
     private static let focusedTrimmedPHAssetCap = 256
     private static let criticalTrimmedPHAssetCap = 128
     private static let maxRecentRAWEntries = 4
+    private static let maxConcurrentOpticalMetadataProbes = 4
     private static let staleTempFileAgeSeconds: TimeInterval = 3_600
 
     private static var uncachedImageSourceOptions: CFDictionary {
@@ -208,6 +268,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
     private let adjustmentCache = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
     private let preheatLock = OSAllocatedUnfairLock<PreheatState>(initialState: PreheatState())
     private let rawRingLock = OSAllocatedUnfairLock<[RecentRAWEntry]>(initialState: [])
+    private let opticalMetadataGate = OpticalMetadataXPCGate(maxConcurrent: maxConcurrentOpticalMetadataProbes)
     private let rawRingDirectory: URL
 
     /// Creates a lightweight PhotoKit service without touching `photolibraryd` on init, asynchronously
@@ -598,10 +659,15 @@ public final class PhotosLibraryService: @unchecked Sendable {
     /// demosaicing RAW pixels, rendering adjustments, loading multi-megabyte RAW `Data` blobs, or
     /// downloading iCloud payloads.
     ///
-    /// Uses `PHAsset.requestContentEditingInput` with `canHandleAdjustmentData = { _ in true }` and
-    /// `isNetworkAccessAllowed = false` to obtain the local file URL directly, reading only the 4–32 KB
-    /// TIFF/EXIF header off the main thread. If `fullSizeImageURL` is unavailable (e.g., iCloud-evicted),
-    /// immediately returns lightweight `EXIFMetadata` derived from `phAsset` with `0 bytes` of image data loaded.
+    /// Uses a 4-slot async concurrency gate around `PHAsset.requestContentEditingInput` with
+    /// `canHandleAdjustmentData = { _ in true }` and `isNetworkAccessAllowed = false` to obtain the
+    /// local file URL directly without flooding `photolibraryd` with simultaneous XPC edit requests at
+    /// launch, reading only the 4–32 KB TIFF/EXIF header off the main thread. If `fullSizeImageURL` is
+    /// unavailable (e.g., iCloud-evicted), immediately returns lightweight `EXIFMetadata` derived from
+    /// `phAsset` with `0 bytes` of image data loaded.
+    ///
+    /// Note: Paces background startup optical indexing to preserve interactive responsiveness per
+    /// Apple's Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`).
     ///
     /// Args:
     ///   localIdentifier: Target `PHAsset.localIdentifier`.
@@ -618,12 +684,23 @@ public final class PhotosLibraryService: @unchecked Sendable {
         let fallbackSize = (width: phAsset.pixelWidth, height: phAsset.pixelHeight)
         let fallbackLoc = phAsset.location.map { (latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude) }
 
-        if let viaContentInput = await loadOpticalMetadataViaContentEditingInput(
-            for: phAsset,
-            fallbackDate: fallbackDate,
-            fallbackSize: fallbackSize,
-            fallbackLocation: fallbackLoc
-        ) {
+        let acquired = await opticalMetadataGate.acquire()
+        guard acquired else { return nil }
+
+        let viaContentInput: EXIFMetadata?
+        if Task.isCancelled {
+            viaContentInput = nil
+        } else {
+            viaContentInput = await loadOpticalMetadataViaContentEditingInput(
+                for: phAsset,
+                fallbackDate: fallbackDate,
+                fallbackSize: fallbackSize,
+                fallbackLocation: fallbackLoc
+            )
+        }
+        await opticalMetadataGate.release()
+
+        if let viaContentInput {
             return viaContentInput
         }
         if Task.isCancelled { return nil }

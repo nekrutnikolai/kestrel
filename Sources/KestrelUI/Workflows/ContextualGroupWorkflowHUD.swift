@@ -2004,7 +2004,7 @@ public struct MergedMasterCanvasOverlay: View {
             switch controller.panoramaPreviewMode {
             case .result:
                 zoomableImage(
-                    result.stitchedImage,
+                    result.displayPreviewImage ?? result.stitchedImage,
                     accessibilityLabel: "Stitched \(result.resolvedProjection.rawValue) panorama"
                 )
                 Text("\(result.resolvedProjection.rawValue) · \(result.pixelWidth) × \(result.pixelHeight)")
@@ -2017,7 +2017,7 @@ public struct MergedMasterCanvasOverlay: View {
 
             case .alignmentMap:
                 zoomableImage(
-                    result.alignmentMapImage ?? result.stitchedImage,
+                    result.alignmentMapImage ?? result.displayPreviewImage ?? result.stitchedImage,
                     accessibilityLabel: "Panorama alignment seams and matched features map"
                 )
                 HStack(spacing: 8) {

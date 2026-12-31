@@ -8,10 +8,12 @@ import KestrelCore
 /// horizon wave straightening, and provides exact forward/inverse coordinate maps matching
 /// `PanoramaShaders.swift` 1:1.
 internal enum PanoramaProjectionSolver {
-    /// Maximum safe output canvas width supported by tiled rendering.
-    static let maxSafeCanvasWidth: Int = 32_768
+    /// Maximum safe output canvas width supported by tiled rendering (`65,536 px` allows full-sensor 12+ frame 40 MP sweeps).
+    static let maxSafeCanvasWidth: Int = 65_536
     /// Maximum safe output canvas height supported by tiled rendering.
     static let maxSafeCanvasHeight: Int = 16_384
+    /// Maximum safe pre-crop canvas pixel budget (`220 MP` = `1.76 GB` 16-bit RGBA, preserving 100% native `5,152 px` 40 MP height on 12-frame sweeps).
+    static let maxSafeCanvasPixels: Int = 220_000_000
 
     /// Builds a complete `PanoramaCanvasLayout` from registration output, EXIF focal lengths,
     /// 3D spherical rotation bundle adjustment, horizon wave straightening, and size caps.
@@ -21,6 +23,9 @@ internal enum PanoramaProjectionSolver {
     ///   decodedImages: Decoded `CGImage` frames corresponding 1:1 with `request.assets`.
     ///   registration: Global registration result from `PanoramaRegistrationEngine`.
     ///   linearProxies: Downscaled linear RGBA proxies matching `decodedImages`.
+    ///   upscaleFromProxy: Optional canvas scale multiplier when upscaling directly from proxy images.
+    ///   capCanvasToMaxWorkingDimension: When `true` and `upscaleFromProxy <= 1.001`, clamps the
+    ///     longest canvas side to `request.maxWorkingDimension` (used for small single-pass runs).
     ///
     /// Returns:
     ///   A resolved `PanoramaCanvasLayout` ready for vignette/gain compensation, seam finding, and blending.
@@ -31,7 +36,9 @@ internal enum PanoramaProjectionSolver {
         request: PanoramaRequest,
         decodedImages: [CGImage],
         registration: GlobalRegistrationResult,
-        linearProxies: [PanoramaLinearImage]
+        linearProxies: [PanoramaLinearImage],
+        upscaleFromProxy: Double = 1.0,
+        capCanvasToMaxWorkingDimension: Bool = true
     ) throws -> PanoramaCanvasLayout {
         _ = linearProxies
         let count = decodedImages.count
@@ -161,9 +168,13 @@ internal enum PanoramaProjectionSolver {
             horizonRadians: totalHorizonRad
         )
 
-        // 8. Determine global canvas scale factor honoring `maxWorkingDimension` and safe tile limits.
-        var canvasScale = 1.0
-        if let maxDim = request.maxWorkingDimension, maxDim > 0 {
+        // 8. Determine global canvas scale factor honoring `upscaleFromProxy` (full native sensor resolution
+        //    from 1024px alignment proxies), optional `maxWorkingDimension`, and safe tile/memory limits.
+        var canvasScale = max(1.0, upscaleFromProxy)
+        if capCanvasToMaxWorkingDimension,
+           let maxDim = request.maxWorkingDimension,
+           maxDim > 0,
+           upscaleFromProxy <= 1.001 {
             let longest = max(rawRotatedSize.width, rawRotatedSize.height)
             if longest > Double(maxDim) {
                 canvasScale = min(canvasScale, Double(maxDim) / longest)
@@ -174,6 +185,10 @@ internal enum PanoramaProjectionSolver {
         }
         if rawRotatedSize.height * canvasScale > Double(maxSafeCanvasHeight) {
             canvasScale = min(canvasScale, Double(maxSafeCanvasHeight) / rawRotatedSize.height)
+        }
+        let projectedPixels = (rawRotatedSize.width * canvasScale) * (rawRotatedSize.height * canvasScale)
+        if projectedPixels > Double(maxSafeCanvasPixels) {
+            canvasScale *= sqrt(Double(maxSafeCanvasPixels) / projectedPixels)
         }
 
         let finalWidth = max(16, Int((rawRotatedSize.width * canvasScale).rounded(.up)))
@@ -240,6 +255,106 @@ internal enum PanoramaProjectionSolver {
             estimatedVerticalFOVDegrees: estimatedFOVYDeg,
             vignette: .identity,
             frames: finalFrames
+        )
+    }
+
+    /// Deterministically scales an already-solved Pass-1 proxy `PanoramaCanvasLayout` to full native
+    /// sensor canvas resolution while preserving the exact 3D rotations, horizon straightening,
+    /// radial vignetting, and per-frame RGB gains with zero numerical drift.
+    ///
+    /// Clamps the effective canvas scale against `maxSafeCanvasWidth` (`65,536 px`),
+    /// `maxSafeCanvasHeight` (`16,384 px`), and `maxSafeCanvasPixels` (`220 MP`). Frame source
+    /// dimensions (`sourceWidth`, `sourceHeight`, `sourceFocalLengthPixels`) remain in Pass-1
+    /// registration space so matched feature coordinates align 1:1 and `PanoramaTileBlender` maps
+    /// arbitrary full-sensor frames cleanly via independent per-axis `(scaleX, scaleY)`.
+    ///
+    /// Args:
+    ///   proxyLayout: Solved Pass-1 layout with `vignette` and `frames[i].linearGain` populated.
+    ///   upscaleFactor: Target multiplicative scale from Pass-1 proxy resolution to native sensor resolution.
+    ///
+    /// Returns:
+    ///   A deterministically upscaled `PanoramaCanvasLayout` ready for Stage 5 seam mapping and Stage 6 blending.
+    static func upscaleLayout(
+        _ proxyLayout: PanoramaCanvasLayout,
+        upscaleFactor: Double
+    ) -> PanoramaCanvasLayout {
+        var scale = max(1.0, upscaleFactor)
+        let baseW = Double(max(1, proxyLayout.canvasWidth))
+        let baseH = Double(max(1, proxyLayout.canvasHeight))
+
+        if baseW * scale > Double(maxSafeCanvasWidth) {
+            scale = min(scale, Double(maxSafeCanvasWidth) / baseW)
+        }
+        if baseH * scale > Double(maxSafeCanvasHeight) {
+            scale = min(scale, Double(maxSafeCanvasHeight) / baseH)
+        }
+        let projectedPixels = (baseW * scale) * (baseH * scale)
+        if projectedPixels > Double(maxSafeCanvasPixels) {
+            scale *= sqrt(Double(maxSafeCanvasPixels) / projectedPixels)
+        }
+
+        guard scale > 1.0001 else {
+            return proxyLayout
+        }
+
+        let newWidth = max(16, min(maxSafeCanvasWidth, Int((baseW * scale).rounded(.up))))
+        let newHeight = max(16, min(maxSafeCanvasHeight, Int((baseH * scale).rounded(.up))))
+        let newFocal = max(16.0, proxyLayout.focalLengthPixels * scale)
+        let newUnrotCX = proxyLayout.unrotatedCenterX * scale
+        let newUnrotCY = proxyLayout.unrotatedCenterY * scale
+        let newCanvasCX = Double(newWidth) * 0.5
+        let newCanvasCY = Double(newHeight) * 0.5
+
+        let scaleM = simd_double3x3(
+            SIMD3<Double>(scale, 0, 0),
+            SIMD3<Double>(0, scale, 0),
+            SIMD3<Double>(0, 0, 1)
+        )
+
+        let scaledFrames: [PanoramaFrameGeometry] = proxyLayout.frames.map { frame in
+            let scaledFwdH = scaleM * frame.forwardHomography
+            let scaledInvH = PanoramaRegistrationEngine.invertHomography(scaledFwdH) ?? matrix_identity_double3x3
+            var geom = PanoramaFrameGeometry(
+                index: frame.index,
+                sourceWidth: frame.sourceWidth,
+                sourceHeight: frame.sourceHeight,
+                forwardHomography: scaledFwdH,
+                inverseHomography: scaledInvH,
+                rotationMatrix: frame.rotationMatrix,
+                sourceFocalLengthPixels: frame.sourceFocalLengthPixels,
+                frameScale: frame.frameScale * scale,
+                linearGain: frame.linearGain,
+                canvasBounds: .zero
+            )
+            geom.canvasBounds = frameCanvasBounds(
+                frame: geom,
+                projection: proxyLayout.resolvedProjection,
+                focalLength: newFocal,
+                canvasCenterX: newCanvasCX,
+                canvasCenterY: newCanvasCY,
+                unrotatedCenterX: newUnrotCX,
+                unrotatedCenterY: newUnrotCY,
+                horizonRadians: proxyLayout.horizonRadians,
+                canvasWidth: newWidth,
+                canvasHeight: newHeight
+            )
+            return geom
+        }
+
+        return PanoramaCanvasLayout(
+            resolvedProjection: proxyLayout.resolvedProjection,
+            canvasWidth: newWidth,
+            canvasHeight: newHeight,
+            focalLengthPixels: newFocal,
+            horizonRadians: proxyLayout.horizonRadians,
+            canvasCenterX: newCanvasCX,
+            canvasCenterY: newCanvasCY,
+            unrotatedCenterX: newUnrotCX,
+            unrotatedCenterY: newUnrotCY,
+            estimatedHorizontalFOVDegrees: proxyLayout.estimatedHorizontalFOVDegrees,
+            estimatedVerticalFOVDegrees: proxyLayout.estimatedVerticalFOVDegrees,
+            vignette: proxyLayout.vignette,
+            frames: scaledFrames
         )
     }
 

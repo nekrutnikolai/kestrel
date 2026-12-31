@@ -7,21 +7,25 @@ import Metal
 
 /// Apple Silicon Metal Panorama Pro Stitching Engine, conforming to `PanoramaService`.
 ///
-/// Orchestrates multi-frame 16-bit panorama stitching end-to-end:
-/// 1. 16-bit Extended Linear RAW decoding via an injected `imageLoader` or native `CIRAWFilter`
-///    with built-in lens correction, `autoreleasepool` memory hygiene, and `CIContext.clearCaches()`.
+/// Orchestrates two-pass, column-streaming full-sensor 16-bit panorama stitching end-to-end:
+/// 1. Pass 1 fast `1024 px` alignment proxy decoding via an injected `imageLoader` or native
+///    `CIRAWFilter` with built-in lens correction, `autoreleasepool` memory hygiene, and
+///    `CIContext.clearCaches()`.
 /// 2. Pairwise `Vision` homography/translation registration refined with Harris corner ZNCC patch
 ///    matching + RANSAC, quality gating, cross-row loop closure, and MST global drift leveling.
 /// 3. Portrait & crop-factor-aware 35mm focal-length estimation, true 3D spherical rotation bundle
-///    adjustment (`R_i ∈ SO(3), f`), and Brown & Lowe (2007) §5 horizon wave straightening.
+///    adjustment (`R_i ∈ SO(3), f`), Brown & Lowe (2007) §5 horizon wave straightening, and
+///    deterministic full-sensor layout upscaling up to `65,536 px` wide / `220 MP`.
 /// 4. Joint smooth radial lens vignetting `V(r) = 1 + c1 r^2 + c2 r^4` + per-frame `(R, G, B)`
 ///    exposure & white-balance linear gain compensation.
 /// 5. Optimal non-monotonic 2D Dinic min-cut / max-flow Graph-Cut seam finding across overlaps.
-/// 6. 16-bit tiled Apple Silicon Metal compute warping (anti-ringing Catmull-Rom bicubic), smooth
-///    bilinear seam-weight upsampling, and 6-level Burt–Adelson 5×5 multi-band Laplacian pyramid
-///    blending (with a 16-bit CPU fallback when `MTLCreateSystemDefaultDevice() == nil`).
-/// 7. Optional content-preserving `boundaryWarp`, exact largest inscribed `autoCrop`, 16-bit
-///    Display P3 `CGImage` output, and diagnostic **Alignment & Matched-Features Viewer** map.
+/// 6. Pass 2 column-major streaming 16-bit tiled Apple Silicon Metal compute warping (anti-ringing
+///    Catmull-Rom bicubic), smooth bilinear seam-weight upsampling, and 6-level Burt–Adelson 5×5
+///    multi-band Laplacian pyramid blending (with async 16-bit CPU fallback).
+/// 7. Fused mask-first `boundaryWarp` + height-preserving exact largest inscribed `autoCrop` into
+///    a single cropped 16-bit Display P3 `CGImage` master, Metal-safe `<= 15,360 px` `displayPreviewImage`
+///    following Apple Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`),
+///    and diagnostic **Alignment & Matched-Features Viewer** map.
 public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
     /// Image loader signature accepting a `PhotoAsset` and optional longest-edge cap (`nil` = full sensor).
     public typealias ImageLoader = @Sendable (PhotoAsset, Int?) async throws -> CGImage
@@ -81,55 +85,50 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             throw PanoramaError.insufficientFrames
         }
 
-        // Stage 1: Decode 16-bit input frames with autoreleasepool hygiene (0.00 -> 0.22).
-        // Scale per-frame working decode cap smoothly on wide 7+ frame sweeps when no explicit cap was set,
-        // cutting 12+ frame RAW decode peak Unified Memory by ~44% while still producing ~20,000+ px masters.
-        let perFrameMaxDimension: Int? = {
-            if let explicit = request.maxWorkingDimension {
-                return explicit
-            }
-            switch request.assets.count {
-            case 0...6:
-                return nil
-            case 7...10:
-                return 3584
-            case 11...16:
-                return 3072
-            default:
-                return 2560
-            }
-        }()
+        // Stage 1 (Pass 1): Decode lightweight alignment proxies (0.00 -> 0.22).
+        // When `maxWorkingDimension <= 1280` (e.g. unit tests), decode once at that cap and reuse
+        // directly in Stage 6 without a second decode pass.
+        let explicitMaxDim = request.maxWorkingDimension
+        let shouldSkipUpscale: Bool
+        let proxyMaxDim: Int
+        if let explicit = explicitMaxDim, explicit > 0, explicit <= 1280 {
+            proxyMaxDim = explicit
+            shouldSkipUpscale = true
+        } else {
+            proxyMaxDim = 1024
+            shouldSkipUpscale = false
+        }
 
-        onProgress("Decoding Frames", 0.02)
-        var decodedImages: [CGImage] = []
-        decodedImages.reserveCapacity(request.assets.count)
+        onProgress("Decoding Alignment Proxies", 0.02)
+        var proxyImages: [CGImage] = []
+        proxyImages.reserveCapacity(request.assets.count)
 
         for (index, asset) in request.assets.enumerated() {
             try Task.checkCancellation()
             let loaded: CGImage
             do {
-                loaded = try await imageLoader(asset, perFrameMaxDimension)
+                loaded = try await imageLoader(asset, proxyMaxDim)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 throw PanoramaError.imageLoadFailed(assetID: asset.id, reason: error.localizedDescription)
             }
-            decodedImages.append(loaded)
+            proxyImages.append(loaded)
             let fraction = 0.02 + 0.20 * (Double(index + 1) / Double(request.assets.count))
-            onProgress("Decoding Frames", fraction)
+            onProgress("Decoding Alignment Proxies", fraction)
         }
-        metalContext?.recycleCIContext()
+        metalContext?.ciContext.clearCaches()
 
         // Stage 2: Pairwise Vision + Harris/ZNCC RANSAC registration, quality gate & MST leveling (0.22 -> 0.42).
         try Task.checkCancellation()
         onProgress("Registering Overlap", 0.24)
-        let registration = try PanoramaRegistrationEngine.registerFrames(decodedImages) { regFraction in
+        let registration = try PanoramaRegistrationEngine.registerFrames(proxyImages) { regFraction in
             onProgress("Registering Overlap", 0.24 + 0.18 * regFraction)
         }
 
-        // Build downscaled 16-bit-decoded linear RGB proxies once for vignette/gain estimation and seam finding.
+        // Build downscaled 512 px linear RGB proxies once for vignette/gain estimation and seam finding.
         try Task.checkCancellation()
-        var linearProxies: [PanoramaLinearImage] = try decodedImages.enumerated().map { idx, cg in
+        var linearProxies: [PanoramaLinearImage] = try proxyImages.enumerated().map { idx, cg in
             try Task.checkCancellation()
             guard let proxy = PanoramaLinearImage.from(cgImage: cg, maxDimension: 512) else {
                 throw PanoramaError.renderFailed("Unable to prepare linear proxy for frame \(idx).")
@@ -139,11 +138,13 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
 
         // Stage 3: 3D Spherical Rotation Bundle Adjustment + Horizon Wave Straightening (0.42 -> 0.52).
         onProgress("3D Bundle & Horizon Straightening", 0.44)
-        var layout = try PanoramaProjectionSolver.buildLayout(
+        var proxyLayout = try PanoramaProjectionSolver.buildLayout(
             request: request,
-            decodedImages: decodedImages,
+            decodedImages: proxyImages,
             registration: registration,
-            linearProxies: linearProxies
+            linearProxies: linearProxies,
+            upscaleFromProxy: 1.0,
+            capCanvasToMaxWorkingDimension: shouldSkipUpscale
         )
         onProgress("3D Bundle & Horizon Straightening", 0.52)
 
@@ -152,63 +153,140 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
         onProgress("Equalizing Exposure & Vignetting", 0.54)
         let photometric = PanoramaGainCompensator.computeJointGainsAndVignette(
             proxies: linearProxies,
-            layout: layout
+            layout: proxyLayout
         )
-        layout.vignette = photometric.vignette
-        for i in 0..<layout.frames.count {
-            layout.frames[i].linearGain = photometric.frameGains[i]
+        proxyLayout.vignette = photometric.vignette
+        for i in 0..<proxyLayout.frames.count {
+            proxyLayout.frames[i].linearGain = photometric.frameGains[i]
         }
         onProgress("Equalizing Exposure & Vignetting", 0.62)
 
-        // Stage 5: Optimal 2D Graph-Cut seam finding (0.62 -> 0.72).
+        // Exact deterministic layout upscaling (`proxyLayout -> renderLayout`): decode the anchor frame
+        // once at full sensor resolution (cached for Stage 6 reuse) to derive the exact native upscale factor.
+        let anchorIndex = registration.anchorIndex
+        var cachedAnchorImage: CGImage?
+        var rawUpscale: Double = 1.0
+        if !shouldSkipUpscale {
+            try Task.checkCancellation()
+            let anchorAsset = request.assets[anchorIndex]
+            let fullAnchor: CGImage
+            do {
+                fullAnchor = try await imageLoader(anchorAsset, explicitMaxDim)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw PanoramaError.imageLoadFailed(assetID: anchorAsset.id, reason: error.localizedDescription)
+            }
+            metalContext?.ciContext.clearCaches()
+            let proxyLongest = Double(max(1, max(proxyImages[anchorIndex].width, proxyImages[anchorIndex].height)))
+            let fullLongest = Double(max(1, max(fullAnchor.width, fullAnchor.height)))
+            rawUpscale = max(1.0, fullLongest / proxyLongest)
+            if rawUpscale > 1.001 {
+                cachedAnchorImage = fullAnchor
+            }
+        }
+
+        let renderLayout: PanoramaCanvasLayout = (rawUpscale > 1.001)
+            ? PanoramaProjectionSolver.upscaleLayout(proxyLayout, upscaleFactor: rawUpscale)
+            : proxyLayout
+
+        // Stage 5: Optimal 2D Graph-Cut seam finding on `renderLayout` using 512 px linear proxies (0.62 -> 0.72).
         try Task.checkCancellation()
         onProgress("Finding Optimal Graph-Cut Seams", 0.64)
         let seamMap = try PanoramaSeamFinder.computeSeamMap(
             proxies: linearProxies,
-            layout: layout
+            layout: renderLayout
         )
         linearProxies.removeAll(keepingCapacity: false)
         onProgress("Finding Optimal Graph-Cut Seams", 0.72)
 
-        // Stage 6: 16-bit Tiled Metal GPU Catmull-Rom warp & 6-level multi-band blend (0.72 -> 0.92).
+        // Stage 6 (Pass 2): Column-Major Streaming 16-Bit Tiled Metal GPU / CPU Multi-Band Blending (0.72 -> 0.90).
+        let useStreamingFullRes = rawUpscale > 1.001
         try Task.checkCancellation()
         var renderedOpt: PanoramaRenderedOutput?
-        if let metalBlender = resolveMetalBlender() {
-            onProgress("Metal 16-Bit Multi-Band Blending", 0.74)
-            renderedOpt = try await metalBlender.render(
-                images: decodedImages,
-                layout: layout,
-                seamMap: seamMap
-            ) { tileFraction in
-                onProgress("Metal 16-Bit Multi-Band Blending", 0.74 + 0.18 * tileFraction)
-            }
-        } else {
-            onProgress("16-Bit Multi-Band Blending (CPU)", 0.74)
-            renderedOpt = try CPUPanoramaTileBlender.render(
-                images: decodedImages,
-                layout: layout,
-                seamMap: seamMap
-            ) { tileFraction in
-                onProgress("16-Bit Multi-Band Blending (CPU)", 0.74 + 0.18 * tileFraction)
-            }
-        }
-        // Release full-resolution 16-bit source bitmaps immediately (~895 MB freed before Stage 7).
-        decodedImages.removeAll(keepingCapacity: false)
 
-        // Stage 7: Adaptive/Explicit Boundary Warp, Height-Preserving Auto-Crop, 16-bit Display P3 CGImage & Alignment Viewer (0.92 -> 1.00).
+        do {
+            // Snapshot immutable proxy array only when reusing Pass-1 frames; otherwise release proxies immediately.
+            let stage6Proxies: [CGImage] = useStreamingFullRes ? [] : proxyImages
+            proxyImages.removeAll(keepingCapacity: false)
+
+            final class OneShotAnchorCache: @unchecked Sendable {
+                var image: CGImage?
+                init(_ image: CGImage?) { self.image = image }
+            }
+            let anchorCache = OneShotAnchorCache(cachedAnchorImage)
+            cachedAnchorImage = nil
+
+            let streamFrameLoader: (Int) async throws -> CGImage = { idx in
+                try Task.checkCancellation()
+                if !useStreamingFullRes {
+                    return stage6Proxies[idx]
+                }
+                if idx == anchorIndex, let predecoded = anchorCache.image {
+                    anchorCache.image = nil
+                    return predecoded
+                }
+                let asset = request.assets[idx]
+                let fullFrame: CGImage
+                do {
+                    fullFrame = try await self.imageLoader(asset, explicitMaxDim)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw PanoramaError.imageLoadFailed(assetID: asset.id, reason: error.localizedDescription)
+                }
+                self.metalContext?.ciContext.clearCaches()
+                return fullFrame
+            }
+
+            if let metalBlender = resolveMetalBlender() {
+                onProgress("Metal 16-Bit Multi-Band Blending", 0.74)
+                renderedOpt = try await metalBlender.render(
+                    frameLoader: streamFrameLoader,
+                    layout: renderLayout,
+                    seamMap: seamMap
+                ) { tileFraction in
+                    onProgress("Metal 16-Bit Multi-Band Blending", 0.74 + 0.16 * tileFraction)
+                }
+            } else {
+                onProgress("16-Bit Multi-Band Blending (CPU)", 0.74)
+                renderedOpt = try await CPUPanoramaTileBlender.render(
+                    frameLoader: streamFrameLoader,
+                    layout: renderLayout,
+                    seamMap: seamMap
+                ) { tileFraction in
+                    onProgress("16-Bit Multi-Band Blending (CPU)", 0.74 + 0.16 * tileFraction)
+                }
+            }
+            anchorCache.image = nil
+        }
+
+        // Stage 7: Fused Mask-First Boundary Warp + Height-Preserving Auto-Crop into ONE Cropped 16-Bit Buffer (0.90 -> 0.99).
         try Task.checkCancellation()
-        var effectiveBoundaryWarp = min(1.0, max(0.0, request.boundaryWarp))
-        if request.autoCrop, let unwarped = renderedOpt {
+        var cropOrigin = CGPoint.zero
+        var boundaryWarpField: PanoramaBoundaryWarpField?
+        var finalPixels: [UInt16] = []
+        let finalWidth: Int
+        let finalHeight: Int
+
+        do {
+            guard let rendered = renderedOpt else {
+                throw PanoramaError.renderFailed("Missing rendered panorama buffer.")
+            }
+            let canvasWidth = rendered.width
+            let canvasHeight = rendered.height
+
+            var effectiveBoundaryWarp = min(1.0, max(0.0, request.boundaryWarp))
             let preWarpSpans = PanoramaAutoCropper.medianValidSpans(
-                coverageMask: unwarped.coverageMask,
-                width: unwarped.width,
-                height: unwarped.height
+                coverageMask: rendered.coverageMask,
+                width: canvasWidth,
+                height: canvasHeight
             )
-            if preWarpSpans.medianColumnHeight >= 16.0 {
+            if request.autoCrop && preWarpSpans.medianColumnHeight >= 16.0 {
                 let rawRect = PanoramaAutoCropper.largestInscribedRectangle(
-                    coverageMask: unwarped.coverageMask,
-                    width: unwarped.width,
-                    height: unwarped.height,
+                    coverageMask: rendered.coverageMask,
+                    width: canvasWidth,
+                    height: canvasHeight,
                     safetyInset: 1
                 )
                 let heightRatio = Double(rawRect.height) / preWarpSpans.medianColumnHeight
@@ -221,93 +299,97 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
                     effectiveBoundaryWarp = max(effectiveBoundaryWarp, adaptiveWarp)
                 }
             }
-        }
 
-        var boundaryWarpField: PanoramaBoundaryWarpField?
-        if effectiveBoundaryWarp > 0.005, let unwarped = renderedOpt {
-            renderedOpt = nil
-            onProgress("Applying Boundary Warp", 0.93)
-            let warped = PanoramaBoundaryWarper.apply(
-                to: unwarped,
-                amount: effectiveBoundaryWarp,
-                willAutoCrop: request.autoCrop
-            )
-            renderedOpt = warped.output
-            boundaryWarpField = warped.field
-        }
-
-        try Task.checkCancellation()
-        onProgress("Finalizing 16-Bit Panorama", 0.95)
-
-        var cropOrigin = CGPoint.zero
-        var finalPixels: [UInt16]
-        let finalWidth: Int
-        let finalHeight: Int
-
-        do {
-            guard let rendered = renderedOpt else {
-                throw PanoramaError.renderFailed("Missing rendered panorama buffer.")
+            // Prepare warp field & lightweight 1 byte/px warped mask FIRST without duplicating the
+            // full uncropped 16-bit RGBA canvas.
+            var activeMask: [UInt8]
+            if effectiveBoundaryWarp > 0.005 {
+                onProgress("Computing Boundary Warp", 0.91)
+                let prepared = PanoramaBoundaryWarper.prepareFieldAndMask(
+                    coverageMask: rendered.coverageMask,
+                    width: canvasWidth,
+                    height: canvasHeight,
+                    amount: effectiveBoundaryWarp,
+                    willAutoCrop: request.autoCrop
+                )
+                boundaryWarpField = prepared.field
+                activeMask = prepared.warpedMask
+            } else {
+                activeMask = rendered.coverageMask
             }
-            let canvasWidth = rendered.width
-            let canvasHeight = rendered.height
 
-            let postSpans = PanoramaAutoCropper.medianValidSpans(
-                coverageMask: rendered.coverageMask,
-                width: canvasWidth,
-                height: canvasHeight
-            )
+            try Task.checkCancellation()
+            let postSpans = (boundaryWarpField != nil)
+                ? PanoramaAutoCropper.medianValidSpans(
+                    coverageMask: activeMask,
+                    width: canvasWidth,
+                    height: canvasHeight
+                )
+                : preWarpSpans
 
             let targetCropRect: CGRect? = {
                 if request.autoCrop {
-                    onProgress("Auto-Cropping Warp Borders", 0.96)
+                    onProgress("Auto-Cropping Warp Borders", 0.93)
                     let minCropHeight = max(8, Int((postSpans.medianColumnHeight * 0.65).rounded()))
                     return PanoramaAutoCropper.largestInscribedRectangle(
-                        coverageMask: rendered.coverageMask,
+                        coverageMask: activeMask,
                         width: canvasWidth,
                         height: canvasHeight,
                         safetyInset: 1,
                         minimumHeight: minCropHeight
                     )
-                } else if effectiveBoundaryWarp > 0.005 {
+                } else if boundaryWarpField != nil {
                     // Trim empty all-zero outer margin rows/columns outside the aspect-preserving warp target band.
                     return postSpans.tightBounds
                 }
                 return nil
             }()
+            activeMask.removeAll(keepingCapacity: false)
 
-            if let cropRect = targetCropRect {
-                let cropX = max(0, min(canvasWidth - 1, Int(cropRect.minX.rounded())))
-                let cropY = max(0, min(canvasHeight - 1, Int(cropRect.minY.rounded())))
-                let cropW = max(1, min(canvasWidth - cropX, Int(cropRect.width.rounded())))
-                let cropH = max(1, min(canvasHeight - cropY, Int(cropRect.height.rounded())))
+            let cropX: Int
+            let cropY: Int
+            let cropW: Int
+            let cropH: Int
+            if let rect = targetCropRect {
+                cropX = max(0, min(canvasWidth - 1, Int(rect.minX.rounded())))
+                cropY = max(0, min(canvasHeight - 1, Int(rect.minY.rounded())))
+                cropW = max(1, min(canvasWidth - cropX, Int(rect.width.rounded())))
+                cropH = max(1, min(canvasHeight - cropY, Int(rect.height.rounded())))
+            } else {
+                cropX = 0
+                cropY = 0
+                cropW = canvasWidth
+                cropH = canvasHeight
+            }
+            cropOrigin = CGPoint(x: cropX, y: cropY)
 
-                if cropX > 0 || cropY > 0 || cropW < canvasWidth || cropH < canvasHeight {
-                    cropOrigin = CGPoint(x: cropX, y: cropY)
-                    let tightBuffer = Self.extractCroppedRGBA16(
-                        from: rendered.rgba16,
-                        sourceWidth: canvasWidth,
-                        x: cropX,
-                        y: cropY,
-                        width: cropW,
-                        height: cropH
-                    )
-                    // Drop uncropped 16-bit canvas & coverage mask (~860+ MB) before CGImage & Alignment allocation.
-                    renderedOpt = nil
-                    finalPixels = tightBuffer
-                    finalWidth = cropW
-                    finalHeight = cropH
-                } else {
-                    finalPixels = rendered.rgba16
-                    finalWidth = canvasWidth
-                    finalHeight = canvasHeight
-                    renderedOpt = nil
-                }
+            try Task.checkCancellation()
+            onProgress("Finalizing 16-Bit Panorama", 0.95)
+            if let field = boundaryWarpField {
+                // Fused warp + crop: allocate ONLY ONE cropped 16-bit buffer and immediately release uncropped canvas.
+                finalPixels = PanoramaBoundaryWarper.resampleCroppedRGBA16(
+                    from: rendered,
+                    field: field,
+                    cropX: cropX,
+                    cropY: cropY,
+                    cropWidth: cropW,
+                    cropHeight: cropH
+                )
+            } else if cropX > 0 || cropY > 0 || cropW < canvasWidth || cropH < canvasHeight {
+                finalPixels = Self.extractCroppedRGBA16(
+                    from: rendered.rgba16,
+                    sourceWidth: canvasWidth,
+                    x: cropX,
+                    y: cropY,
+                    width: cropW,
+                    height: cropH
+                )
             } else {
                 finalPixels = rendered.rgba16
-                finalWidth = canvasWidth
-                finalHeight = canvasHeight
-                renderedOpt = nil
             }
+            finalWidth = cropW
+            finalHeight = cropH
+            renderedOpt = nil
         }
 
         let finalImage = try makeDisplayP3CGImage16(
@@ -317,12 +399,23 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
         )
         finalPixels.removeAll(keepingCapacity: false)
 
+        // Generate a Metal-texture-safe (<= 15,360 px) Display P3 preview whenever the full native
+        // stitched master exceeds Apple Silicon's 16,384 px GPU 2D texture hardware limit.
+        let displayPreviewImage: CGImage?
+        if max(finalImage.width, finalImage.height) > 15_360 {
+            try Task.checkCancellation()
+            onProgress("Building GPU Display Preview", 0.97)
+            displayPreviewImage = Self.makeDisplayPreviewImage(from: finalImage, maxDimension: 15_360)
+        } else {
+            displayPreviewImage = nil
+        }
+
         // Render diagnostic Alignment & Matched-Features Viewer overlay matching final warp & crop.
         try Task.checkCancellation()
         onProgress("Rendering Alignment Map", 0.98)
         let alignmentOverlay = PanoramaAlignmentMapRenderer.render(
             stitchedImage: finalImage,
-            layout: layout,
+            layout: renderLayout,
             seamMap: seamMap,
             registration: registration,
             boundaryWarpField: boundaryWarpField,
@@ -335,12 +428,13 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
         return PanoramaResult(
             groupID: request.groupID,
             stitchedImage: finalImage,
-            resolvedProjection: layout.resolvedProjection,
+            resolvedProjection: renderLayout.resolvedProjection,
             pixelWidth: finalImage.width,
             pixelHeight: finalImage.height,
             elapsedSeconds: elapsed,
             alignmentMapImage: alignmentOverlay.image,
-            matchedFeatureCount: alignmentOverlay.matchedFeatureCount
+            matchedFeatureCount: alignmentOverlay.matchedFeatureCount,
+            displayPreviewImage: displayPreviewImage
         )
     }
 
@@ -397,6 +491,51 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
                 throw PanoramaError.renderFailed("Unable to construct 16-bit Display P3 CGImage (\(width) × \(height)).")
             }
             return image
+        }
+    }
+
+    /// Downscales an ultra-wide stitched panorama into a Metal-texture-safe (`<= maxDimension` px)
+    /// Display P3 `CGImage` for responsive GPU viewport display, preserving exact aspect ratio.
+    ///
+    /// Follows Apple Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`)
+    /// so interactive panning and zooming stay smooth while `stitchedImage` retains every native sensor pixel.
+    ///
+    /// Args:
+    ///   source: Full-resolution stitched `CGImage` master.
+    ///   maxDimension: Maximum allowed width or height in pixels (default `15_360`, safely below Metal's `16_384` limit).
+    ///
+    /// Returns:
+    ///   A downscaled Display P3 `CGImage`, or `nil` if downscaling is unnecessary or context creation fails.
+    private static func makeDisplayPreviewImage(from source: CGImage, maxDimension: Int = 15_360) -> CGImage? {
+        let srcW = source.width
+        let srcH = source.height
+        let maxSide = max(srcW, srcH)
+        guard maxSide > maxDimension, maxDimension > 0, srcW > 0, srcH > 0 else {
+            return nil
+        }
+        let scale = Double(maxDimension) / Double(maxSide)
+        let dstW = max(1, min(maxDimension, Int((Double(srcW) * scale).rounded())))
+        let dstH = max(1, min(maxDimension, Int((Double(srcH) * scale).rounded())))
+
+        return autoreleasepool {
+            let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo(
+                rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            )
+            guard let ctx = CGContext(
+                data: nil,
+                width: dstW,
+                height: dstH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo.rawValue
+            ) else {
+                return nil
+            }
+            ctx.interpolationQuality = .high
+            ctx.draw(source, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            return ctx.makeImage()
         }
     }
 

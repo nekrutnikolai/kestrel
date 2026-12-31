@@ -18,7 +18,7 @@ public enum PanoramaShaders {
         float4 invHCol1;       // col 1 of inverse homography (planar) or R_i^T (cyl/sph)
         float4 invHCol2;       // col 2 of inverse homography (planar) or R_i^T (cyl/sph)
         float4 gainAndScale;   // (gainR, gainG, gainB, frameScale)
-        float4 projParams;     // (canvasFocalLength, sourceFocalLength, 0, 0)
+        float4 projParams;     // (canvasFocalLength, sourceFocalLengthX, sourceFocalLengthY, 0)
         float4 rollAndHorizon; // (0, horizonCos, horizonSin, 0)
         float4 canvasCenters;  // (canvasCenterX, canvasCenterY, unrotatedCenterX, unrotatedCenterY)
         float4 vignetteParams; // (vignetteC1, vignetteC2, invHalfDiagSq, 0)
@@ -218,7 +218,8 @@ public enum PanoramaShaders {
             }
         } else {
             float invF = 1.0f / max(1.0f, u.projParams.x);
-            float fSrc = max(1.0f, u.projParams.y);
+            float fSrcX = max(1.0f, u.projParams.y);
+            float fSrcY = (u.projParams.z > 0.5f) ? u.projParams.z : fSrcX;
             float theta = ux * invF;
 
             if (mode == 1) {
@@ -231,9 +232,9 @@ public enum PanoramaShaders {
                                   + u.invHCol2.xyz * worldRay.z;
                     float camLen = length(camRay);
                     if (camLen > 1e-6f && camRay.z > 0.15f * camLen) {
-                        float invZ = fSrc / camRay.z;
-                        sx = camRay.x * invZ + srcW * 0.5f;
-                        sy = camRay.y * invZ + srcH * 0.5f;
+                        float invZ = 1.0f / camRay.z;
+                        sx = camRay.x * (fSrcX * invZ) + srcW * 0.5f;
+                        sy = camRay.y * (fSrcY * invZ) + srcH * 0.5f;
                         valid = true;
                     }
                 }
@@ -247,9 +248,9 @@ public enum PanoramaShaders {
                                   + u.invHCol1.xyz * worldRay.y
                                   + u.invHCol2.xyz * worldRay.z;
                     if (camRay.z > 0.15f) {
-                        float invZ = fSrc / camRay.z;
-                        sx = camRay.x * invZ + srcW * 0.5f;
-                        sy = camRay.y * invZ + srcH * 0.5f;
+                        float invZ = 1.0f / camRay.z;
+                        sx = camRay.x * (fSrcX * invZ) + srcW * 0.5f;
+                        sy = camRay.y * (fSrcY * invZ) + srcH * 0.5f;
                         valid = true;
                     }
                 }

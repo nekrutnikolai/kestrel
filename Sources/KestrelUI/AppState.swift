@@ -87,6 +87,7 @@ public final class KestrelAppState {
                 decodeTask?.cancel()
                 decodeTask = nil
                 decodeTaskAssetID = nil
+                decodeTaskIsFullSensor = false
                 fullSensorUpgradeTask?.cancel()
                 fullSensorUpgradeTask = nil
                 fullSensorUpgradeAssetID = nil
@@ -381,6 +382,19 @@ public final class KestrelAppState {
     }
     public var galleryTileSize: Double = 210
     public var gallerySquareAspect: Bool = false
+    /// Active chronological display order for the Gallery grid (`Oldest First` by default).
+    ///
+    /// Invalidates cached group lists and index maps when changed so Shift-click range selection,
+    /// arrow-key navigation, and directional thumbnail prefetch automatically adapt per Apple's Human
+    /// Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    public var gallerySortOrder: GallerySortOrder = .oldestFirst {
+        didSet {
+            guard gallerySortOrder != oldValue else { return }
+            cachedFilteredGroups = nil
+            cachedFilteredGroupIndexByID = nil
+            lastGalleryPrefetchAnchorIndex = -999
+        }
+    }
     public var zoomScale: Float = 1.0
     public var panOffset: SIMD2<Float> = .zero
     public var exposureEV: Float = 0.0
@@ -503,6 +517,7 @@ public final class KestrelAppState {
     @ObservationIgnored private var hasLoadedPersistedStagedDeletions: Bool = false
     private var decodeTask: Task<Void, Never>?
     private var decodeTaskAssetID: String?
+    private var decodeTaskIsFullSensor: Bool = false
     private var fullSensorUpgradeTask: Task<Void, Never>?
     private var fullSensorUpgradeAssetID: String?
     private var hudDismissTask: Task<Void, Never>?
@@ -1057,6 +1072,7 @@ public final class KestrelAppState {
                 decodeTask?.cancel()
                 decodeTask = nil
                 decodeTaskAssetID = nil
+                decodeTaskIsFullSensor = false
                 fullSensorUpgradeTask?.cancel()
                 fullSensorUpgradeTask = nil
                 fullSensorUpgradeAssetID = nil
@@ -1776,6 +1792,27 @@ public final class KestrelAppState {
         return base
     }
 
+    /// Updates the chronological display order used by the Gallery grid (`Oldest First` ↔ `Newest First`).
+    ///
+    /// Invalidates cached group lists and index maps so Shift-click range selection, arrow-key
+    /// navigation, and directional thumbnail prefetch adapt immediately per Apple's Human Interface
+    /// Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   order: Desired `GallerySortOrder` for `filteredGroups`.
+    public func setGallerySortOrder(_ order: GallerySortOrder) {
+        guard gallerySortOrder != order else { return }
+        gallerySortOrder = order
+    }
+
+    /// Toggles the Gallery grid display order between `.oldestFirst` and `.newestFirst`.
+    ///
+    /// Mirrors standard macOS collection sorting controls per Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    public func toggleGallerySortOrder() {
+        setGallerySortOrder(gallerySortOrder == .oldestFirst ? .newestFirst : .oldestFirst)
+    }
+
     /// Groups matching the active toolbar `groupFilter`, `searchQuery`, `speciesFilterLabel`, and `insightsDrilldownFilter`.
     public var filteredGroups: [PhotoGroup] {
         _ = (
@@ -1786,7 +1823,8 @@ public final class KestrelAppState {
             speciesFilterLabel,
             speciesFamilyFilterLabel,
             insightsDrilldownFilter,
-            speciesPredictions.count
+            speciesPredictions.count,
+            gallerySortOrder
         )
         if let cached = cachedFilteredGroups {
             return cached
@@ -1794,6 +1832,9 @@ public final class KestrelAppState {
         var base = groupsMatchingToolbarAndSpeciesFilters()
         if let drill = insightsDrilldownFilter {
             base = base.filter { drill.matchingGroupIDs.contains($0.id) }
+        }
+        if gallerySortOrder == .newestFirst {
+            base = Array(base.reversed())
         }
         cachedFilteredGroups = base
         return base
@@ -2568,6 +2609,7 @@ public final class KestrelAppState {
             decodeTask?.cancel()
             decodeTask = nil
             decodeTaskAssetID = nil
+            decodeTaskIsFullSensor = false
             fullSensorUpgradeTask?.cancel()
             fullSensorUpgradeTask = nil
             fullSensorUpgradeAssetID = nil
@@ -2990,6 +3032,7 @@ public final class KestrelAppState {
             decodeTask?.cancel()
             decodeTask = nil
             decodeTaskAssetID = nil
+            decodeTaskIsFullSensor = false
             activeFrame = nil
             activeFrameAssetID = nil
             activeFallbackImage = nil
@@ -5250,9 +5293,12 @@ public final class KestrelAppState {
         }
     }
 
-    /// Upgrades the active Loupe photo to full-sensor resolution (`> 4096 px`) without ever cancelling
-    /// an in-flight `#4k` decode, so the crisp 4K frame lands on screen immediately before the full-sensor
-    /// texture promotes seamlessly.
+    /// Upgrades the active Loupe photo to full-sensor resolution (`> 4096 px`) with an instant
+    /// `3840 px` zoom bridge (`~20 ms`) and foreground preemption so pinch-to-zoom and `1:1`
+    /// inspection sharpen immediately before the full-sensor texture promotes seamlessly.
+    ///
+    /// When `zoomScale >= 1.45`, any in-flight non-full-sensor `#4k` decode is cancelled so Kestrel
+    /// jumps straight to full-sensor RAW demosaicing instead of running two back-to-back demosaics.
     ///
     /// Note:
     ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
@@ -5281,10 +5327,27 @@ public final class KestrelAppState {
 
         fullSensorUpgradeTask?.cancel()
         fullSensorUpgradeAssetID = id
+        services.imageRenderer.prioritizeInteractiveDecode(for: id)
 
-        // Never cancel an in-flight #4k decode for `id`; await it first so the 4096 px frame renders immediately.
+        // When zoomed in (`>= 1.45`), skip/cancel any non-full-sensor #4k decode and jump directly
+        // to full-sensor after the 3840 px bridge; when zoomed gently (`< 1.45`), await #4k first.
+        let shouldJumpDirectlyToFullSensor = zoomScale >= 1.45 && needsWorking4KFirst
         let working4KTask: Task<Void, Never>?
-        if needsWorking4KFirst {
+        if shouldJumpDirectlyToFullSensor {
+            if decodeTaskAssetID == id {
+                if decodeTaskIsFullSensor, let existingFull = decodeTask {
+                    working4KTask = existingFull
+                } else {
+                    decodeTask?.cancel()
+                    decodeTask = nil
+                    decodeTaskAssetID = nil
+                    decodeTaskIsFullSensor = false
+                    working4KTask = nil
+                }
+            } else {
+                working4KTask = nil
+            }
+        } else if needsWorking4KFirst {
             if decodeTaskAssetID == id, let existingDecode = decodeTask {
                 working4KTask = existingDecode
             } else {
@@ -5305,6 +5368,29 @@ public final class KestrelAppState {
                 }
             }
 
+            // 1. Instant 3840 px zoom bridge (~20 ms) while full-sensor demosaic completes.
+            let currentMaxSide = self.activeFrame.map { max($0.pixelWidth, $0.pixelHeight) } ?? 0
+            if self.activeFrameAssetID != id
+                || ((self.activeFrame?.tier ?? .thumbnail) < .working4K && currentMaxSide < 3200) {
+                if let bridgeFrame = try? await renderer.decodeScrubPreviewFrame(for: asset, maxPixelSize: 3840),
+                   !Task.isCancelled,
+                   self.selectedAssetID == id {
+                    let isAlreadyWorking4KOrBetter = self.activeFrameAssetID == id
+                        && (self.activeFrame?.tier ?? .thumbnail) >= .working4K
+                    if !isAlreadyWorking4KOrBetter {
+                        let activePixels = (self.activeFrameAssetID == id)
+                            ? (self.activeFrame.map { $0.pixelWidth * $0.pixelHeight } ?? 0)
+                            : 0
+                        let bridgePixels = bridgeFrame.pixelWidth * bridgeFrame.pixelHeight
+                        if self.activeFrameAssetID != id || bridgePixels > activePixels {
+                            self.activeFrame = bridgeFrame
+                            self.activeFrameAssetID = id
+                        }
+                    }
+                }
+            }
+
+            // 2. Await gentle #4k (or an already-running #full) decode if one is active.
             if let working4KTask,
                self.activeFrameAssetID != id || (self.activeFrame?.tier ?? .thumbnail) < .working4K {
                 await working4KTask.value
@@ -5319,7 +5405,9 @@ public final class KestrelAppState {
             let latestAsset = self.asset(forID: id) ?? asset
             let latestMaxMetaSide = max(latestAsset.metadata.pixelWidth ?? 0, latestAsset.metadata.pixelHeight ?? 0)
             let latestLongSide = self.activeFrame.map { max($0.pixelWidth, $0.pixelHeight) } ?? 0
-            guard latestMaxMetaSide > 4096 || latestLongSide >= 4096 else {
+            guard latestMaxMetaSide > 4096
+                || latestLongSide >= 4096
+                || (latestMaxMetaSide == 0 && self.zoomScale >= 1.45) else {
                 return
             }
 
@@ -5613,6 +5701,7 @@ public final class KestrelAppState {
         decodeTask?.cancel()
         decodeTask = nil
         decodeTaskAssetID = nil
+        decodeTaskIsFullSensor = false
         if fullSensorUpgradeAssetID != assetID {
             fullSensorUpgradeTask?.cancel()
             fullSensorUpgradeTask = nil
@@ -5628,14 +5717,20 @@ public final class KestrelAppState {
             return
         }
 
+        if !isRapidScrub {
+            services.imageRenderer.prioritizeInteractiveDecode(for: assetID)
+        }
+
         let renderer = services.imageRenderer
         let photoSource = services.photoSource
 
         decodeTaskAssetID = assetID
+        decodeTaskIsFullSensor = fullSensorResolution
         decodeTask = Task {
             defer {
                 if self.decodeTaskAssetID == assetID {
                     self.decodeTaskAssetID = nil
+                    self.decodeTaskIsFullSensor = false
                     self.decodeTask = nil
                 }
             }
@@ -5654,9 +5749,9 @@ public final class KestrelAppState {
                     }
                 }
 
-                // Stage 1 (< 8 ms): Display Tier 1.5 embedded-JPEG / preheated-PhotoKit scrub texture immediately.
+                // Stage 1 (< 20 ms): Display Tier 1.5 embedded-JPEG / preheated-PhotoKit scrub texture immediately.
                 if self.activeFrameAssetID != assetID || (self.activeFrame?.tier ?? .thumbnail) < .fastScrub {
-                    if let scrubFrame = try? await renderer.decodeScrubPreviewFrame(for: asset, maxPixelSize: 2048),
+                    if let scrubFrame = try? await renderer.decodeScrubPreviewFrame(for: asset, maxPixelSize: 2560),
                        !Task.isCancelled,
                        self.selectedAssetID == assetID {
                         if self.activeFrameAssetID != assetID || (self.activeFrame?.tier ?? .thumbnail) < scrubFrame.tier {
@@ -6730,6 +6825,7 @@ public final class KestrelAppState {
         decodeTask?.cancel()
         decodeTask = nil
         decodeTaskAssetID = nil
+        decodeTaskIsFullSensor = false
         fullSensorUpgradeTask?.cancel()
         fullSensorUpgradeTask = nil
         fullSensorUpgradeAssetID = nil
@@ -6783,6 +6879,7 @@ public final class KestrelAppState {
         decodeTask?.cancel()
         decodeTask = nil
         decodeTaskAssetID = nil
+        decodeTaskIsFullSensor = false
         fullSensorUpgradeTask?.cancel()
         fullSensorUpgradeTask = nil
         fullSensorUpgradeAssetID = nil

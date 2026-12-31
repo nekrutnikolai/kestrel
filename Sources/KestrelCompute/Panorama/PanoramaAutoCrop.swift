@@ -375,19 +375,53 @@ internal enum PanoramaBoundaryWarper {
         amount rawAmount: Double,
         willAutoCrop: Bool = true
     ) -> (output: PanoramaRenderedOutput, field: PanoramaBoundaryWarpField?) {
-        let amount = min(1.0, max(0.0, rawAmount))
-        let w = rendered.width
-        let h = rendered.height
-        guard amount > 0.005, w >= 16, h >= 16, rendered.coverageMask.count >= w * h else {
+        let prepared = prepareFieldAndMask(
+            coverageMask: rendered.coverageMask,
+            width: rendered.width,
+            height: rendered.height,
+            amount: rawAmount,
+            willAutoCrop: willAutoCrop
+        )
+        guard let field = prepared.field else {
             return (rendered, nil)
         }
 
-        // 1. Measure raw valid vertical spans [topRaw[x], botRaw[x]] per column first.
+        let dstRGBA16 = resampleCroppedRGBA16(
+            from: rendered,
+            field: field,
+            cropX: 0,
+            cropY: 0,
+            cropWidth: rendered.width,
+            cropHeight: rendered.height
+        )
+        let warped = PanoramaRenderedOutput(
+            rgba16: dstRGBA16,
+            coverageMask: prepared.warpedMask,
+            width: rendered.width,
+            height: rendered.height
+        )
+        return (warped, field)
+    }
+
+    /// Computes only the aspect-preserving `PanoramaBoundaryWarpField` and lightweight 1-byte/px warped
+    /// coverage mask without allocating a 16-bit destination pixel buffer, allowing `MetalPanoramaService`
+    /// to determine the final crop rectangle FIRST and resample directly into a single cropped `[UInt16]` buffer.
+    static func prepareFieldAndMask(
+        coverageMask: [UInt8],
+        width w: Int,
+        height h: Int,
+        amount rawAmount: Double,
+        willAutoCrop: Bool = true
+    ) -> (field: PanoramaBoundaryWarpField?, warpedMask: [UInt8]) {
+        let amount = min(1.0, max(0.0, rawAmount))
+        guard amount > 0.005, w >= 16, h >= 16, coverageMask.count >= w * h else {
+            return (nil, coverageMask)
+        }
+
         var topRaw = [Double](repeating: -1.0, count: w)
         var botRaw = [Double](repeating: -1.0, count: w)
-
         var anyInvalid = false
-        rendered.coverageMask.withUnsafeBufferPointer { mask in
+        coverageMask.withUnsafeBufferPointer { mask in
             for y in 0..<h {
                 let row = y * w
                 for x in 0..<w {
@@ -400,27 +434,20 @@ internal enum PanoramaBoundaryWarper {
                 }
             }
         }
-
-        // If every pixel is already covered, no boundary warp is needed.
         guard anyInvalid else {
-            return (rendered, nil)
+            return (nil, coverageMask)
         }
 
         let spanMetrics = PanoramaAutoCropper.medianValidSpans(
-            coverageMask: rendered.coverageMask,
+            coverageMask: coverageMask,
             width: w,
             height: h
         )
-
-        // 2. Fill any empty outer columns from nearest valid interior neighbor.
         fillMissingEnvelope(&topRaw, defaultValue: 0.0)
         fillMissingEnvelope(&botRaw, defaultValue: Double(h - 1))
 
-        // 3. Smooth vertical envelopes over wide spatial windows (~1/16 of canvas width) using a 3-pass C2 box
-        //    filter so multi-frame handheld pitch drift levels smoothly with zero kinks at frame seams.
         let radiusX = max(12, min(1024, w / 16))
         let radiusY = max(8, min(512, h / 16))
-
         let topSmoothed = smoothEnvelope(topRaw, radius: radiusX)
         let botSmoothed = smoothEnvelope(botRaw, radius: radiusX)
 
@@ -444,8 +471,6 @@ internal enum PanoramaBoundaryWarper {
             botEnv = smoothEnvelope(botEnv, radius: polishX)
         }
 
-        // Compute aspect-preserving target rectangle `[targetLeft, targetRight] × [targetTop, targetBottom]`
-        // matching native single-frame height (`medianColumnHeight`) and full horizontal tight bounds.
         let maxW = Double(w - 1)
         let maxH = Double(h - 1)
         let targetH = max(4.0, min(maxH, spanMetrics.medianColumnHeight - 1.0))
@@ -457,12 +482,9 @@ internal enum PanoramaBoundaryWarper {
         let targetLeft = tightMinX
         let targetRight = min(maxW, tightMaxX)
 
-        // Measure horizontal left/right border envelopes along normalized vertical coordinate `v` inside
-        // `[topRaw[x], botRaw[x]]` (rather than raw horizontal scanlines `y`), so a diagonal 12-frame sweep
-        // never mistakes its slanted top/bottom ridge for the panorama's left/right edges.
         var leftRaw = [Double](repeating: -1.0, count: h)
         var rightRaw = [Double](repeating: -1.0, count: h)
-        rendered.coverageMask.withUnsafeBufferPointer { mask in
+        coverageMask.withUnsafeBufferPointer { mask in
             for dstY in 0..<h {
                 let v = max(0.0, min(1.0, (Double(dstY) - targetTop) / max(4.0, targetH)))
                 var firstX = -1
@@ -526,96 +548,157 @@ internal enum PanoramaBoundaryWarper {
             leftEnv: leftEnv,
             rightEnv: rightEnv
         )
+        let warpedMask = buildWarpedCoverageMask(sourceMask: coverageMask, field: field)
+        return (field, warpedMask)
+    }
 
-        // 4. Parallel bilinear 16-bit resampling across rows.
-        var dstRGBA16 = [UInt16](repeating: 0, count: w * h * 4)
+    private static func buildWarpedCoverageMask(
+        sourceMask: [UInt8],
+        field: PanoramaBoundaryWarpField
+    ) -> [UInt8] {
+        let w = field.width
+        let h = field.height
+        let maxW = Double(w - 1)
+        let maxH = Double(h - 1)
         var dstMask = [UInt8](repeating: 0, count: w * h)
 
-        rendered.rgba16.withUnsafeBufferPointer { srcPxBuf in
-            rendered.coverageMask.withUnsafeBufferPointer { srcMaskBuf in
-                dstRGBA16.withUnsafeMutableBufferPointer { dstPxBuf in
-                    dstMask.withUnsafeMutableBufferPointer { dstMaskBuf in
-                        guard let srcPxBase = srcPxBuf.baseAddress,
-                              let srcMaskBase = srcMaskBuf.baseAddress,
-                              let dstPxBase = dstPxBuf.baseAddress,
-                              let dstMaskBase = dstMaskBuf.baseAddress else { return }
+        sourceMask.withUnsafeBufferPointer { srcMaskBuf in
+            dstMask.withUnsafeMutableBufferPointer { dstMaskBuf in
+                guard let srcMaskBase = srcMaskBuf.baseAddress,
+                      let dstMaskBase = dstMaskBuf.baseAddress else { return }
+                let sMask = SendableReadPtr(base: srcMaskBase)
+                let dMask = SendableWritePtr(base: dstMaskBase)
 
-                        let sPx = SendableReadPtr(base: srcPxBase)
-                        let sMask = SendableReadPtr(base: srcMaskBase)
-                        let dPx = SendableWritePtr(base: dstPxBase)
-                        let dMask = SendableWritePtr(base: dstMaskBase)
+                DispatchQueue.concurrentPerform(iterations: h) { y in
+                    let dstY = Double(y)
+                    let rowOff = y * w
+                    let srcMPtr = sMask.base
+                    let dstMPtr = dMask.base
 
-                        DispatchQueue.concurrentPerform(iterations: h) { y in
-                            let dstY = Double(y)
-                            let rowOff = y * w
-                            let srcPtr = sPx.base
-                            let srcMPtr = sMask.base
-                            let dstPtr = dPx.base
-                            let dstMPtr = dMask.base
+                    for x in 0..<w {
+                        let srcPt = field.inverseMap(dstX: Double(x), dstY: dstY)
+                        guard srcPt.x >= -0.5, srcPt.x <= maxW + 0.5,
+                              srcPt.y >= -0.5, srcPt.y <= maxH + 0.5 else {
+                            continue
+                        }
+                        let sx = max(0.0, min(maxW, srcPt.x))
+                        let sy = max(0.0, min(maxH, srcPt.y))
+                        let x0 = Int(floor(sx))
+                        let y0 = Int(floor(sy))
+                        let x1 = min(x0 + 1, w - 1)
+                        let y1 = min(y0 + 1, h - 1)
+                        let fx = sx - Double(x0)
+                        let fy = sy - Double(y0)
 
-                            for x in 0..<w {
-                                let srcPt = field.inverseMap(dstX: Double(x), dstY: dstY)
-                                guard srcPt.x >= -0.5, srcPt.x <= maxW + 0.5,
-                                      srcPt.y >= -0.5, srcPt.y <= maxH + 0.5 else {
-                                    continue
-                                }
-                                let sx = max(0.0, min(maxW, srcPt.x))
-                                let sy = max(0.0, min(maxH, srcPt.y))
+                        let m00 = srcMPtr[y0 * w + x0] != 0
+                        let m10 = srcMPtr[y0 * w + x1] != 0
+                        let m01 = srcMPtr[y1 * w + x0] != 0
+                        let m11 = srcMPtr[y1 * w + x1] != 0
+                        guard m00 || m10 || m01 || m11 else { continue }
 
-                                let x0 = Int(floor(sx))
-                                let y0 = Int(floor(sy))
-                                let x1 = min(x0 + 1, w - 1)
-                                let y1 = min(y0 + 1, h - 1)
-                                let fx = sx - Double(x0)
-                                let fy = sy - Double(y0)
-
-                                let m00 = srcMPtr[y0 * w + x0] != 0
-                                let m10 = srcMPtr[y0 * w + x1] != 0
-                                let m01 = srcMPtr[y1 * w + x0] != 0
-                                let m11 = srcMPtr[y1 * w + x1] != 0
-
-                                guard m00 || m10 || m01 || m11 else { continue }
-
-                                let w00 = m00 ? (1.0 - fx) * (1.0 - fy) : 0.0
-                                let w10 = m10 ? fx * (1.0 - fy) : 0.0
-                                let w01 = m01 ? (1.0 - fx) * fy : 0.0
-                                let w11 = m11 ? fx * fy : 0.0
-                                let wSum = w00 + w10 + w01 + w11
-                                guard wSum > 0.25 else { continue }
-
-                                let invW = 1.0 / wSum
-                                let i00 = (y0 * w + x0) * 4
-                                let i10 = (y0 * w + x1) * 4
-                                let i01 = (y1 * w + x0) * 4
-                                let i11 = (y1 * w + x1) * 4
-
-                                let r = (Double(srcPtr[i00]) * w00 + Double(srcPtr[i10]) * w10
-                                    + Double(srcPtr[i01]) * w01 + Double(srcPtr[i11]) * w11) * invW
-                                let g = (Double(srcPtr[i00 + 1]) * w00 + Double(srcPtr[i10 + 1]) * w10
-                                    + Double(srcPtr[i01 + 1]) * w01 + Double(srcPtr[i11 + 1]) * w11) * invW
-                                let b = (Double(srcPtr[i00 + 2]) * w00 + Double(srcPtr[i10 + 2]) * w10
-                                    + Double(srcPtr[i01 + 2]) * w01 + Double(srcPtr[i11 + 2]) * w11) * invW
-
-                                let outBase = (rowOff + x) * 4
-                                dstPtr[outBase + 0] = UInt16(max(0.0, min(65535.0, r.rounded())))
-                                dstPtr[outBase + 1] = UInt16(max(0.0, min(65535.0, g.rounded())))
-                                dstPtr[outBase + 2] = UInt16(max(0.0, min(65535.0, b.rounded())))
-                                dstPtr[outBase + 3] = 65535
-                                dstMPtr[rowOff + x] = (m00 && m10 && m01 && m11) ? 1 : (wSum > 0.65 ? 1 : 0)
-                            }
+                        if m00 && m10 && m01 && m11 {
+                            dstMPtr[rowOff + x] = 1
+                        } else {
+                            let wSum = (m00 ? (1.0 - fx) * (1.0 - fy) : 0.0)
+                                + (m10 ? fx * (1.0 - fy) : 0.0)
+                                + (m01 ? (1.0 - fx) * fy : 0.0)
+                                + (m11 ? fx * fy : 0.0)
+                            dstMPtr[rowOff + x] = wSum > 0.65 ? 1 : 0
                         }
                     }
                 }
             }
         }
+        return dstMask
+    }
 
-        let warped = PanoramaRenderedOutput(
-            rgba16: dstRGBA16,
-            coverageMask: dstMask,
-            width: w,
-            height: h
-        )
-        return (warped, field)
+    /// Parallel 16-bit bilinear resampling of `rendered.rgba16` directly into a cropped destination sub-rectangle
+    /// `(cropX, cropY, cropWidth, cropHeight)` under `field`, avoiding a full uncropped intermediate `[UInt16]` buffer.
+    static func resampleCroppedRGBA16(
+        from rendered: PanoramaRenderedOutput,
+        field: PanoramaBoundaryWarpField,
+        cropX: Int,
+        cropY: Int,
+        cropWidth: Int,
+        cropHeight: Int
+    ) -> [UInt16] {
+        let w = rendered.width
+        let h = rendered.height
+        let maxW = Double(w - 1)
+        let maxH = Double(h - 1)
+        var dstRGBA16 = [UInt16](repeating: 0, count: cropWidth * cropHeight * 4)
+
+        rendered.rgba16.withUnsafeBufferPointer { srcPxBuf in
+            rendered.coverageMask.withUnsafeBufferPointer { srcMaskBuf in
+                dstRGBA16.withUnsafeMutableBufferPointer { dstPxBuf in
+                    guard let srcPxBase = srcPxBuf.baseAddress,
+                          let srcMaskBase = srcMaskBuf.baseAddress,
+                          let dstPxBase = dstPxBuf.baseAddress else { return }
+
+                    let sPx = SendableReadPtr(base: srcPxBase)
+                    let sMask = SendableReadPtr(base: srcMaskBase)
+                    let dPx = SendableWritePtr(base: dstPxBase)
+
+                    DispatchQueue.concurrentPerform(iterations: cropHeight) { localY in
+                        let dstY = Double(cropY + localY)
+                        let rowOff = localY * cropWidth
+                        let srcPtr = sPx.base
+                        let srcMPtr = sMask.base
+                        let dstPtr = dPx.base
+
+                        for localX in 0..<cropWidth {
+                            let srcPt = field.inverseMap(dstX: Double(cropX + localX), dstY: dstY)
+                            guard srcPt.x >= -0.5, srcPt.x <= maxW + 0.5,
+                                  srcPt.y >= -0.5, srcPt.y <= maxH + 0.5 else {
+                                continue
+                            }
+                            let sx = max(0.0, min(maxW, srcPt.x))
+                            let sy = max(0.0, min(maxH, srcPt.y))
+
+                            let x0 = Int(floor(sx))
+                            let y0 = Int(floor(sy))
+                            let x1 = min(x0 + 1, w - 1)
+                            let y1 = min(y0 + 1, h - 1)
+                            let fx = sx - Double(x0)
+                            let fy = sy - Double(y0)
+
+                            let m00 = srcMPtr[y0 * w + x0] != 0
+                            let m10 = srcMPtr[y0 * w + x1] != 0
+                            let m01 = srcMPtr[y1 * w + x0] != 0
+                            let m11 = srcMPtr[y1 * w + x1] != 0
+                            guard m00 || m10 || m01 || m11 else { continue }
+
+                            let w00 = m00 ? (1.0 - fx) * (1.0 - fy) : 0.0
+                            let w10 = m10 ? fx * (1.0 - fy) : 0.0
+                            let w01 = m01 ? (1.0 - fx) * fy : 0.0
+                            let w11 = m11 ? fx * fy : 0.0
+                            let wSum = w00 + w10 + w01 + w11
+                            guard wSum > 0.25 else { continue }
+
+                            let invW = 1.0 / wSum
+                            let i00 = (y0 * w + x0) * 4
+                            let i10 = (y0 * w + x1) * 4
+                            let i01 = (y1 * w + x0) * 4
+                            let i11 = (y1 * w + x1) * 4
+
+                            let r = (Double(srcPtr[i00]) * w00 + Double(srcPtr[i10]) * w10
+                                + Double(srcPtr[i01]) * w01 + Double(srcPtr[i11]) * w11) * invW
+                            let g = (Double(srcPtr[i00 + 1]) * w00 + Double(srcPtr[i10 + 1]) * w10
+                                + Double(srcPtr[i01 + 1]) * w01 + Double(srcPtr[i11 + 1]) * w11) * invW
+                            let b = (Double(srcPtr[i00 + 2]) * w00 + Double(srcPtr[i10 + 2]) * w10
+                                + Double(srcPtr[i01 + 2]) * w01 + Double(srcPtr[i11 + 2]) * w11) * invW
+
+                            let outBase = (rowOff + localX) * 4
+                            dstPtr[outBase + 0] = UInt16(max(0.0, min(65535.0, r.rounded())))
+                            dstPtr[outBase + 1] = UInt16(max(0.0, min(65535.0, g.rounded())))
+                            dstPtr[outBase + 2] = UInt16(max(0.0, min(65535.0, b.rounded())))
+                            dstPtr[outBase + 3] = 65535
+                        }
+                    }
+                }
+            }
+        }
+        return dstRGBA16
     }
 
     private static func fillMissingEnvelope(_ values: inout [Double], defaultValue: Double) {

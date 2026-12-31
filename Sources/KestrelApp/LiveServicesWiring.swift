@@ -14,10 +14,6 @@ import simd
 /// Composition-root factory wiring all live Apple Silicon Metal, Vision/BioCLIP Core ML,
 /// WAL SQLite, and PhotoKit engines into `KestrelCore`'s decoupled service contracts.
 enum LiveServicesFactory {
-    /// Periodic RAW render counter rotating `MetalContext.ciContext` every 4 multi-frame `CIRAWFilter`
-    /// decodes so Core Image's private `MTLHeap` slabs cannot accumulate across 12+ frame panoramas or 120-slice stacks.
-    private static let rawFilterRecycleCounter = OSAllocatedUnfairLock(initialState: 0)
-
     /// Asynchronously constructs all live Apple Silicon backend services and the Metal viewport provider off `@MainActor`.
     ///
     /// Returns:
@@ -36,64 +32,71 @@ enum LiveServicesFactory {
         )
 
         // Unified asset-to-CGImage loader supporting BOTH local RAW files and PhotoKit library assets
-        // for Focus Stacking and Panorama Stitching, preserving 16-bit Display P3 CIRAWFilter output.
-        let unifiedCGImageLoader: @Sendable (PhotoAsset, Int?) async throws -> CGImage = { asset, maxDim in
-            let targetMax = maxDim ?? 4096
-            switch asset.origin {
-            case let .localFile(url):
-                if asset.metadata.isRAW || EXIFExtractor.isRAWURL(url) {
-                    return try await Self.decodeRAWURLTo16BitCGImage(
-                        url: url,
-                        targetMax: targetMax,
-                        metalContext: metalContext,
-                        rawDecoder: rawDecoder
-                    )
-                }
-                return try await rawDecoder.decodePreview(from: url, maxPixelSize: targetMax)
-            case let .photoLibrary(localID):
-                // Computational Focus Stacking & Panorama Stitching always pull unadjusted original RAWs.
-                let payload = try await photosService.loadOriginalPayload(
-                    localIdentifier: localID,
-                    preferRenderedEdits: false
-                )
-                defer {
-                    if case let .rawFile(tempURL, _, _, _) = payload {
-                        try? FileManager.default.removeItem(at: tempURL)
-                    }
-                }
-                switch payload {
-                case let .rawFile(tempURL, _, _, _):
-                    return try await Self.decodeRAWURLTo16BitCGImage(
-                        url: tempURL,
-                        targetMax: targetMax,
-                        metalContext: metalContext,
-                        rawDecoder: rawDecoder
-                    )
-                case let .imageData(data, _, isRAW, uti, orientation, _):
-                    if isRAW {
-                        return try await Self.decodeRAWDataTo16BitCGImage(
-                            data: data,
-                            identifierHint: uti,
-                            orientation: orientation,
+        // for Focus Stacking (4096px working cap across 120-slice brackets) and Panorama Stitching
+        // (`defaultMaxDimension: 0` = 100% full native sensor resolution streamed column-by-column).
+        func makeCGImageLoader(defaultMaxDimension: Int) -> (@Sendable (PhotoAsset, Int?) async throws -> CGImage) {
+            return { asset, maxDim in
+                let targetMax = maxDim ?? defaultMaxDimension
+                let fallbackPreviewMax = targetMax > 0 ? targetMax : 16_384
+                switch asset.origin {
+                case let .localFile(url):
+                    if asset.metadata.isRAW || EXIFExtractor.isRAWURL(url) {
+                        return try await Self.decodeRAWURLTo16BitCGImage(
+                            url: url,
                             targetMax: targetMax,
                             metalContext: metalContext,
                             rawDecoder: rawDecoder
                         )
                     }
-                    return try await rawDecoder.decodePreview(from: data, maxPixelSize: targetMax)
+                    return try await rawDecoder.decodePreview(from: url, maxPixelSize: fallbackPreviewMax)
+                case let .photoLibrary(localID):
+                    // Computational Focus Stacking & Panorama Stitching always pull unadjusted original RAWs.
+                    let payload = try await photosService.loadOriginalPayload(
+                        localIdentifier: localID,
+                        preferRenderedEdits: false
+                    )
+                    defer {
+                        if case let .rawFile(tempURL, _, _, _) = payload {
+                            try? FileManager.default.removeItem(at: tempURL)
+                        }
+                    }
+                    switch payload {
+                    case let .rawFile(tempURL, _, _, _):
+                        return try await Self.decodeRAWURLTo16BitCGImage(
+                            url: tempURL,
+                            targetMax: targetMax,
+                            metalContext: metalContext,
+                            rawDecoder: rawDecoder
+                        )
+                    case let .imageData(data, _, isRAW, uti, orientation, _):
+                        if isRAW {
+                            return try await Self.decodeRAWDataTo16BitCGImage(
+                                data: data,
+                                identifierHint: uti,
+                                orientation: orientation,
+                                targetMax: targetMax,
+                                metalContext: metalContext,
+                                rawDecoder: rawDecoder
+                            )
+                        }
+                        return try await rawDecoder.decodePreview(from: data, maxPixelSize: fallbackPreviewMax)
+                    }
                 }
             }
         }
+
+        let focusStackLoader = makeCGImageLoader(defaultMaxDimension: 4096)
+        let panoramaLoader = makeCGImageLoader(defaultMaxDimension: 0)
 
         let grouper = MultiSignalGroupingService(visionAnalyzer: visionAnalyzer)
         let focusStacker = MetalFocusStackService(
             metalContext: metalContext,
             rawDecoder: rawDecoder,
-            sliceLoader: unifiedCGImageLoader
+            sliceLoader: focusStackLoader
         )
         let panoramaStitcher = MetalPanoramaService(
             metalContext: metalContext,
-            imageLoader: unifiedCGImageLoader
+            imageLoader: panoramaLoader
         )
         let speciesID = LiveSpeciesIDService()
         let exporter = PhotoKitLibraryExportService()
@@ -159,7 +162,7 @@ enum LiveServicesFactory {
         if let rendered {
             return rendered
         }
-        return try await rawDecoder.decodePreview(from: url, maxPixelSize: targetMax)
+        return try await rawDecoder.decodePreview(from: url, maxPixelSize: targetMax > 0 ? targetMax : 16_384)
     }
 
     /// Demosaics in-memory camera RAW bytes via `CIRAWFilter` into a 16-bit Display P3 `CGImage`,
@@ -200,7 +203,7 @@ enum LiveServicesFactory {
         if let rendered {
             return rendered
         }
-        return try await rawDecoder.decodePreview(from: data, maxPixelSize: targetMax)
+        return try await rawDecoder.decodePreview(from: data, maxPixelSize: targetMax > 0 ? targetMax : 16_384)
     }
 
     private static func renderRAWFilterTo16BitCGImage(
@@ -252,19 +255,8 @@ enum LiveServicesFactory {
             format: .RGBA16,
             colorSpace: displayP3
         )
-        metalContext?.ciContext.clearCaches()
         if let metalContext {
-            let shouldRecycle = rawFilterRecycleCounter.withLock { count -> Bool in
-                count += 1
-                if count >= 4 {
-                    count = 0
-                    return true
-                }
-                return false
-            }
-            if shouldRecycle {
-                metalContext.recycleCIContext()
-            }
+            metalContext.clearCoreImageCaches()
         } else {
             ciContext.clearCaches()
         }
@@ -613,7 +605,14 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
 
         try Task.checkCancellation()
-        let scrubKey = targetMax >= 2560 ? "\(asset.id)#scrub-hi" : "\(asset.id)#scrub"
+        let scrubKey: String
+        if targetMax >= 2560 {
+            scrubKey = "\(asset.id)#scrub-hi"
+        } else if targetMax >= 1920 {
+            scrubKey = "\(asset.id)#scrub-2k"
+        } else {
+            scrubKey = "\(asset.id)#scrub"
+        }
 
         let (task, joinedLocalOnlyTask): (Task<RenderedFrame, Error>, Bool) = inFlightScrubTasks.withLock { tasks in
             if let existing = tasks[scrubKey], !existing.isCancelled {
@@ -697,11 +696,12 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         if hit.tier >= .working4K {
             return true
         }
-        guard targetMax >= 2560 else {
+        guard targetMax >= 1920 else {
             return true
         }
+        let requiredMinDim = targetMax >= 2560 ? 2560 : 1920
         let hitMaxDim = max(hit.pixelWidth, hit.pixelHeight)
-        if hitMaxDim >= 2560 {
+        if hitMaxDim >= requiredMinDim {
             return true
         }
         let nativeMax = max(asset.metadata.pixelWidth ?? 0, asset.metadata.pixelHeight ?? 0)
@@ -759,10 +759,11 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
             )
 
         case let .photoLibrary(localID):
-            if targetMax >= 2560 {
-                // High-resolution zoom intermediate bridge: clone the local unedited file via APFS
-                // copy-on-write and extract the camera's embedded JPEG (~18–30 ms at 3072 px) on
-                // Apple Silicon hardware JPEG silicon before falling back to high-quality PhotoKit delivery.
+            if targetMax >= 1920 {
+                // Crisp Loupe selection (2048–2560 px) and pinch-to-zoom bridge (3840 px) fast path:
+                // clone the local unedited file via APFS copy-on-write and hardware-decode the camera's
+                // embedded full-size RAW JPEG (~15–25 ms) via ImageIO instead of falling through to
+                // pixelated PhotoKit `fastFormat: true` table thumbnails.
                 if let metalContext,
                    let tempURL = await photosService.cloneLocalOriginalFileIfAvailable(localIdentifier: localID) {
                     defer { try? FileManager.default.removeItem(at: tempURL) }
@@ -882,6 +883,20 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         fullSensor: Bool,
         onDownloadProgress: (@Sendable (Double) -> Void)?
     ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
+        try await decodeFrame(
+            for: asset,
+            fullSensor: fullSensor,
+            isInteractive: true,
+            onDownloadProgress: onDownloadProgress
+        )
+    }
+
+    private func decodeFrame(
+        for asset: PhotoAsset,
+        fullSensor: Bool,
+        isInteractive: Bool,
+        onDownloadProgress: (@Sendable (Double) -> Void)?
+    ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
         let resolvedTier: FrameQualityTier = fullSensor ? .fullSensor : .working4K
         let cacheKey = fullSensor ? "\(asset.id)#full" : "\(asset.id)#4k"
 
@@ -905,6 +920,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                     fullSensor: fullSensor,
                     resolvedTier: resolvedTier,
                     cacheKey: cacheKey,
+                    isInteractive: isInteractive,
                     onDownloadProgress: onDownloadProgress
                 )
             }
@@ -963,6 +979,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         fullSensor: Bool,
         resolvedTier: FrameQualityTier,
         cacheKey: String,
+        isInteractive: Bool,
         onDownloadProgress: (@Sendable (Double) -> Void)?
     ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
         let maxDim: Int? = fullSensor ? nil : 4096
@@ -974,7 +991,12 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         switch asset.origin {
         case let .localFile(url):
             if let metalContext {
-                let tex = try await rawDecoder.decodeGPU(from: url, maxDimension: maxDim, metalContext: metalContext)
+                let tex = try await rawDecoder.decodeGPU(
+                    from: url,
+                    maxDimension: maxDim,
+                    metalContext: metalContext,
+                    isInteractive: isInteractive
+                )
                 textureCache.insert(tex, for: cacheKey)
                 let frame = RenderedFrame(
                     backendObject: tex.texture,
@@ -1014,7 +1036,12 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                 let tex: SendableTexture
                 switch payload {
                 case let .rawFile(tempURL, _, _, _):
-                    tex = try await rawDecoder.decodeGPU(from: tempURL, maxDimension: maxDim, metalContext: metalContext)
+                    tex = try await rawDecoder.decodeGPU(
+                        from: tempURL,
+                        maxDimension: maxDim,
+                        metalContext: metalContext,
+                        isInteractive: isInteractive
+                    )
                 case let .imageData(data, _, isRAW, uti, orientation, _):
                     tex = try await rawDecoder.decodeGPU(
                         from: data,
@@ -1022,7 +1049,8 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                         identifierHint: uti,
                         orientation: orientation,
                         maxDimension: maxDim,
-                        metalContext: metalContext
+                        metalContext: metalContext,
+                        isInteractive: isInteractive
                     )
                 }
                 textureCache.insert(tex, for: cacheKey)
@@ -1122,6 +1150,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                                 _ = try? await self.decodeFrame(
                                     for: adjacent,
                                     fullSensor: false,
+                                    isInteractive: false,
                                     onDownloadProgress: nil
                                 )
                                 self.finishPrefetchTask(forKey: workKey)
@@ -1133,14 +1162,41 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
     }
 
-    /// Purges all in-flight decode/prefetch tasks, GPU `TextureCache` entries, and rotates Core Image's `MTLHeap`.
+    /// Preempts speculative background neighbor prefetches for assets other than `assetID` so interactive
+    /// Loupe zoom and selection decodes never queue behind a neighbor's multi-hundred-millisecond RAW demosaic.
+    ///
+    /// Note: Preserves immediate visual feedback per Apple's Human Interface Guidelines
+    /// (`https://developer.apple.com/design/human-interface-guidelines`).
+    ///
+    /// Args:
+    ///   assetID: Identifier of the actively focused `PhotoAsset` receiving interactive priority.
+    func prioritizeInteractiveDecode(for assetID: String) {
+        let cancelledTasks = prefetchTasks.withLock { tasks -> [Task<Void, Never>] in
+            let keysToCancel = tasks.keys.filter { key in
+                Self.assetID(fromPrefetchKey: key) != assetID
+            }
+            var toCancel: [Task<Void, Never>] = []
+            toCancel.reserveCapacity(keysToCancel.count)
+            for key in keysToCancel {
+                if let task = tasks.removeValue(forKey: key) {
+                    toCancel.append(task)
+                }
+            }
+            return toCancel
+        }
+        for task in cancelledTasks {
+            task.cancel()
+        }
+    }
+
+    /// Purges all in-flight decode/prefetch tasks, GPU `TextureCache` entries, and Core Image caches.
     func clearCaches() {
         cancelAllInFlightWork()
         textureCache.removeAll()
-        metalContext?.recycleCIContext()
+        metalContext?.clearCoreImageCaches()
     }
 
-    /// Trims GPU `TextureCache` to `targetBytes`, cancels background neighbor prefetch tasks, and recycles Core Image's `MTLHeap`.
+    /// Trims GPU `TextureCache` to `targetBytes`, cancels background neighbor prefetch tasks, and flushes Core Image caches.
     ///
     /// Preserves smooth Loupe responsiveness under Unified Memory pressure per
     /// `https://developer.apple.com/design/human-interface-guidelines`.
@@ -1154,7 +1210,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
         cancelPrefetchWork()
         textureCache.trim(toBytes: targetBytes)
-        metalContext?.recycleCIContext()
+        metalContext?.clearCoreImageCaches()
     }
 
     private func cancelPrefetchWork() {

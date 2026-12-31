@@ -375,24 +375,26 @@ struct KestrelVerifyRunner {
 
         let decoder = AppleRAWDecoder()
         let tex1 = try await decoder.decodeGPU(from: imgURL, maxDimension: 256, metalContext: context)
+        let texFull = try await decoder.decodeGPU(from: imgURL, maxDimension: nil, metalContext: context)
         let previewCG = try await decoder.decodePreview(from: imgURL, maxPixelSize: 128)
         let tex2 = try await decoder.upload(cgImage: previewCG, metalContext: context)
 
         try expect(tex1.width == 256 && tex1.height == 256, "Unexpected GPU texture size")
-        try expect(tex1.texture.mipmapLevelCount > 1, "Expected mipmapped GPU texture")
+        try expect(tex1.texture.pixelFormat == .bgr10a2Unorm && tex1.texture.mipmapLevelCount > 1, "Expected mipmapped 10-bit Display P3 .bgr10a2Unorm working texture")
+        try expect(texFull.texture.pixelFormat == .bgr10a2Unorm && texFull.texture.mipmapLevelCount == 1, "Expected un-mipmapped 10-bit Display P3 .bgr10a2Unorm #full texture (3x memory savings)")
         try expect(tex2.width == 128 && tex2.texture.mipmapLevelCount > 1, "Expected mipmapped uploaded preview texture")
 
-        // Mipmapped 256x256 rgba16Float = 524,288 * 4 / 3 = 699,050 bytes.
-        // Mipmapped 128x128 rgba16Float = 131,072 * 4 / 3 = 174,762 bytes.
-        // Budget of 750,000 bytes cannot hold both (873,812 bytes) -> inserting tex2 must evict tex1!
-        let cache = TextureCache(maxBytes: 750_000, observeMemoryPressure: false)
+        // Mipmapped 256x256 bgr10a2Unorm (4 B/px) = 262,144 * 4 / 3 = 349,525 bytes.
+        // Mipmapped 128x128 bgr10a2Unorm (4 B/px) = 65,536 * 4 / 3 = 87,381 bytes.
+        // Budget of 380,000 bytes holds tex1 (349,525 B) alone, cannot hold both (436,906 B) -> inserting tex2 must evict tex1!
+        let cache = TextureCache(maxBytes: 380_000, observeMemoryPressure: false)
         cache.insert(tex1, for: "k1")
         try expect(cache.count == 1, "Cache should hold k1")
         cache.insert(tex2, for: "k2")
         try expect(cache.count == 1, "Mipmap-aware LRU eviction should cap cache to 1 item")
         try expect(cache.texture(for: "k1") == nil && cache.texture(for: "k2") != nil, "LRU evicted wrong key")
 
-        return "GPU=\(dev.name), mipmaps=\(tex1.texture.mipmapLevelCount), LRU verified"
+        return "GPU=\(dev.name), 10-bit P3 (.bgr10a2Unorm, #4k mips=\(tex1.texture.mipmapLevelCount), #full mips=\(texFull.texture.mipmapLevelCount)), LRU verified"
     }
 
     /// Generates a deterministic, non-periodic synthetic landscape (sky, sun, asymmetric mountain ridge,
@@ -709,7 +711,95 @@ struct KestrelVerifyRunner {
             "Expected 12-frame diagonal sweep to preserve full horizontal width & native frame height without ribbon collapse or vertical stretch (got \(teleRes.pixelWidth)x\(teleRes.pixelHeight) vs frame \(teleW)x\(teleH))"
         )
 
-        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight) + 12-frame tele \(teleRes.pixelWidth)x\(teleRes.pixelHeight)"
+        // Regression test (§12.14): Two-pass full-sensor vertical resolution preservation.
+        // 3 overlapping 1800x1200 frames (> 1024 px proxy size) with maxWorkingDimension: nil must
+        // preserve native vertical sensor height (>= 1050 px) rather than truncating to the ~682 px proxy.
+        let hiSceneW = 2600, hiFrameW = 1800, hiFrameH = 1200
+        let hiColorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let hiCtx = CGContext(
+            data: nil,
+            width: hiSceneW,
+            height: hiFrameH,
+            bitsPerComponent: 8,
+            bytesPerRow: hiSceneW * 4,
+            space: hiColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            throw CheckFailure(description: "Failed to allocate 2600x1200 synthetic panorama CGContext")
+        }
+        // Sky gradient background.
+        hiCtx.setFillColor(red: 0.28, green: 0.48, blue: 0.78, alpha: 1.0)
+        hiCtx.fill(CGRect(x: 0, y: 0, width: hiSceneW, height: hiFrameH))
+        // Textured lower terrain band.
+        hiCtx.setFillColor(red: 0.26, green: 0.36, blue: 0.22, alpha: 1.0)
+        hiCtx.fill(CGRect(x: 0, y: 0, width: hiSceneW, height: 640))
+        // Asymmetric jagged mountain ridge silhouette across full width.
+        hiCtx.beginPath()
+        hiCtx.move(to: CGPoint(x: 0, y: 580))
+        let ridgePoints: [(CGFloat, CGFloat)] = [
+            (180, 740), (360, 650), (540, 860), (760, 700), (980, 920),
+            (1180, 710), (1390, 890), (1610, 680), (1830, 950), (2060, 730),
+            (2290, 880), (2470, 690), (2600, 790)
+        ]
+        for pt in ridgePoints {
+            hiCtx.addLine(to: CGPoint(x: pt.0, y: pt.1))
+        }
+        hiCtx.addLine(to: CGPoint(x: CGFloat(hiSceneW), y: 580))
+        hiCtx.closePath()
+        hiCtx.setFillColor(red: 0.38, green: 0.42, blue: 0.46, alpha: 1.0)
+        hiCtx.fillPath()
+        // High-contrast, non-periodic corner landmarks across sky/ridge/foreground so proxy & full-res match cleanly.
+        for idx in 0..<42 {
+            let fx = CGFloat(45 + idx * 61)
+            let fy = CGFloat(60 + ((idx * 173 + idx * idx * 19) % 720))
+            let fw = CGFloat(34 + ((idx * 29) % 48))
+            let fh = CGFloat(46 + ((idx * 41) % 120))
+            let cr = CGFloat((idx * 53 + 40) % 215 + 30) / 255.0
+            let cg = CGFloat((idx * 97 + 70) % 215 + 30) / 255.0
+            let cb = CGFloat((idx * 131 + 20) % 215 + 30) / 255.0
+            hiCtx.setFillColor(red: cr, green: cg, blue: cb, alpha: 1.0)
+            hiCtx.fill(CGRect(x: fx, y: fy, width: fw, height: fh))
+            hiCtx.setStrokeColor(red: 1.0 - cr, green: 1.0 - cg, blue: 1.0 - cb, alpha: 1.0)
+            hiCtx.setLineWidth(4.0)
+            hiCtx.stroke(CGRect(x: fx + 5, y: fy + 5, width: max(6, fw - 10), height: max(6, fh - 10)))
+            // Secondary crisp notch inside each block for dense SIFT/Vision keypoints.
+            hiCtx.setFillColor(red: 0.96, green: 0.94, blue: 0.90, alpha: 1.0)
+            hiCtx.fillEllipse(in: CGRect(x: fx + fw * 0.25, y: fy + fh * 0.25, width: max(8, fw * 0.3), height: max(8, fh * 0.2)))
+        }
+        guard let hiSceneCG = hiCtx.makeImage(),
+              let hiCrop0 = hiSceneCG.cropping(to: CGRect(x: 0, y: 0, width: hiFrameW, height: hiFrameH)),
+              let hiCrop1 = hiSceneCG.cropping(to: CGRect(x: 400, y: 0, width: hiFrameW, height: hiFrameH)),
+              let hiCrop2 = hiSceneCG.cropping(to: CGRect(x: 800, y: 0, width: hiFrameW, height: hiFrameH)) else {
+            throw CheckFailure(description: "Failed to slice 1800x1200 synthetic panorama frames")
+        }
+        let hiFrames: [String: CGImage] = ["hi0": hiCrop0, "hi1": hiCrop1, "hi2": hiCrop2]
+        let hiAssets = ["hi0", "hi1", "hi2"].map { id in
+            PhotoAsset(
+                id: id,
+                filename: "\(id).RAF",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).RAF")),
+                metadata: EXIFMetadata(focalLengthMM: 50, pixelWidth: hiFrameW, pixelHeight: hiFrameH, isRAW: true)
+            )
+        }
+        let fullResService = MetalPanoramaService(metalContext: metalCtx) { asset, _ in
+            hiFrames[asset.id]!
+        }
+        let fullResResult = try await fullResService.stitchPanorama(
+            PanoramaRequest(
+                groupID: "pg-fullres-2pass",
+                assets: hiAssets,
+                projection: .planar,
+                horizonAngleDegrees: 0.0,
+                autoCrop: true,
+                maxWorkingDimension: nil
+            )
+        ) { _, _ in }
+        try expect(
+            fullResResult.pixelHeight >= 1050 && fullResResult.pixelWidth >= hiFrameW + 650,
+            "Expected two-pass full-sensor 1800x1200 panorama to preserve native vertical height (>= 1050 px vs 1024 px proxy ~682 px), got \(fullResResult.pixelWidth)x\(fullResResult.pixelHeight)"
+        )
+
+        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight) + 12-frame tele \(teleRes.pixelWidth)x\(teleRes.pixelHeight) + 2-pass full-res \(fullResResult.pixelWidth)x\(fullResResult.pixelHeight)"
     }
 
     static func testSpeciesIDContracts() async throws -> String {

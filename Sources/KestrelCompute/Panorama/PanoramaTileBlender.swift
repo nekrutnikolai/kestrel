@@ -83,10 +83,12 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         self.linearToDisplayPipeline = try makePipeline("panoLinearToDisplayRGBA16")
     }
 
-    /// Warps and multi-band blends all source frames into a full-resolution 16-bit Display P3 output buffer.
+    /// Warps and multi-band blends all source frames into a full-resolution 16-bit Display P3 output buffer,
+    /// streaming full-sensor source frames on demand column-by-column (`tx` outer, `ty` inner) and immediately
+    /// evicting frames once tile columns pass their right canvas boundary.
     ///
     /// Args:
-    ///   images: Full-resolution decoded source `CGImage` frames (8-bit or 16-bit).
+    ///   frameLoader: Async loader returning the full-resolution source `CGImage` for frame `index`.
     ///   layout: Resolved panorama canvas layout with gains and vignette parameters populated.
     ///   seamMap: Global Graph-Cut optimal seam ownership map.
     ///   onTileProgress: Optional progress callback `[0, 1]` emitted after each completed tile.
@@ -97,7 +99,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
     /// Throws:
     ///   `CancellationError` or `PanoramaError.renderFailed`.
     func render(
-        images: [CGImage],
+        frameLoader: (Int) async throws -> CGImage,
         layout: PanoramaCanvasLayout,
         seamMap: PanoramaSeamMap,
         onTileProgress: (Double) -> Void = { _ in }
@@ -112,12 +114,13 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         // Upload global seam ownership map once to a shared `.r32Sint` texture.
         let seamTex = try uploadSeamTexture(seamMap)
 
-        // Lazily upload 16-bit source frames as needed, capping simultaneous uploaded textures to preserve RAM.
+        // Lazily decode & upload 16-bit full-sensor source frames on demand, capping simultaneous
+        // uploaded textures to the active column working set (3 on single-row sweeps) and evicting
+        // frames immediately once tile columns pass `maxX`.
         var uploadedFrames: [Int: MTLTexture] = [:]
-        let maxCachedSourceTextures = 6
         var uploadLRU: [Int] = []
 
-        func sourceTexture(for index: Int) throws -> MTLTexture {
+        func sourceTexture(for index: Int, minCapacity: Int) async throws -> MTLTexture {
             if let cached = uploadedFrames[index] {
                 if let pos = uploadLRU.firstIndex(of: index) {
                     uploadLRU.remove(at: pos)
@@ -125,11 +128,13 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                 uploadLRU.append(index)
                 return cached
             }
-            while uploadLRU.count >= maxCachedSourceTextures {
+            let capacity = max(3, minCapacity)
+            while uploadLRU.count >= capacity {
                 let oldest = uploadLRU.removeFirst()
                 uploadedFrames.removeValue(forKey: oldest)
             }
-            let tex = try uploadCGImageAsRGBA16Texture(images[index])
+            let cgImage = try await frameLoader(index)
+            let tex = try uploadCGImageAsRGBA16Texture(cgImage)
             uploadedFrames[index] = tex
             uploadLRU.append(index)
             return tex
@@ -143,36 +148,57 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         let totalTiles = tilesX * tilesY
         var completedTiles = 0
 
-        for ty in 0..<tilesY {
-            for tx in 0..<tilesX {
+        // Column-major traversal (`tx` outer, `ty` inner): keeps only the 2–3 frames intersecting
+        // the current horizontal column resident in Unified Memory across 12+ frame 40 MP sweeps.
+        for tx in 0..<tilesX {
+            let innerX0 = tx * innerTileSize
+            let innerW = min(innerTileSize, outW - innerX0)
+            let padX0 = max(0, innerX0 - tilePadding)
+            let padX1 = min(outW, innerX0 + innerW + tilePadding)
+            let padW = padX1 - padX0
+
+            let colMinX = Double(padX0)
+            let expired = uploadedFrames.keys.filter { idx in
+                idx < layout.frames.count && Double(layout.frames[idx].canvasBounds.maxX) < colMinX
+            }
+            if !expired.isEmpty {
+                for idx in expired {
+                    uploadedFrames.removeValue(forKey: idx)
+                    uploadLRU.removeAll { $0 == idx }
+                }
+            }
+
+            for ty in 0..<tilesY {
                 try Task.checkCancellation()
 
-                let innerX0 = tx * innerTileSize
                 let innerY0 = ty * innerTileSize
-                let innerW = min(innerTileSize, outW - innerX0)
                 let innerH = min(innerTileSize, outH - innerY0)
-
-                let padX0 = max(0, innerX0 - tilePadding)
                 let padY0 = max(0, innerY0 - tilePadding)
-                let padX1 = min(outW, innerX0 + innerW + tilePadding)
                 let padY1 = min(outH, innerY0 + innerH + tilePadding)
-                let padW = padX1 - padX0
                 let padH = padY1 - padY0
 
                 let paddedTileRect = CGRect(x: padX0, y: padY0, width: padW, height: padH)
                 let intersectingFrames = layout.frames.filter { $0.canvasBounds.intersects(paddedTileRect) }
 
                 if !intersectingFrames.isEmpty {
+                    var frameTextures: [(PanoramaFrameGeometry, MTLTexture)] = []
+                    frameTextures.reserveCapacity(intersectingFrames.count)
+                    for frame in intersectingFrames {
+                        frameTextures.append((
+                            frame,
+                            try await sourceTexture(for: frame.index, minCapacity: intersectingFrames.count)
+                        ))
+                    }
+
                     let tilePixels = try await renderSingleTile(
                         padX0: padX0,
                         padY0: padY0,
                         padW: padW,
                         padH: padH,
-                        intersectingFrames: intersectingFrames,
+                        frameTextures: frameTextures,
                         layout: layout,
                         seamMap: seamMap,
-                        seamTex: seamTex,
-                        sourceTextureProvider: sourceTexture
+                        seamTex: seamTex
                     )
 
                     // Copy unpadded inner region into final 16-bit output buffer and exact coverage mask.
@@ -207,6 +233,9 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             }
         }
 
+        uploadedFrames.removeAll()
+        uploadLRU.removeAll()
+
         return PanoramaRenderedOutput(
             rgba16: outputRGBA16,
             coverageMask: coverageMask,
@@ -220,11 +249,10 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         padY0: Int,
         padW: Int,
         padH: Int,
-        intersectingFrames: [PanoramaFrameGeometry],
+        frameTextures: [(PanoramaFrameGeometry, MTLTexture)],
         layout: PanoramaCanvasLayout,
         seamMap: PanoramaSeamMap,
-        seamTex: MTLTexture,
-        sourceTextureProvider: (Int) throws -> MTLTexture
+        seamTex: MTLTexture
     ) async throws -> [UInt16] {
         // 6-level Burt-Adelson Laplacian pyramid while keeping coarsest >= 8 px (2x wider smooth sky transitions).
         let minDim = min(padW, padH)
@@ -276,13 +304,6 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             throw PanoramaError.renderFailed("Unable to allocate shared 16-bit output tile texture.")
         }
 
-        // Pre-fetch 16-bit source textures for all frames intersecting this tile.
-        var frameTextures: [(PanoramaFrameGeometry, MTLTexture)] = []
-        frameTextures.reserveCapacity(intersectingFrames.count)
-        for frame in intersectingFrames {
-            frameTextures.append((frame, try sourceTextureProvider(frame.index)))
-        }
-
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
             throw PanoramaError.renderFailed("Unable to create Metal compute command buffer.")
@@ -307,12 +328,25 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         var pingPong = false // false: read A, write B; true: read B, write A
 
         for (frame, srcTex) in frameTextures {
-            let invMatrix: simd_double3x3 = (layout.resolvedProjection == .planar || layout.resolvedProjection == .auto)
-                ? frame.inverseHomography
-                : frame.rotationMatrix.transpose
+            let actualW = srcTex.width
+            let actualH = srcTex.height
+            let scaleX = Double(actualW) / Double(max(1, frame.sourceWidth))
+            let scaleY = Double(actualH) / Double(max(1, frame.sourceHeight))
 
-            let halfW = Double(frame.sourceWidth) * 0.5
-            let halfH = Double(frame.sourceHeight) * 0.5
+            let invMatrix: simd_double3x3
+            if layout.resolvedProjection == .planar || layout.resolvedProjection == .auto {
+                let toActual = simd_double3x3(
+                    SIMD3<Double>(scaleX, 0, 0),
+                    SIMD3<Double>(0, scaleY, 0),
+                    SIMD3<Double>(0, 0, 1)
+                )
+                invMatrix = toActual * frame.inverseHomography
+            } else {
+                invMatrix = frame.rotationMatrix.transpose
+            }
+
+            let halfW = Double(actualW) * 0.5
+            let halfH = Double(actualH) * 0.5
             let invHalfDiagSq = Float(1.0 / max(1.0, halfW * halfW + halfH * halfH))
 
             var warpU = PanoramaWarpUniforms(
@@ -322,8 +356,8 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                 gainAndScale: SIMD4<Float>(frame.linearGain.x, frame.linearGain.y, frame.linearGain.z, Float(frame.frameScale)),
                 projParams: SIMD4<Float>(
                     Float(layout.focalLengthPixels),
-                    Float(frame.sourceFocalLengthPixels),
-                    0,
+                    Float(frame.sourceFocalLengthPixels * scaleX),
+                    Float(frame.sourceFocalLengthPixels * scaleY),
                     0
                 ),
                 rollAndHorizon: SIMD4<Float>(0, cosH, sinH, 0),
@@ -334,7 +368,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                     Float(layout.unrotatedCenterY)
                 ),
                 vignetteParams: SIMD4<Float>(vignette.c1, vignette.c2, invHalfDiagSq, 0),
-                tileAndSrc: SIMD4<Int32>(Int32(padX0), Int32(padY0), Int32(frame.sourceWidth), Int32(frame.sourceHeight)),
+                tileAndSrc: SIMD4<Int32>(Int32(padX0), Int32(padY0), Int32(actualW), Int32(actualH)),
                 modeAndFlags: SIMD4<Int32>(projCode, Int32(padW), Int32(padH), 0)
             )
 
@@ -345,11 +379,14 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                 enc.setBytes(&warpU, length: MemoryLayout<PanoramaWarpUniforms>.stride, index: 0)
             }
 
-            // Build smooth bilinear level-0 seam weight from global seam ownership texture.
+            // Build smooth bilinear level-0 seam weight from global seam ownership texture,
+            // scaling dynamically against `layout` so Pass-1 seam maps stay 1:1 on upscaled canvases.
+            let canvasToSeamScaleX = Float(seamMap.width) / Float(max(1, layout.canvasWidth))
+            let canvasToSeamScaleY = Float(seamMap.height) / Float(max(1, layout.canvasHeight))
             var seamU = PanoramaSeamMaskUniforms(
                 tileOriginAndSize: SIMD4<Int32>(Int32(padX0), Int32(padY0), Int32(padW), Int32(padH)),
                 seamSizeAndFrame: SIMD4<Int32>(Int32(seamMap.width), Int32(seamMap.height), Int32(frame.index), 0),
-                canvasToSeamScale: SIMD4<Float>(seamMap.canvasToSeamScaleX, seamMap.canvasToSeamScaleY, 0, 0)
+                canvasToSeamScale: SIMD4<Float>(canvasToSeamScaleX, canvasToSeamScaleY, 0, 0)
             )
             encodeDispatch(encoder, pipeline: seamWeightPipeline, width: padW, height: padH) { enc in
                 enc.setTexture(frameGaussColor[0], index: 0)
@@ -523,14 +560,61 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
 
     /// Uploads a source `CGImage` (8-bit or 16-bit) into a `.rgba16Unorm` Display P3 Metal texture
     /// inside an `autoreleasepool` so 16-bit RAW highlights and sky gradients preserve full precision.
+    ///
+    /// Uses a zero-copy `MTLBuffer`-backed linear texture on Apple Silicon Unified Memory when
+    /// supported, cutting transient 40 MP frame upload RAM in half before falling back cleanly.
     private func uploadCGImageAsRGBA16Texture(_ cgImage: CGImage) throws -> MTLTexture {
         let w = cgImage.width
         let h = cgImage.height
         let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-        var rgba16 = [UInt16](repeating: 0, count: w * h * 4)
         let bitmapInfo = CGBitmapInfo(
             rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
         )
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Unorm,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+
+        // Zero-copy Apple Silicon path: rasterize directly into the shared MTLBuffer backing the texture.
+        let alignment = max(16, device.minimumLinearTextureAlignment(for: .rgba16Unorm))
+        let rawBytesPerRow = w * 8
+        let alignedBytesPerRow = ((rawBytesPerRow + alignment - 1) / alignment) * alignment
+        let totalBytes = alignedBytesPerRow * h
+        if totalBytes > 0,
+           totalBytes <= device.maxBufferLength,
+           let backingBuffer = device.makeBuffer(length: totalBytes, options: .storageModeShared),
+           let linearTex = backingBuffer.makeTexture(
+               descriptor: desc,
+               offset: 0,
+               bytesPerRow: alignedBytesPerRow
+           ) {
+            let drewDirectly: Bool = autoreleasepool {
+                guard let ctx = CGContext(
+                    data: backingBuffer.contents(),
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 16,
+                    bytesPerRow: alignedBytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo.rawValue
+                ) else {
+                    return false
+                }
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
+            }
+            if drewDirectly {
+                return linearTex
+            }
+        }
+
+        // Standard fallback: rasterize into packed [UInt16] and upload via `replace`.
+        var rgba16 = [UInt16](repeating: 0, count: w * h * 4)
         let ok: Bool = autoreleasepool {
             rgba16.withUnsafeMutableBytes { buf in
                 guard let base = buf.baseAddress,
@@ -553,14 +637,6 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             throw PanoramaError.renderFailed("Unable to rasterize 16-bit source frame for Metal upload.")
         }
 
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba16Unorm,
-            width: w,
-            height: h,
-            mipmapped: false
-        )
-        desc.usage = [.shaderRead]
-        desc.storageMode = .shared
         guard let tex = device.makeTexture(descriptor: desc) else {
             throw PanoramaError.renderFailed("Unable to allocate 16-bit Metal source texture (\(w) × \(h)).")
         }
@@ -585,10 +661,11 @@ internal enum CPUPanoramaTileBlender {
     private static let tilePadding: Int = 96
 
     /// Warps and multi-band blends all source frames on CPU with identical 16-bit projection,
-    /// Catmull-Rom bicubic sampling, radial vignette, smooth seam-weight, and 6-level pyramid math.
+    /// Catmull-Rom bicubic sampling, radial vignette, smooth seam-weight, and 6-level pyramid math,
+    /// streaming source frames column-by-column via `frameLoader`.
     ///
     /// Args:
-    ///   images: Full-resolution decoded source `CGImage` frames.
+    ///   frameLoader: Async loader returning the full-resolution source `CGImage` for frame `index`.
     ///   layout: Resolved panorama canvas layout with gains and vignette populated.
     ///   seamMap: Global Graph-Cut optimal seam ownership map.
     ///   onTileProgress: Optional progress callback `[0, 1]` emitted after each completed tile.
@@ -599,11 +676,11 @@ internal enum CPUPanoramaTileBlender {
     /// Throws:
     ///   `CancellationError` or `PanoramaError.renderFailed`.
     static func render(
-        images: [CGImage],
+        frameLoader: (Int) async throws -> CGImage,
         layout: PanoramaCanvasLayout,
         seamMap: PanoramaSeamMap,
         onTileProgress: (Double) -> Void = { _ in }
-    ) throws -> PanoramaRenderedOutput {
+    ) async throws -> PanoramaRenderedOutput {
         try Task.checkCancellation()
         let outW = layout.canvasWidth
         let outH = layout.canvasHeight
@@ -611,22 +688,23 @@ internal enum CPUPanoramaTileBlender {
             throw PanoramaError.invalidCanvasBounds(width: outW, height: outH)
         }
 
-        // Decode source linear images lazily with a small bounded cache to keep memory low.
+        // Stream source linear images column-by-column with a bounded cache and immediate left-edge eviction.
         var linearCache: [Int: PanoramaLinearImage] = [:]
         var lru: [Int] = []
-        let maxCached = 6
 
-        func linearFrame(_ idx: Int) throws -> PanoramaLinearImage {
+        func linearFrame(_ idx: Int, minCapacity: Int) async throws -> PanoramaLinearImage {
             if let existing = linearCache[idx] {
                 if let p = lru.firstIndex(of: idx) { lru.remove(at: p) }
                 lru.append(idx)
                 return existing
             }
-            while lru.count >= maxCached {
+            let capacity = max(3, minCapacity)
+            while lru.count >= capacity {
                 let oldest = lru.removeFirst()
                 linearCache.removeValue(forKey: oldest)
             }
-            guard let img = PanoramaLinearImage.from(cgImage: images[idx]) else {
+            let cgImage = try await frameLoader(idx)
+            guard let img = PanoramaLinearImage.from(cgImage: cgImage) else {
                 throw PanoramaError.renderFailed("CPU fallback failed to decode frame \(idx).")
             }
             linearCache[idx] = img
@@ -642,35 +720,52 @@ internal enum CPUPanoramaTileBlender {
         let totalTiles = tilesX * tilesY
         var doneTiles = 0
 
-        for ty in 0..<tilesY {
-            for tx in 0..<tilesX {
+        for tx in 0..<tilesX {
+            let innerX0 = tx * innerTileSize
+            let innerW = min(innerTileSize, outW - innerX0)
+            let padX0 = max(0, innerX0 - tilePadding)
+            let padX1 = min(outW, innerX0 + innerW + tilePadding)
+            let padW = padX1 - padX0
+
+            let colMinX = Double(padX0)
+            let expired = linearCache.keys.filter { idx in
+                idx < layout.frames.count && Double(layout.frames[idx].canvasBounds.maxX) < colMinX
+            }
+            for idx in expired {
+                linearCache.removeValue(forKey: idx)
+                lru.removeAll { $0 == idx }
+            }
+
+            for ty in 0..<tilesY {
                 try Task.checkCancellation()
 
-                let innerX0 = tx * innerTileSize
                 let innerY0 = ty * innerTileSize
-                let innerW = min(innerTileSize, outW - innerX0)
                 let innerH = min(innerTileSize, outH - innerY0)
-
-                let padX0 = max(0, innerX0 - tilePadding)
                 let padY0 = max(0, innerY0 - tilePadding)
-                let padX1 = min(outW, innerX0 + innerW + tilePadding)
                 let padY1 = min(outH, innerY0 + innerH + tilePadding)
-                let padW = padX1 - padX0
                 let padH = padY1 - padY0
 
                 let tileRect = CGRect(x: padX0, y: padY0, width: padW, height: padH)
                 let activeFrames = layout.frames.filter { $0.canvasBounds.intersects(tileRect) }
 
                 if !activeFrames.isEmpty {
+                    var loadedFrames: [(PanoramaFrameGeometry, PanoramaLinearImage)] = []
+                    loadedFrames.reserveCapacity(activeFrames.count)
+                    for frame in activeFrames {
+                        loadedFrames.append((
+                            frame,
+                            try await linearFrame(frame.index, minCapacity: activeFrames.count)
+                        ))
+                    }
+
                     let tileLinear = try blendSingleTileCPU(
                         padX0: padX0,
                         padY0: padY0,
                         padW: padW,
                         padH: padH,
-                        activeFrames: activeFrames,
+                        loadedFrames: loadedFrames,
                         layout: layout,
-                        seamMap: seamMap,
-                        linearFrameProvider: linearFrame
+                        seamMap: seamMap
                     )
 
                     let offsetX = innerX0 - padX0
@@ -697,6 +792,9 @@ internal enum CPUPanoramaTileBlender {
             }
         }
 
+        linearCache.removeAll()
+        lru.removeAll()
+
         return PanoramaRenderedOutput(
             rgba16: outputRGBA16,
             coverageMask: coverageMask,
@@ -710,10 +808,9 @@ internal enum CPUPanoramaTileBlender {
         padY0: Int,
         padW: Int,
         padH: Int,
-        activeFrames: [PanoramaFrameGeometry],
+        loadedFrames: [(PanoramaFrameGeometry, PanoramaLinearImage)],
         layout: PanoramaCanvasLayout,
-        seamMap: PanoramaSeamMap,
-        linearFrameProvider: (Int) throws -> PanoramaLinearImage
+        seamMap: PanoramaSeamMap
     ) throws -> PanoramaLinearImage {
         let minDim = min(padW, padH)
         var levels = 1
@@ -736,9 +833,10 @@ internal enum CPUPanoramaTileBlender {
         var accumWeight = levelSizes.map { [Float](repeating: 0, count: $0.0 * $0.1) }
         let vignette = layout.vignette
 
-        for frame in activeFrames {
+        for (frame, src) in loadedFrames {
             try Task.checkCancellation()
-            let src = try linearFrameProvider(frame.index)
+            let scaleX = Double(src.width) / Double(max(1, frame.sourceWidth))
+            let scaleY = Double(src.height) / Double(max(1, frame.sourceHeight))
             let gain = frame.linearGain
             let halfW = Double(frame.sourceWidth) * 0.5
             let halfH = Double(frame.sourceHeight) * 0.5
@@ -748,8 +846,8 @@ internal enum CPUPanoramaTileBlender {
             var gColor = [PanoramaLinearImage(width: padW, height: padH)]
             var gWeight = [[Float](repeating: 0, count: padW * padH)]
 
-            let seamScaleX = Double(seamMap.canvasToSeamScaleX)
-            let seamScaleY = Double(seamMap.canvasToSeamScaleY)
+            let seamScaleX = Double(seamMap.width) / Double(max(1, layout.canvasWidth))
+            let seamScaleY = Double(seamMap.height) / Double(max(1, layout.canvasHeight))
             let targetIdx = Int32(frame.index)
 
             for y in 0..<padH {
@@ -765,7 +863,7 @@ internal enum CPUPanoramaTileBlender {
                     guard let srcPt = PanoramaProjectionSolver.inverseProjectToSource(
                         canvasX: canvasX, canvasY: canvasY, frame: frame, layout: layout
                     ) else { continue }
-                    let s = src.sampleCatmullRom(x: srcPt.x - 0.5, y: srcPt.y - 0.5)
+                    let s = src.sampleCatmullRom(x: srcPt.x * scaleX - 0.5, y: srcPt.y * scaleY - 0.5)
                     guard s.w > 0.5 else { continue }
 
                     let rdx = srcPt.x - halfW
