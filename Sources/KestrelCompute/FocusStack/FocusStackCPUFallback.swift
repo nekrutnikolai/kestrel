@@ -1,16 +1,17 @@
 import Accelerate
 import CoreGraphics
 import Foundation
+import KestrelCore
 import simd
 
-/// Streaming CPU/Accelerate multi-scale Laplacian pyramid focus-fusion fallback engine.
+/// Streaming CPU/Accelerate multi-scale linear-light Laplacian pyramid focus-fusion fallback engine.
 ///
-/// Mirrors the exact mathematical formulation of `FocusStackShaders` (warping with feathered border
-/// masks, symmetric 4-tap Gaussian downsampling, level-0 Modified-Laplacian + Tenengrad focus energy
-/// with max-preserving fine-to-coarse propagation, separable 9-tap spatial smoothing, peak-forgetting
-/// and bokeh-gated online weighted pyramid accumulation, and pyramid collapse) so headless CI
-/// environments without a Metal GPU produce identical focus-stacked masters and color-coded
-/// Source Coverage Maps.
+/// Mirrors the exact mathematical formulation of `FocusStackShaders` (linear-light warping with
+/// per-channel RGB gain and feathered border masks, symmetric 4-tap Gaussian downsampling,
+/// perceptual-luma Modified-Laplacian + Tenengrad focus energy with MAD noise-floor bokeh gate,
+/// edge-stopping bilateral spatial energy smoothing, order-symmetric running-max power + smoothstep
+/// accumulation for both `.natural` and `.detailed` modes, linear pyramid collapse, and sRGB
+/// finalization) so headless CI environments without a Metal GPU produce matching results.
 internal final class FocusStackCPUAccumulator {
     struct LevelSpec {
         let width: Int
@@ -19,10 +20,12 @@ internal final class FocusStackCPUAccumulator {
 
     let width: Int
     let height: Int
+    let mode: FocusStackMode
+    let noiseFloor: Float
     let levels: [LevelSpec]
 
     // Running online weighted-mean pyramid accumulators (allocated once; O(1) w.r.t. slice count).
-    private var accumBand: [[Float]]     // RGBA float per level (RGB holds fused band/base)
+    private var accumBand: [[Float]]     // RGBA float per level (linear RGB holds fused band/base)
     private var accumWeight: [[Float]]   // R float per level
     private var bestEnergy: [[Float]]    // Per-level running peak smoothed focus energy
     private var winnerIndex: [UInt16]    // Level 0 winning slice index for Coverage Map
@@ -32,9 +35,16 @@ internal final class FocusStackCPUAccumulator {
     private var sliceEnergy: [[Float]]
     private var scratchEnergyB: [Float]
 
-    init(width: Int, height: Int) {
+    init(
+        width: Int,
+        height: Int,
+        mode: FocusStackMode = .detailed,
+        noiseFloor: Float = 0.0015
+    ) {
         self.width = width
         self.height = height
+        self.mode = mode
+        self.noiseFloor = noiseFloor
 
         var specs: [LevelSpec] = []
         var w = width
@@ -56,15 +66,16 @@ internal final class FocusStackCPUAccumulator {
         self.scratchEnergyB = [Float](repeating: 0, count: width * height)
     }
 
-    /// Streams a single aligned slice into the running pyramid accumulators.
+    /// Streams a single aligned slice into the running linear-light pyramid accumulators.
     func accumulateSlice(
         rgba: [Float],
         srcWidth: Int,
         srcHeight: Int,
         sliceIndex: Int,
+        isAnchorSlice: Bool = false,
         transform: FocusStackAlignmentTransform
     ) {
-        // 1. Warp into sliceGaussian[0] with feathered valid mask in alpha channel.
+        // 1. Convert Display P3 sRGB input to linear light and warp into sliceGaussian[0].
         warpSlice(
             src: rgba,
             srcWidth: srcWidth,
@@ -73,7 +84,7 @@ internal final class FocusStackCPUAccumulator {
             dst: &sliceGaussian[0]
         )
 
-        // 2. Build Gaussian pyramid for this slice.
+        // 2. Build linear-light Gaussian pyramid for this slice.
         for l in 0..<(levels.count - 1) {
             downsample(
                 src: sliceGaussian[l],
@@ -83,14 +94,21 @@ internal final class FocusStackCPUAccumulator {
             )
         }
 
-        // 3. Build fine-focus guided energy pyramid, smooth spatially, and online-accumulate.
+        // 3. Build edge-stopped focus energy pyramid and online-accumulate symmetrically per level.
         let totalLevels = levels.count
+        let isNatural = (mode == .natural)
+        let effectiveNoiseFloor: Float = isNatural ? (noiseFloor * 1.6) : noiseFloor
+        let baseInvTwoSigmaSq: Float = 1.0 / (2.0 * 0.08 * 0.08)
+        let naturalFineInvTwoSigmaSq: Float = 1.0 / (2.0 * 0.06 * 0.06)
+
         for l in 0..<totalLevels {
             let spec = levels[l]
             let isBase = (l == totalLevels - 1)
             let power: Float
             let epsilon: Float = 1e-6
-            if totalLevels == 1 {
+            if isNatural {
+                power = 8.0
+            } else if totalLevels == 1 {
                 power = 4.25
             } else if isBase {
                 power = 3.5
@@ -105,6 +123,7 @@ internal final class FocusStackCPUAccumulator {
                     currSpec: spec,
                     coarse: isBase ? nil : sliceGaussian[1],
                     coarseSpec: isBase ? nil : levels[1],
+                    noiseFloor: effectiveNoiseFloor,
                     outEnergy: &sliceEnergy[0]
                 )
             } else {
@@ -114,31 +133,63 @@ internal final class FocusStackCPUAccumulator {
                     srcSpec: levels[l - 1],
                     currLevel: sliceGaussian[l],
                     dstSpec: spec,
+                    naturalMode: isNatural,
                     dstEnergy: &sliceEnergy[l]
                 )
             }
 
-            blurEnergyH(src: sliceEnergy[l], spec: spec, dst: &scratchEnergyB)
-            blurEnergyV(src: scratchEnergyB, spec: spec, dst: &sliceEnergy[l])
+            if l == 0 {
+                let invTwoSigmaSq = isNatural ? naturalFineInvTwoSigmaSq : baseInvTwoSigmaSq
+                blurEnergyH(
+                    src: sliceEnergy[0],
+                    guide: sliceGaussian[0],
+                    spec: spec,
+                    invTwoSigmaSq: invTwoSigmaSq,
+                    dst: &scratchEnergyB
+                )
+                blurEnergyV(
+                    src: scratchEnergyB,
+                    guide: sliceGaussian[0],
+                    spec: spec,
+                    invTwoSigmaSq: invTwoSigmaSq,
+                    dst: &sliceEnergy[0]
+                )
+                if isNatural {
+                    blurEnergyH(
+                        src: sliceEnergy[0],
+                        guide: sliceGaussian[0],
+                        spec: spec,
+                        invTwoSigmaSq: invTwoSigmaSq,
+                        dst: &scratchEnergyB
+                    )
+                    blurEnergyV(
+                        src: scratchEnergyB,
+                        guide: sliceGaussian[0],
+                        spec: spec,
+                        invTwoSigmaSq: invTwoSigmaSq,
+                        dst: &sliceEnergy[0]
+                    )
+                }
+            }
 
             accumulateLevel(
                 levelIndex: l,
                 sliceIndex: UInt16(clamping: sliceIndex),
                 isBase: isBase,
+                isNatural: isNatural,
+                isAnchorSlice: isAnchorSlice,
                 weightPower: power,
                 energyEpsilon: epsilon
             )
         }
     }
 
-    /// Collapses the fused Laplacian pyramid and renders both the fused `CGImage` and
-    /// color-coded Source Coverage Map `CGImage`.
+    /// Collapses the fused linear-light Laplacian pyramid, encodes to Display P3 sRGB,
+    /// and renders both the fused `CGImage` and color-coded Source Coverage Map `CGImage`.
     func finalize(colorSpace: CGColorSpace, sliceCount: Int) -> (fused: CGImage, coverageMap: CGImage)? {
         let totalLevels = levels.count
-        // Copy coarsest fused base into sliceGaussian[totalLevels - 1]
         sliceGaussian[totalLevels - 1] = accumBand[totalLevels - 1]
 
-        // Collapse from coarsest to level 0
         if totalLevels > 1 {
             for l in stride(from: totalLevels - 2, through: 0, by: -1) {
                 let spec = levels[l]
@@ -165,9 +216,23 @@ internal final class FocusStackCPUAccumulator {
             }
         }
 
-        let fusedRGBA = sliceGaussian[0]
+        // Convert linear fused image back to Display P3 sRGB transfer for 16-bit output & coverage shading.
+        let linearFused = sliceGaussian[0]
+        let pixelCount = width * height
+        var srgbFused = [Float](repeating: 1.0, count: pixelCount * 4)
+        for i in 0..<pixelCount {
+            let off = i * 4
+            let r = linearFused[off].isFinite ? Self.linearToSRGB(linearFused[off]) : 0
+            let g = linearFused[off + 1].isFinite ? Self.linearToSRGB(linearFused[off + 1]) : 0
+            let b = linearFused[off + 2].isFinite ? Self.linearToSRGB(linearFused[off + 2]) : 0
+            srgbFused[off] = r
+            srgbFused[off + 1] = g
+            srgbFused[off + 2] = b
+            srgbFused[off + 3] = 1.0
+        }
+
         guard let fusedCG = Self.make16BitCGImage(
-            rgbaFloat: fusedRGBA,
+            rgbaFloat: srgbFused,
             width: width,
             height: height,
             colorSpace: colorSpace
@@ -177,7 +242,7 @@ internal final class FocusStackCPUAccumulator {
 
         guard let mapCG = Self.makeCoverageMapCGImage(
             winnerIndex: winnerIndex,
-            fusedRGBA: fusedRGBA,
+            fusedRGBA: srgbFused,
             width: width,
             height: height,
             sliceCount: sliceCount,
@@ -191,6 +256,24 @@ internal final class FocusStackCPUAccumulator {
 
     // MARK: - Kernels (CPU Mirror)
 
+    @inline(__always)
+    private static func srgbToLinear(_ c: Float) -> Float {
+        let x = max(0, c)
+        return (x <= 0.04045) ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4)
+    }
+
+    @inline(__always)
+    private static func linearToSRGB(_ c: Float) -> Float {
+        let x = max(0, min(1, c))
+        return (x <= 0.0031308) ? (12.92 * x) : (1.055 * pow(x, 1.0 / 2.4) - 0.055)
+    }
+
+    @inline(__always)
+    private static func perceptualLuma(r: Float, g: Float, b: Float) -> Float {
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return sqrt(max(0, y))
+    }
+
     private func warpSlice(
         src: [Float],
         srcWidth: Int,
@@ -198,14 +281,14 @@ internal final class FocusStackCPUAccumulator {
         transform: FocusStackAlignmentTransform,
         dst: inout [Float]
     ) {
-        let gain = transform.exposureGain
+        let gain = transform.rgbGain
         if transform.isIdentity && srcWidth == width && srcHeight == height {
             let count = width * height
             for i in 0..<count {
                 let off = i * 4
-                dst[off]     = max(0, src[off] * gain)
-                dst[off + 1] = max(0, src[off + 1] * gain)
-                dst[off + 2] = max(0, src[off + 2] * gain)
+                dst[off]     = max(0, Self.srgbToLinear(src[off]) * gain.x)
+                dst[off + 1] = max(0, Self.srgbToLinear(src[off + 1]) * gain.y)
+                dst[off + 2] = max(0, Self.srgbToLinear(src[off + 2]) * gain.z)
                 dst[off + 3] = 1.0
             }
             return
@@ -226,7 +309,7 @@ internal final class FocusStackCPUAccumulator {
 
                 let edgeDist = min(min(sx, maxSrcX - sx), min(sy, maxSrcY - sy))
                 let valid = smoothstep(-0.5, 8.0, edgeDist)
-                let rgb = sampleRGBBilinear(src, width: srcWidth, height: srcHeight, x: sx, y: sy) * gain
+                let rgb = sampleRGBLinearBilinear(src, width: srcWidth, height: srcHeight, x: sx, y: sy) * gain
 
                 let dstIdx = (rowOff + x) * 4
                 dst[dstIdx]     = max(0, rgb.x)
@@ -290,6 +373,7 @@ internal final class FocusStackCPUAccumulator {
         currSpec: LevelSpec,
         coarse: [Float]?,
         coarseSpec: LevelSpec?,
+        noiseFloor: Float,
         outEnergy: inout [Float]
     ) {
         let w = currSpec.width
@@ -298,11 +382,11 @@ internal final class FocusStackCPUAccumulator {
         let maxY = h - 1
 
         @inline(__always)
-        func lumaAt(_ x: Int, _ y: Int) -> Float {
+        func pLumaAt(_ x: Int, _ y: Int) -> Float {
             let cx = max(0, min(maxX, x))
             let cy = max(0, min(maxY, y))
             let idx = (cy * w + cx) * 4
-            return 0.2126 * curr[idx] + 0.7152 * curr[idx + 1] + 0.0722 * curr[idx + 2]
+            return Self.perceptualLuma(r: curr[idx], g: curr[idx + 1], b: curr[idx + 2])
         }
 
         for y in 0..<h {
@@ -315,15 +399,15 @@ internal final class FocusStackCPUAccumulator {
                     continue
                 }
 
-                let c = 0.2126 * curr[pxIdx] + 0.7152 * curr[pxIdx + 1] + 0.0722 * curr[pxIdx + 2]
-                let l = lumaAt(x - 1, y)
-                let r = lumaAt(x + 1, y)
-                let t = lumaAt(x, y - 1)
-                let b = lumaAt(x, y + 1)
-                let tl = lumaAt(x - 1, y - 1)
-                let tr = lumaAt(x + 1, y - 1)
-                let bl = lumaAt(x - 1, y + 1)
-                let br = lumaAt(x + 1, y + 1)
+                let c = Self.perceptualLuma(r: curr[pxIdx], g: curr[pxIdx + 1], b: curr[pxIdx + 2])
+                let l = pLumaAt(x - 1, y)
+                let r = pLumaAt(x + 1, y)
+                let t = pLumaAt(x, y - 1)
+                let b = pLumaAt(x, y + 1)
+                let tl = pLumaAt(x - 1, y - 1)
+                let tr = pLumaAt(x + 1, y - 1)
+                let bl = pLumaAt(x - 1, y + 1)
+                let br = pLumaAt(x + 1, y + 1)
 
                 let mlCard = abs(2 * c - l - r) + abs(2 * c - t - b)
                 let mlDiag = 0.5 * (abs(2 * c - tl - br) + abs(2 * c - tr - bl))
@@ -337,13 +421,14 @@ internal final class FocusStackCPUAccumulator {
                     let cx = (Float(x) + 0.5) * (Float(coarseSpec.width) / Float(w)) - 0.5
                     let cy = (Float(y) + 0.5) * (Float(coarseSpec.height) / Float(h)) - 0.5
                     let expRGB = sampleRGBBilinear(coarse, width: coarseSpec.width, height: coarseSpec.height, x: cx, y: cy)
-                    let dr = curr[pxIdx] - expRGB.x
-                    let dg = curr[pxIdx + 1] - expRGB.y
-                    let db = curr[pxIdx + 2] - expRGB.z
+                    let dr = sqrt(max(0, curr[pxIdx])) - sqrt(max(0, expRGB.x))
+                    let dg = sqrt(max(0, curr[pxIdx + 1])) - sqrt(max(0, expRGB.y))
+                    let db = sqrt(max(0, curr[pxIdx + 2])) - sqrt(max(0, expRGB.z))
                     bandMag = sqrt(dr * dr + dg * dg + db * db)
                 }
 
-                outEnergy[rowOff + x] = max(0, (0.50 * (mlCard + mlDiag) + 0.35 * tenengrad + 0.55 * bandMag) * valid)
+                let rawEnergy = 0.50 * (mlCard + mlDiag) + 0.35 * tenengrad + 0.55 * bandMag
+                outEnergy[rowOff + x] = max(0, rawEnergy - noiseFloor) * valid
             }
         }
     }
@@ -353,6 +438,7 @@ internal final class FocusStackCPUAccumulator {
         srcSpec: LevelSpec,
         currLevel: [Float],
         dstSpec: LevelSpec,
+        naturalMode: Bool,
         dstEnergy: inout [Float]
     ) {
         let weights: [Float] = [0.125, 0.375, 0.375, 0.125]
@@ -393,12 +479,19 @@ internal final class FocusStackCPUAccumulator {
                     avgE += rowAvg * wy
                 }
 
-                dstEnergy[dstRowOff + x] = max(0, (0.55 * maxE + 0.45 * avgE) * valid)
+                let combined = naturalMode ? avgE : (0.35 * maxE + 0.65 * avgE)
+                dstEnergy[dstRowOff + x] = max(0, combined * valid)
             }
         }
     }
 
-    private func blurEnergyH(src: [Float], spec: LevelSpec, dst: inout [Float]) {
+    private func blurEnergyH(
+        src: [Float],
+        guide: [Float],
+        spec: LevelSpec,
+        invTwoSigmaSq: Float,
+        dst: inout [Float]
+    ) {
         let k: [Float] = [
             0.028532, 0.067234, 0.124009, 0.179044, 0.202360,
             0.179044, 0.124009, 0.067234, 0.028532
@@ -410,17 +503,31 @@ internal final class FocusStackCPUAccumulator {
         for y in 0..<h {
             let rowOff = y * w
             for x in 0..<w {
+                let cOff = (rowOff + x) * 4
+                let centerL = Self.perceptualLuma(r: guide[cOff], g: guide[cOff + 1], b: guide[cOff + 2])
                 var sum: Float = 0
+                var wSum: Float = 0
                 for i in -4...4 {
                     let sx = max(0, min(maxX, x + i))
-                    sum += src[rowOff + sx] * k[i + 4]
+                    let sOff = (rowOff + sx) * 4
+                    let sampleL = Self.perceptualLuma(r: guide[sOff], g: guide[sOff + 1], b: guide[sOff + 2])
+                    let dl = sampleL - centerL
+                    let weight = k[i + 4] * exp(-(dl * dl) * invTwoSigmaSq)
+                    sum += src[rowOff + sx] * weight
+                    wSum += weight
                 }
-                dst[rowOff + x] = sum
+                dst[rowOff + x] = (wSum > 1e-6) ? (sum / wSum) : 0
             }
         }
     }
 
-    private func blurEnergyV(src: [Float], spec: LevelSpec, dst: inout [Float]) {
+    private func blurEnergyV(
+        src: [Float],
+        guide: [Float],
+        spec: LevelSpec,
+        invTwoSigmaSq: Float,
+        dst: inout [Float]
+    ) {
         let k: [Float] = [
             0.028532, 0.067234, 0.124009, 0.179044, 0.202360,
             0.179044, 0.124009, 0.067234, 0.028532
@@ -432,12 +539,21 @@ internal final class FocusStackCPUAccumulator {
         for y in 0..<h {
             let rowOff = y * w
             for x in 0..<w {
+                let cOff = (rowOff + x) * 4
+                let centerL = Self.perceptualLuma(r: guide[cOff], g: guide[cOff + 1], b: guide[cOff + 2])
                 var sum: Float = 0
+                var wSum: Float = 0
                 for i in -4...4 {
                     let sy = max(0, min(maxY, y + i))
-                    sum += src[sy * w + x] * k[i + 4]
+                    let sIdx = sy * w + x
+                    let sOff = sIdx * 4
+                    let sampleL = Self.perceptualLuma(r: guide[sOff], g: guide[sOff + 1], b: guide[sOff + 2])
+                    let dl = sampleL - centerL
+                    let weight = k[i + 4] * exp(-(dl * dl) * invTwoSigmaSq)
+                    sum += src[sIdx] * weight
+                    wSum += weight
                 }
-                dst[rowOff + x] = sum
+                dst[rowOff + x] = (wSum > 1e-6) ? (sum / wSum) : 0
             }
         }
     }
@@ -446,6 +562,8 @@ internal final class FocusStackCPUAccumulator {
         levelIndex l: Int,
         sliceIndex: UInt16,
         isBase: Bool,
+        isNatural: Bool,
+        isAnchorSlice: Bool,
         weightPower: Float,
         energyEpsilon: Float
     ) {
@@ -479,11 +597,10 @@ internal final class FocusStackCPUAccumulator {
 
                 let flatIdx = rowOff + x
                 let e = max(0, smoothed[flatIdx])
+                let eEff = e + energyEpsilon
                 let best = bestEnergy[l][flatIdx]
                 var oldW = accumWeight[l][flatIdx]
-                // Scale (e + epsilon) by 1000.0 to match FocusStackShaders Float32 dynamic range;
-                // the constant factor cancels identically in the weighted average.
-                var weight = valid * pow((e + energyEpsilon) * 1000.0, weightPower)
+                var weight: Float = 0
 
                 if best < 0 {
                     bestEnergy[l][flatIdx] = (valid > 0.5) ? e : (e * valid)
@@ -491,19 +608,22 @@ internal final class FocusStackCPUAccumulator {
                         winnerIndex[flatIdx] = sliceIndex
                     }
                     oldW = 0
+                    weight = valid
                 } else if e > best && valid > 0.5 {
-                    let ratio = max(0, min(1, (best + energyEpsilon) / (e + energyEpsilon)))
-                    let r2 = ratio * ratio
-                    let decay = r2 * r2 * r2
+                    let invRel = max(0, min(1, (best + energyEpsilon) / eEff))
+                    let decay = pow(invRel, weightPower) * smoothstep(0.18, 0.42, invRel)
                     oldW *= decay
                     bestEnergy[l][flatIdx] = e
                     if updateWinner {
                         winnerIndex[flatIdx] = sliceIndex
                     }
+                    weight = valid
                 } else {
-                    let ratio = max(0, min(1, (e + energyEpsilon) / (best + energyEpsilon)))
-                    let gate = smoothstep(0.22, 0.50, ratio)
-                    weight *= gate
+                    let rel = max(0, min(1, eEff / (best + energyEpsilon)))
+                    weight = valid * pow(rel, weightPower) * smoothstep(0.18, 0.42, rel)
+                    if isNatural && !isAnchorSlice && best <= 1e-7 && e <= 1e-7 && oldW > 0.5 {
+                        weight *= 0.002
+                    }
                 }
 
                 if weight <= 1e-20 && oldW > 0 {
@@ -554,12 +674,37 @@ internal final class FocusStackCPUAccumulator {
         return top + fy * (bot - top)
     }
 
+    private func sampleRGBLinearBilinear(_ buf: [Float], width: Int, height: Int, x: Float, y: Float) -> SIMD3<Float> {
+        let cx = max(0, min(Float(width - 1), x))
+        let cy = max(0, min(Float(height - 1), y))
+        let x0 = Int(cx)
+        let y0 = Int(cy)
+        let x1 = min(width - 1, x0 + 1)
+        let y1 = min(height - 1, y0 + 1)
+        let fx = cx - Float(x0)
+        let fy = cy - Float(y0)
+
+        let i00 = (y0 * width + x0) * 4
+        let i10 = (y0 * width + x1) * 4
+        let i01 = (y1 * width + x0) * 4
+        let i11 = (y1 * width + x1) * 4
+
+        let c00 = SIMD3<Float>(Self.srgbToLinear(buf[i00]), Self.srgbToLinear(buf[i00 + 1]), Self.srgbToLinear(buf[i00 + 2]))
+        let c10 = SIMD3<Float>(Self.srgbToLinear(buf[i10]), Self.srgbToLinear(buf[i10 + 1]), Self.srgbToLinear(buf[i10 + 2]))
+        let c01 = SIMD3<Float>(Self.srgbToLinear(buf[i01]), Self.srgbToLinear(buf[i01 + 1]), Self.srgbToLinear(buf[i01 + 2]))
+        let c11 = SIMD3<Float>(Self.srgbToLinear(buf[i11]), Self.srgbToLinear(buf[i11 + 1]), Self.srgbToLinear(buf[i11 + 2]))
+
+        let top = c00 + fx * (c10 - c00)
+        let bot = c01 + fx * (c11 - c01)
+        return top + fy * (bot - top)
+    }
+
     private func smoothstep(_ edge0: Float, _ edge1: Float, _ x: Float) -> Float {
         let t = max(0, min(1, (x - edge0) / (edge1 - edge0)))
         return t * t * (3 - 2 * t)
     }
 
-    /// Converts a `CGImage` into a Display P3 linear-range `[0, 1]` RGBA Float32 buffer.
+    /// Converts a `CGImage` into a Display P3 `[0, 1]` RGBA Float32 buffer.
     static func extractRGBAFloat(from image: CGImage, colorSpace: CGColorSpace) -> [Float]? {
         let w = image.width
         let h = image.height

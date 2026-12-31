@@ -129,6 +129,7 @@ public struct PersistedOpticalEXIF: Hashable, Codable, Sendable {
     public var cameraModel: String?
     public var lensModel: String?
     public var focalLengthMM: Double?
+    public var focalLength35mmEquivalent: Double?
     public var apertureFNumber: Double?
     public var shutterSpeedSeconds: Double?
     public var iso: Int?
@@ -141,12 +142,14 @@ public struct PersistedOpticalEXIF: Hashable, Codable, Sendable {
         focalLengthMM: Double? = nil,
         apertureFNumber: Double? = nil,
         shutterSpeedSeconds: Double? = nil,
-        iso: Int? = nil
+        iso: Int? = nil,
+        focalLength35mmEquivalent: Double? = nil
     ) {
         self.cameraMake = cameraMake
         self.cameraModel = cameraModel
         self.lensModel = lensModel
         self.focalLengthMM = focalLengthMM
+        self.focalLength35mmEquivalent = focalLength35mmEquivalent
         self.apertureFNumber = apertureFNumber
         self.shutterSpeedSeconds = shutterSpeedSeconds
         self.iso = iso
@@ -158,6 +161,7 @@ public struct PersistedOpticalEXIF: Hashable, Codable, Sendable {
         self.cameraModel = metadata.cameraModel
         self.lensModel = metadata.lensModel
         self.focalLengthMM = metadata.focalLengthMM
+        self.focalLength35mmEquivalent = metadata.focalLength35mmEquivalent
         self.apertureFNumber = metadata.apertureFNumber
         self.shutterSpeedSeconds = metadata.shutterSpeedSeconds
         self.iso = metadata.iso
@@ -169,6 +173,7 @@ public struct PersistedOpticalEXIF: Hashable, Codable, Sendable {
             || cameraModel != nil
             || lensModel != nil
             || focalLengthMM != nil
+            || focalLength35mmEquivalent != nil
             || apertureFNumber != nil
             || shutterSpeedSeconds != nil
             || iso != nil
@@ -181,6 +186,9 @@ public struct PersistedOpticalEXIF: Hashable, Codable, Sendable {
         if let cameraModel, !cameraModel.isEmpty { copy.cameraModel = cameraModel }
         if let lensModel, !lensModel.isEmpty { copy.lensModel = lensModel }
         if let focalLengthMM, focalLengthMM > 0 { copy.focalLengthMM = focalLengthMM }
+        if let focalLength35mmEquivalent, focalLength35mmEquivalent > 0 {
+            copy.focalLength35mmEquivalent = focalLength35mmEquivalent
+        }
         if let apertureFNumber, apertureFNumber > 0 { copy.apertureFNumber = apertureFNumber }
         if let shutterSpeedSeconds, shutterSpeedSeconds > 0 { copy.shutterSpeedSeconds = shutterSpeedSeconds }
         if let iso, iso > 0 { copy.iso = iso }
@@ -195,6 +203,7 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
     public var cameraModel: String?
     public var lensModel: String?
     public var focalLengthMM: Double?
+    public var focalLength35mmEquivalent: Double?
     public var apertureFNumber: Double?
     public var shutterSpeedSeconds: Double?
     public var iso: Int?
@@ -236,13 +245,15 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
         latitude: Double? = nil,
         longitude: Double? = nil,
         gpsTimestamp: Date? = nil,
-        isRAW: Bool = false
+        isRAW: Bool = false,
+        focalLength35mmEquivalent: Double? = nil
     ) {
         self.captureDate = captureDate
         self.cameraMake = cameraMake
         self.cameraModel = cameraModel
         self.lensModel = lensModel
         self.focalLengthMM = focalLengthMM
+        self.focalLength35mmEquivalent = focalLength35mmEquivalent
         self.apertureFNumber = apertureFNumber
         self.shutterSpeedSeconds = shutterSpeedSeconds
         self.iso = iso
@@ -252,6 +263,54 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
         self.longitude = longitude
         self.gpsTimestamp = gpsTimestamp
         self.isRAW = isRAW
+    }
+
+    /// Full-frame 35mm-equivalent focal length in millimeters, preferring EXIF `FocalLenIn35mmFilm`
+    /// and falling back to sensor crop-factor inference from `cameraMake` / `cameraModel` + `focalLengthMM`.
+    public var resolved35mmFocalLengthMM: Double? {
+        if let eq = focalLength35mmEquivalent, eq > 1.0 {
+            return eq
+        }
+        guard let physical = focalLengthMM, physical > 0.5 else { return nil }
+        return physical * inferredSensorCropFactor
+    }
+
+    /// Inferred 35mm horizontal/diagonal sensor crop multiplier (`1.0` full-frame, `1.5` APS-C, `1.6` Canon APS-C, `2.0` MFT, `0.79` Medium Format).
+    public var inferredSensorCropFactor: Double {
+        let make = (cameraMake ?? "").uppercased()
+        let model = (cameraModel ?? "").uppercased()
+        if make.contains("FUJI") {
+            if model.contains("GFX") { return 0.79 }
+            if model.contains("X-") || model.contains("X100") || model.contains("XT") || model.contains("XH") || model.contains("XS") || model.contains("XE") || model.contains("XM") {
+                return 1.52
+            }
+        }
+        if make.contains("CANON") || model.contains("EOS") {
+            if model.contains("7D") || model.contains("90D") || model.contains("80D") || model.contains("70D")
+                || model.contains("60D") || model.contains("R7") || model.contains("R10") || model.contains("R50")
+                || model.contains("R100") || model.contains("REBEL") || model.contains("M50") || model.contains("M6") {
+                return 1.60
+            }
+        }
+        if make.contains("SONY") || model.contains("ILCE") {
+            if model.contains("ILCE-6") || model.contains("A6") || model.contains("ZV-E10") || model.contains("FX30") {
+                return 1.53
+            }
+        }
+        if make.contains("NIKON") {
+            if model.contains("D500") || model.contains("D7500") || model.contains("D7200") || model.contains("D7100")
+                || (model.contains("D5") && model.count >= 5) || (model.contains("D3") && model.count >= 5)
+                || model.contains("Z50") || model.contains("ZFC") || model.contains("Z30") {
+                return 1.52
+            }
+        }
+        if make.contains("OLYMPUS") || make.contains("OM DIGITAL") || model.contains("OM-1") || model.contains("OM-5") || model.contains("E-M1") {
+            return 2.0
+        }
+        if make.contains("PANASONIC") && (model.contains("DC-G") || model.contains("DMC-G")) {
+            return 2.0
+        }
+        return 1.0
     }
 
     /// Human-readable shutter speed string (e.g., `"1/2000s"` or `"1.5s"`).

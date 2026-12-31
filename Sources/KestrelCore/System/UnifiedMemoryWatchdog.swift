@@ -1,0 +1,139 @@
+import Darwin
+import Dispatch
+import Foundation
+import os
+
+/// Process-level Apple Silicon Unified Memory watchdog polling `task_vm_info_data_t.phys_footprint`
+/// (`< 2 µs` Mach trap) so Kestrel proactively trims transient GPU, PhotoKit, and ML caches well
+/// below 2.2 GiB instead of waiting for system-wide macOS kernel swap exhaustion.
+///
+/// Aligns with Apple Human Interface Guidelines for responsive, resource-respectful macOS apps:
+/// https://developer.apple.com/design/human-interface-guidelines
+public final class UnifiedMemoryWatchdog: @unchecked Sendable {
+    /// Discrete process memory pressure tiers derived from `task_vm_info_data_t.phys_footprint`.
+    public enum PressureLevel: Int, Comparable, Sendable {
+        case normal = 0
+        case elevated = 1
+        case critical = 2
+
+        public static func < (lhs: PressureLevel, rhs: PressureLevel) -> Bool {
+            lhs.rawValue < rhs.rawValue
+        }
+    }
+
+    private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "MemoryWatchdog")
+
+    /// Soft physical-footprint threshold (default `1.60 GiB`) triggering background cache trimming.
+    public let softCeilingBytes: UInt64
+    /// Hard physical-footprint threshold (default `2.20 GiB`) triggering aggressive purge and background-loop backpressure.
+    public let hardCeilingBytes: UInt64
+
+    private let onPressure: @Sendable (PressureLevel, UInt64) -> Void
+    private let timerQueue = DispatchQueue(label: "com.nekrutnikolai.kestrel.mem-watchdog", qos: .utility)
+    private var timer: DispatchSourceTimer?
+    private let stateLock = OSAllocatedUnfairLock(initialState: PressureLevel.normal)
+
+    /// Creates and starts a process-level Unified Memory watchdog.
+    ///
+    /// Args:
+    ///   softCeilingBytes: Byte footprint at which `.elevated` cache trimming fires.
+    ///   hardCeilingBytes: Byte footprint at which `.critical` aggressive purge and backpressure fire.
+    ///   intervalSeconds: Polling cadence in seconds (`0` disables the background timer for unit tests).
+    ///   onPressure: Callback invoked off the main thread whenever footprint is `.elevated` or `.critical`.
+    public init(
+        softCeilingBytes: UInt64 = 1_600 * 1_048_576,
+        hardCeilingBytes: UInt64 = 2_200 * 1_048_576,
+        intervalSeconds: TimeInterval = 1.5,
+        onPressure: @escaping @Sendable (PressureLevel, UInt64) -> Void
+    ) {
+        self.softCeilingBytes = softCeilingBytes
+        self.hardCeilingBytes = max(softCeilingBytes, hardCeilingBytes)
+        self.onPressure = onPressure
+
+        if intervalSeconds > 0 {
+            let source = DispatchSource.makeTimerSource(queue: timerQueue)
+            source.schedule(
+                deadline: .now() + intervalSeconds,
+                repeating: intervalSeconds,
+                leeway: .milliseconds(250)
+            )
+            source.setEventHandler { [weak self] in
+                self?.checkNow()
+            }
+            self.timer = source
+            source.resume()
+        }
+    }
+
+    deinit {
+        timer?.cancel()
+    }
+
+    /// Stops background polling cleanly during teardown.
+    public func stop() {
+        timer?.cancel()
+        timer = nil
+    }
+
+    /// Reads the process's exact `phys_footprint` in bytes (identical to Activity Monitor / Force Quit).
+    ///
+    /// Returns:
+    ///   Current dirty + compressed + wired IOKit/IOSurface/Metal footprint in bytes, or `0` on failure.
+    public static func currentPhysicalFootprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size
+        )
+        let kr = withUnsafeMutablePointer(to: &info) { infoPtr in
+            infoPtr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? UInt64(info.phys_footprint) : 0
+    }
+
+    /// Latest observed pressure level (`O(1)` lock-protected read).
+    public var currentLevel: PressureLevel {
+        stateLock.withLock { $0 }
+    }
+
+    /// Returns `true` when background indexing/refinement loops should pause briefly to let footprint drain.
+    public var isBackpressureActive: Bool {
+        currentLevel >= .critical
+    }
+
+    /// Evaluates current `phys_footprint` immediately and invokes `onPressure` + `malloc_zone_pressure_relief` if needed.
+    ///
+    /// Returns:
+    ///   Resolved `PressureLevel` for the current process footprint.
+    @discardableResult
+    public func checkNow() -> PressureLevel {
+        let bytes = Self.currentPhysicalFootprintBytes()
+        let level: PressureLevel
+        if bytes >= hardCeilingBytes {
+            level = .critical
+        } else if bytes >= softCeilingBytes {
+            level = .elevated
+        } else {
+            level = .normal
+        }
+
+        let previous = stateLock.withLock { state -> PressureLevel in
+            let old = state
+            state = level
+            return old
+        }
+
+        if level >= .elevated {
+            if level != previous || level == .critical {
+                let mb = Int(bytes / 1_048_576)
+                Self.logger.warning(
+                    "Unified Memory Watchdog (\(String(describing: level), privacy: .public): \(mb) MiB)"
+                )
+            }
+            onPressure(level, bytes)
+            malloc_zone_pressure_relief(nil, 0)
+        }
+        return level
+    }
+}

@@ -136,6 +136,16 @@ public enum FocusStackPreviewMode: String, CaseIterable, Identifiable, Sendable 
     public var id: String { rawValue }
 }
 
+/// Native Apple Silicon Metal focus-fusion algorithm selection.
+public enum FocusStackMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    /// Guided-Filter continuous depth surface (`Method B` / `DMap`): preserves single-slice bokeh smoothness and zero noise buildup.
+    case natural = "Natural"
+    /// Multi-scale edge-aware linear pyramid (`Method C` / `PMax`): sharpest for intersecting bristles, twigs, and complex 3D macro.
+    case detailed = "Detailed"
+
+    public var id: String { rawValue }
+}
+
 /// Parameters for merging a focus-bracket group on Apple Silicon Metal.
 public struct FocusStackRequest: Sendable {
     public let groupID: String
@@ -143,6 +153,7 @@ public struct FocusStackRequest: Sendable {
     public let excludedAssetIDs: Set<String>
     public let referenceAssetID: String?
     public let maxWorkingDimension: Int?
+    public let mode: FocusStackMode
 
     /// Creates a focus-stack merge request.
     ///
@@ -152,18 +163,21 @@ public struct FocusStackRequest: Sendable {
     ///   excludedAssetIDs: Slice IDs toggled off by the user (e.g., wind-blurred frames).
     ///   referenceAssetID: Optional anchor slice ID (defaults to middle slice).
     ///   maxWorkingDimension: Optional pixel cap (`nil` fuses full sensor resolution).
+    ///   mode: Fusion algorithm (`.natural` Guided-Filter Depth Map or `.detailed` Linear Pyramid).
     public init(
         groupID: String,
         assets: [PhotoAsset],
         excludedAssetIDs: Set<String> = [],
         referenceAssetID: String? = nil,
-        maxWorkingDimension: Int? = nil
+        maxWorkingDimension: Int? = nil,
+        mode: FocusStackMode = .detailed
     ) {
         self.groupID = groupID
         self.assets = assets
         self.excludedAssetIDs = excludedAssetIDs
         self.referenceAssetID = referenceAssetID
         self.maxWorkingDimension = maxWorkingDimension
+        self.mode = mode
     }
 }
 
@@ -206,6 +220,14 @@ public enum PanoramaProjection: String, CaseIterable, Identifiable, Codable, Sen
     public var id: String { rawValue }
 }
 
+/// Preview inspection modes after stitching a panorama sweep on the canvas.
+public enum PanoramaPreviewMode: String, CaseIterable, Identifiable, Sendable {
+    case result = "Result"
+    case alignmentMap = "Alignment"
+
+    public var id: String { rawValue }
+}
+
 /// Parameters for stitching a multi-frame panorama sweep on Metal.
 public struct PanoramaRequest: Sendable {
     public let groupID: String
@@ -213,15 +235,26 @@ public struct PanoramaRequest: Sendable {
     public let projection: PanoramaProjection
     public let horizonAngleDegrees: Double
     public let autoCrop: Bool
+    public let boundaryWarp: Double
     public let maxWorkingDimension: Int?
 
     /// Creates a panorama stitch request.
+    ///
+    /// Args:
+    ///   groupID: Identifier of the panorama `PhotoGroup`.
+    ///   assets: Ordered or unordered sweep frames.
+    ///   projection: Geometric surface projection (`.auto`, `.planar`, `.cylindrical`, `.spherical`).
+    ///   horizonAngleDegrees: Manual horizon tilt adjustment in degrees (`-10 ... +10`).
+    ///   autoCrop: When `true`, trims irregular outer borders to the largest valid inscribed rectangle.
+    ///   boundaryWarp: Content-preserving boundary warp fraction in `[0.0, 1.0]` pulling curved edges to the bounding rectangle.
+    ///   maxWorkingDimension: Optional longest-edge working cap per source frame.
     public init(
         groupID: String,
         assets: [PhotoAsset],
         projection: PanoramaProjection = .auto,
         horizonAngleDegrees: Double = 0.0,
         autoCrop: Bool = true,
+        boundaryWarp: Double = 0.0,
         maxWorkingDimension: Int? = nil
     ) {
         self.groupID = groupID
@@ -229,6 +262,7 @@ public struct PanoramaRequest: Sendable {
         self.projection = projection
         self.horizonAngleDegrees = horizonAngleDegrees
         self.autoCrop = autoCrop
+        self.boundaryWarp = min(1.0, max(0.0, boundaryWarp))
         self.maxWorkingDimension = maxWorkingDimension
     }
 }
@@ -237,22 +271,38 @@ public struct PanoramaRequest: Sendable {
 public struct PanoramaResult: @unchecked Sendable {
     public let groupID: String
     public let stitchedImage: CGImage
+    public let alignmentMapImage: CGImage?
+    public let matchedFeatureCount: Int
     public let resolvedProjection: PanoramaProjection
     public let pixelWidth: Int
     public let pixelHeight: Int
     public let elapsedSeconds: Double
 
     /// Creates a stitched panorama result.
+    ///
+    /// Args:
+    ///   groupID: Owning `PhotoGroup.id`.
+    ///   stitchedImage: Final 16-bit Display P3 stitched panorama `CGImage`.
+    ///   alignmentMapImage: Optional diagnostic overlay showing warped frame footprints, Graph-Cut seams, and matched RANSAC inlier features.
+    ///   matchedFeatureCount: Total number of inlier feature correspondences used across frame overlaps.
+    ///   resolvedProjection: Concrete projection chosen when `request.projection == .auto`.
+    ///   pixelWidth: Output panorama pixel width.
+    ///   pixelHeight: Output panorama pixel height.
+    ///   elapsedSeconds: End-to-end stitch wall duration in seconds.
     public init(
         groupID: String,
         stitchedImage: CGImage,
         resolvedProjection: PanoramaProjection,
         pixelWidth: Int,
         pixelHeight: Int,
-        elapsedSeconds: Double
+        elapsedSeconds: Double,
+        alignmentMapImage: CGImage? = nil,
+        matchedFeatureCount: Int = 0
     ) {
         self.groupID = groupID
         self.stitchedImage = stitchedImage
+        self.alignmentMapImage = alignmentMapImage
+        self.matchedFeatureCount = matchedFeatureCount
         self.resolvedProjection = resolvedProjection
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
@@ -472,6 +522,8 @@ public protocol PhotoSourceService: Sendable {
     func loadOpticalMetadata(for asset: PhotoAsset) async -> EXIFMetadata?
     /// Releases transient source proxy/preheat/ring-buffer caches when switching to another photo source.
     func clearSourceCaches()
+    /// Trims transient PhotoKit preheat, proxy, and temporary RAW clone caches under Unified Memory pressure.
+    func trimTransientCaches(keepFocusedOnly: Bool)
 }
 
 public extension PhotoSourceService {
@@ -497,6 +549,13 @@ public extension PhotoSourceService {
 
     /// Default no-op source cache release hook.
     func clearSourceCaches() {}
+
+    /// Default transient cache trim hook delegating to `clearSourceCaches()` on full purge.
+    func trimTransientCaches(keepFocusedOnly: Bool) {
+        if !keepFocusedOnly {
+            clearSourceCaches()
+        }
+    }
 }
 
 /// Abstracts Tier 1 preview upload, Tier 1.5 sub-8 ms scrub textures, and Tier 2 16-bit GPU RAW demosaicing.
@@ -520,9 +579,16 @@ public protocol ImageRenderService: Sendable {
         promoteAdjacentTo4K: Bool
     )
     func clearCaches()
+    /// Trims GPU `TextureCache` down to `targetBytes` and clears Core Image intermediate render caches.
+    func trimCaches(targetBytes: Int)
 }
 
 public extension ImageRenderService {
+    func trimCaches(targetBytes: Int) {
+        if targetBytes <= 0 {
+            clearCaches()
+        }
+    }
     func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame? {
         _ = (asset, minimumTier)
         return nil
@@ -608,9 +674,12 @@ public protocol SpeciesIDService: Sendable {
     /// Fast (`~8–12 ms` on ANE) foreground/saliency subject bounding-box detector returning top-left normalized `[0, 1]`
     /// coordinates for Loupe animal highlighting when an older catalog record lacks a cached `subjectBoundingBox`.
     func detectPrimarySubjectBox(in preview: CGImage) async -> NormalizedBoundingBox?
+    /// Unloads idle heavy ML weights (e.g., 36k-taxon embedding matrix and 4-part CoreML models) under memory pressure.
+    func purgeIdleRuntime() async
 }
 
 public extension SpeciesIDService {
+    func purgeIdleRuntime() async {}
     func extractCoarseSceneTags(from preview: CGImage) async -> [String] {
         _ = preview
         return []

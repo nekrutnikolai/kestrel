@@ -545,40 +545,53 @@ public actor BioCLIPNeuralEngineEncoder {
 
         try MLMultiArrayStrideUtility.copyContiguousFloats(normalizedNCHW, into: initialArray)
 
-        var currentArray = initialArray
+        var activeArray: MLMultiArray? = initialArray
         for (index, model) in parts.enumerated() {
             let inName = inputFeatureNames[index]
             let outName = outputFeatureNames[index]
-
-            // Ensure intermediate array matches next part's expected dataType, copying stride-safely if needed.
-            if let expectedType = model.modelDescription.inputDescriptionsByName[inName]?.multiArrayConstraint?.dataType,
-               expectedType != currentArray.dataType,
-               expectedType == .float32 || expectedType == .float16 {
-                let converted = try MLMultiArray(shape: currentArray.shape, dataType: expectedType)
-                try MLMultiArrayStrideUtility.copyStrided(currentArray, into: converted)
-                currentArray = converted
+            guard let stepInput = activeArray else {
+                throw SpeciesIDError.invalidEmbeddingOutput("Missing intermediate MLMultiArray before part \(index).")
             }
+            activeArray = nil
 
-            let provider: MLDictionaryFeatureProvider
-            let output: MLFeatureProvider
-            do {
-                provider = try MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: currentArray)])
-                output = try model.prediction(from: provider)
-            } catch {
-                throw SpeciesIDError.invalidEmbeddingOutput(
-                    "Core ML prediction failed at part \(index): \(error.localizedDescription)"
-                )
-            }
+            activeArray = try autoreleasepool {
+                var currentArray = stepInput
+                // Ensure intermediate array matches next part's expected dataType, copying stride-safely if needed.
+                if let expectedType = model.modelDescription.inputDescriptionsByName[inName]?.multiArrayConstraint?.dataType,
+                   expectedType != currentArray.dataType,
+                   expectedType == .float32 || expectedType == .float16 {
+                    let converted = try MLMultiArray(shape: currentArray.shape, dataType: expectedType)
+                    try MLMultiArrayStrideUtility.copyStrided(currentArray, into: converted)
+                    currentArray = converted
+                }
 
-            guard let nextArray = output.featureValue(for: outName)?.multiArrayValue else {
-                throw SpeciesIDError.invalidEmbeddingOutput(
-                    "Part \(index) did not return MLMultiArray for output '\(outName)'."
-                )
+                let provider: MLDictionaryFeatureProvider
+                let output: MLFeatureProvider
+                do {
+                    provider = try MLDictionaryFeatureProvider(dictionary: [inName: MLFeatureValue(multiArray: currentArray)])
+                    output = try model.prediction(from: provider)
+                } catch {
+                    throw SpeciesIDError.invalidEmbeddingOutput(
+                        "Core ML prediction failed at part \(index): \(error.localizedDescription)"
+                    )
+                }
+
+                guard let nextArray = output.featureValue(for: outName)?.multiArrayValue else {
+                    throw SpeciesIDError.invalidEmbeddingOutput(
+                        "Part \(index) did not return MLMultiArray for output '\(outName)'."
+                    )
+                }
+                return nextArray
             }
-            currentArray = nextArray
         }
 
-        let rawEmbedding = try MLMultiArrayStrideUtility.readContiguousFloats(from: currentArray)
+        let rawEmbedding: [Float] = try autoreleasepool {
+            guard let finalArray = activeArray else {
+                throw SpeciesIDError.invalidEmbeddingOutput("Missing output MLMultiArray after final model part.")
+            }
+            activeArray = nil
+            return try MLMultiArrayStrideUtility.readContiguousFloats(from: finalArray)
+        }
         guard rawEmbedding.count == Self.embeddingDimension else {
             throw SpeciesIDError.invalidEmbeddingOutput(
                 "Expected \(Self.embeddingDimension)-d embedding, received \(rawEmbedding.count) elements."

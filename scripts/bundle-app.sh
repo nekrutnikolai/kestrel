@@ -4,14 +4,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${1:-release}"
 APP_NAME="Kestrel"
-APP_BUNDLE="${ROOT_DIR}/dist/${APP_NAME}.app"
+APP_BUNDLE="${KESTREL_OUTPUT_APP_BUNDLE:-${ROOT_DIR}/dist/${APP_NAME}.app}"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
+JOBS_ARGS=()
+if [[ -n "${KESTREL_BUILD_JOBS:-}" ]]; then
+  JOBS_ARGS=(-j "${KESTREL_BUILD_JOBS}")
+fi
+
 echo "==> Building KestrelApp (${CONFIG})..."
-swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox -c "${CONFIG}" --product KestrelApp
-BIN_DIR="$(swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox -c "${CONFIG}" --show-bin-path)"
+swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox "${JOBS_ARGS[@]}" -c "${CONFIG}" --product KestrelApp
+BIN_DIR="$(swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox "${JOBS_ARGS[@]}" -c "${CONFIG}" --show-bin-path)"
 BIN_PATH="${BIN_DIR}/KestrelApp"
 
 if [[ ! -x "${BIN_PATH}" ]]; then

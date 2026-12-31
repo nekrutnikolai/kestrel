@@ -4,7 +4,7 @@ import Foundation
 import simd
 import Vision
 
-/// Pairwise registration measurement mapping frame `fromIndex` into frame `toIndex` in proxy pixel space.
+/// Pairwise registration measurement mapping frame `fromIndex` into frame `toIndex` in full-resolution pixel space.
 internal struct PairwiseRegistration: Sendable {
     let fromIndex: Int
     let toIndex: Int
@@ -22,6 +22,8 @@ internal struct PairwiseRegistration: Sendable {
     let overlapRatio: Double
     /// Number of RANSAC inlier correspondences supporting the refined model.
     let inlierCount: Int
+    /// Matched RANSAC inlier feature pairs in full-resolution source pixel coordinates.
+    let inlierMatches: [PanoramaFeatureMatch]
 }
 
 /// Global registration output before final projection selection.
@@ -38,8 +40,13 @@ internal struct GlobalRegistrationResult: Sendable {
     let autoLevelRadians: Double
     /// Whether the frame layout forms a 2D multi-row grid rather than a single-row sweep.
     let isMultiRowGrid: Bool
-    /// Pairwise registration edges retained during global bundle solving.
+    /// Pairwise registration edges retained during global bundle solving (consecutive + cross-row loop closures).
     let pairwiseEdges: [PairwiseRegistration]
+
+    /// Total number of matched RANSAC inlier feature correspondences across all retained edges.
+    var totalMatchedFeatureCount: Int {
+        pairwiseEdges.reduce(0) { $0 + $1.inlierMatches.count }
+    }
 }
 
 /// Multi-stage panorama registration engine combining Apple `Vision` homography/translation
@@ -94,7 +101,13 @@ internal enum PanoramaRegistrationEngine {
 
         for i in 0..<(count - 1) {
             try Task.checkCancellation()
-            let reg = try registerPair(from: proxies[i + 1], fromIndex: i + 1, to: proxies[i], toIndex: i)
+            let reg = try registerPair(
+                from: proxies[i + 1],
+                fromIndex: i + 1,
+                to: proxies[i],
+                toIndex: i,
+                enforceQualityGate: true
+            )
             edges.append(reg)
             onPairProgress(Double(i + 1) / Double(count))
         }
@@ -114,7 +127,7 @@ internal enum PanoramaRegistrationEngine {
             initialCenters[i] -= anchorShift
         }
 
-        // Check non-adjacent pairs that lie within 0.85 frame widths/heights for 2D grid loop closure.
+        // Check non-adjacent pairs that lie within 0.90 frame widths/heights for 2D grid loop closure.
         let refW = Double(proxies[anchorIndex].sourceWidth)
         let refH = Double(proxies[anchorIndex].sourceHeight)
         if count >= 4 {
@@ -122,10 +135,16 @@ internal enum PanoramaRegistrationEngine {
                 for j in (i + 2)..<count {
                     try Task.checkCancellation()
                     let delta = initialCenters[j] - initialCenters[i]
-                    if abs(delta.x) < refW * 0.85 && abs(delta.y) < refH * 0.85 {
-                        if let loopReg = try? registerPair(from: proxies[j], fromIndex: j, to: proxies[i], toIndex: i),
-                           loopReg.nccScore > 0.45,
-                           loopReg.overlapRatio > 0.12 {
+                    if abs(delta.x) < refW * 0.90 && abs(delta.y) < refH * 0.90 {
+                        if let loopReg = try? registerPair(
+                            from: proxies[j],
+                            fromIndex: j,
+                            to: proxies[i],
+                            toIndex: i,
+                            enforceQualityGate: false
+                        ),
+                           loopReg.nccScore > 0.38,
+                           loopReg.overlapRatio > 0.10 {
                             edges.append(loopReg)
                         }
                     }
@@ -140,23 +159,13 @@ internal enum PanoramaRegistrationEngine {
             edges: edges
         )
 
-        // 5. Build anchor-referenced planar homographies by chaining refined pairwise homographies.
-        var homographies = [simd_double3x3](repeating: matrix_identity_double3x3, count: count)
-        // Forward from anchor to count-1: edge[i] maps (i+1) -> i
-        if anchorIndex + 1 < count {
-            for i in (anchorIndex + 1)..<count {
-                let step = edges[i - 1].homography
-                homographies[i] = homographies[i - 1] * step
-            }
-        }
-        // Backward from anchor down to 0: invert edge[i] (i+1 -> i) to get (i -> i+1)
-        if anchorIndex > 0 {
-            for i in stride(from: anchorIndex - 1, through: 0, by: -1) {
-                let step = edges[i].homography
-                let invStep = invertHomography(step) ?? matrix_identity_double3x3
-                homographies[i] = homographies[i + 1] * invStep
-            }
-        }
+        // 5. Build anchor-referenced planar homographies along a confidence-weighted Maximum Spanning Tree
+        //    rooted at `anchorIndex` so multi-row grids leverage high-overlap cross-row edges too.
+        var homographies = buildSpanningTreeHomographies(
+            frameCount: count,
+            anchorIndex: anchorIndex,
+            edges: edges
+        )
 
         // Blend global bundle translation correction into homographies when loop edges refined drift.
         for i in 0..<count where i != anchorIndex {
@@ -267,7 +276,8 @@ internal enum PanoramaRegistrationEngine {
         from src: GrayscaleProxy,
         fromIndex: Int,
         to dst: GrayscaleProxy,
-        toIndex: Int
+        toIndex: Int,
+        enforceQualityGate: Bool
     ) throws -> PairwiseRegistration {
         try Task.checkCancellation()
 
@@ -301,7 +311,7 @@ internal enum PanoramaRegistrationEngine {
         for cand in candidates {
             guard isPhysicallyPlausibleHomography(cand, srcW: src.width, srcH: src.height) else { continue }
             let eval = evaluateHomographyNCC(cand, from: src, to: dst, stride: 3)
-            if eval.overlap >= 0.08 && eval.ncc > bestScore {
+            if eval.overlap >= 0.06 && eval.ncc > bestScore {
                 bestScore = eval.ncc
                 bestOverlap = eval.overlap
                 bestH = cand
@@ -309,22 +319,33 @@ internal enum PanoramaRegistrationEngine {
         }
 
         // 4. Corner detection + ZNCC patch matching + RANSAC refinement around the best initial transform.
-        let (refinedH, inliers) = refineWithCornerPatchRANSAC(
+        let ransac = refineWithCornerPatchRANSAC(
             initialH: bestH,
             from: src,
             to: dst
         )
-        if isPhysicallyPlausibleHomography(refinedH, srcW: src.width, srcH: src.height) {
-            let refinedEval = evaluateHomographyNCC(refinedH, from: src, to: dst, stride: 2)
-            if refinedEval.overlap >= 0.08 && refinedEval.ncc >= bestScore - 0.01 {
-                bestH = refinedH
+        var acceptedInlierPairs = ransac.inlierPairs
+        if isPhysicallyPlausibleHomography(ransac.homography, srcW: src.width, srcH: src.height) {
+            let refinedEval = evaluateHomographyNCC(ransac.homography, from: src, to: dst, stride: 2)
+            if refinedEval.overlap >= 0.06 && refinedEval.ncc >= bestScore - 0.015 {
+                bestH = ransac.homography
                 bestScore = refinedEval.ncc
                 bestOverlap = refinedEval.overlap
+            } else {
+                // Keep only matches consistent with the winning `bestH`.
+                let threshSq = 2.5 * 2.5
+                acceptedInlierPairs = ransac.allMatches.filter { m in
+                    let p = bestH * SIMD3<Double>(m.src.x, m.src.y, 1.0)
+                    guard p.z > 1e-5 else { return false }
+                    let dx = (p.x / p.z) - m.dst.x
+                    let dy = (p.y / p.z) - m.dst.y
+                    return (dx * dx + dy * dy) <= threshSq
+                }
             }
         }
 
         // 5. Sub-pixel translation polish if best model is near-translational or low inlier count.
-        if inliers < 6 {
+        if acceptedInlierPairs.count < 6 {
             let centerSrc = SIMD3<Double>(Double(src.width) * 0.5, Double(src.height) * 0.5, 1.0)
             let p = bestH * centerSrc
             if abs(p.z) > 1e-6 {
@@ -333,11 +354,34 @@ internal enum PanoramaRegistrationEngine {
                 let polished = polishTranslation(from: src, to: dst, initial: SIMD2(initDx, initDy))
                 let polishedH = translationMatrix(dx: polished.x, dy: polished.y)
                 let eval = evaluateHomographyNCC(polishedH, from: src, to: dst, stride: 2)
-                if eval.overlap >= 0.08 && eval.ncc > bestScore {
+                if eval.overlap >= 0.06 && eval.ncc > bestScore {
                     bestH = polishedH
                     bestScore = eval.ncc
                     bestOverlap = eval.overlap
+                    let threshSq = 3.0 * 3.0
+                    acceptedInlierPairs = ransac.allMatches.filter { m in
+                        let mp = polishedH * SIMD3<Double>(m.src.x, m.src.y, 1.0)
+                        guard mp.z > 1e-5 else { return false }
+                        let dx = (mp.x / mp.z) - m.dst.x
+                        let dy = (mp.y / mp.z) - m.dst.y
+                        return (dx * dx + dy * dy) <= threshSq
+                    }
                 }
+            }
+        }
+
+        // 6. Registration quality gate: reject degenerate non-overlapping frame pairs instead of emitting garbage warps.
+        let finalInlierCount = acceptedInlierPairs.count
+        if enforceQualityGate {
+            if bestOverlap < 0.06 {
+                throw PanoramaError.registrationFailed(
+                    "Frames \(toIndex + 1) and \(fromIndex + 1) do not overlap sufficiently (\(Int((bestOverlap * 100.0).rounded()))% overlap)."
+                )
+            }
+            if bestScore < 0.15 && finalInlierCount < 4 {
+                throw PanoramaError.registrationFailed(
+                    "Frames \(toIndex + 1) and \(fromIndex + 1) could not be confidently aligned (NCC \(String(format: "%.2f", bestScore)), \(finalInlierCount) inliers)."
+                )
             }
         }
 
@@ -345,17 +389,30 @@ internal enum PanoramaRegistrationEngine {
         // H_full = S_dst^-1 * H_proxy * S_src
         let scaleSrc = src.scaleFromSource
         let scaleDst = dst.scaleFromSource
+        let invScaleSrc = 1.0 / max(scaleSrc, 1e-9)
+        let invScaleDst = 1.0 / max(scaleDst, 1e-9)
         let sSrc = simd_double3x3(
             SIMD3<Double>(scaleSrc, 0, 0),
             SIMD3<Double>(0, scaleSrc, 0),
             SIMD3<Double>(0, 0, 1)
         )
         let invSDst = simd_double3x3(
-            SIMD3<Double>(1.0 / scaleDst, 0, 0),
-            SIMD3<Double>(0, 1.0 / scaleDst, 0),
+            SIMD3<Double>(invScaleDst, 0, 0),
+            SIMD3<Double>(0, invScaleDst, 0),
             SIMD3<Double>(0, 0, 1)
         )
         let fullH = normalizeHomography(invSDst * bestH * sSrc)
+
+        // Convert consensus RANSAC inlier correspondences to full-resolution source coordinates.
+        let fullResMatches: [PanoramaFeatureMatch] = acceptedInlierPairs.map { pair in
+            PanoramaFeatureMatch(
+                fromIndex: fromIndex,
+                toIndex: toIndex,
+                fromPoint: pair.src * invScaleSrc,
+                toPoint: pair.dst * invScaleDst,
+                confidence: Float(max(0.0, min(1.0, pair.ncc)))
+            )
+        }
 
         // Extract full-res center translation, rotation, and scale.
         let srcCenter = SIMD3<Double>(Double(src.sourceWidth) * 0.5, Double(src.sourceHeight) * 0.5, 1.0)
@@ -383,7 +440,8 @@ internal enum PanoramaRegistrationEngine {
             scale: scale,
             nccScore: bestScore,
             overlapRatio: bestOverlap,
-            inlierCount: inliers
+            inlierCount: finalInlierCount,
+            inlierMatches: fullResMatches
         )
     }
 
@@ -494,21 +552,27 @@ internal enum PanoramaRegistrationEngine {
 
     // MARK: - Harris Corners + ZNCC Patch Matching + RANSAC
 
+    private struct ProxyMatch {
+        let src: SIMD2<Double>
+        let dst: SIMD2<Double>
+        let ncc: Double
+    }
+
     private static func refineWithCornerPatchRANSAC(
         initialH: simd_double3x3,
         from src: GrayscaleProxy,
         to dst: GrayscaleProxy
-    ) -> (homography: simd_double3x3, inliers: Int) {
-        let corners = detectHarrisCorners(in: src, maxCorners: 180)
+    ) -> (homography: simd_double3x3, inlierPairs: [ProxyMatch], allMatches: [ProxyMatch]) {
+        let corners = detectHarrisCorners(in: src, maxCorners: 220)
         guard corners.count >= 6 else {
-            return (initialH, 0)
+            return (initialH, [], [])
         }
 
         // Guided ZNCC patch match for each corner predicted into `dst` by `initialH`.
         let patchRadius = 5
         let searchRadius = 10
-        var matches: [(SIMD2<Double>, SIMD2<Double>)] = []
-        matches.reserveCapacity(corners.count)
+        var proxyMatches: [ProxyMatch] = []
+        proxyMatches.reserveCapacity(corners.count)
 
         for pt in corners {
             let projected = initialH * SIMD3<Double>(pt.x, pt.y, 1.0)
@@ -528,13 +592,15 @@ internal enum PanoramaRegistrationEngine {
                 dst: dst, approxDst: SIMD2<Double>(predX, predY),
                 patchRadius: patchRadius, searchRadius: searchRadius
             ), matched.ncc > 0.72 {
-                matches.append((pt, matched.point))
+                proxyMatches.append(ProxyMatch(src: pt, dst: matched.point, ncc: matched.ncc))
             }
         }
 
-        guard matches.count >= 4 else {
-            return (initialH, matches.count)
+        guard proxyMatches.count >= 4 else {
+            return (initialH, proxyMatches, proxyMatches)
         }
+
+        let matches: [(SIMD2<Double>, SIMD2<Double>)] = proxyMatches.map { ($0.src, $0.dst) }
 
         // Deterministic PRNG for reproducible RANSAC across runs.
         var rngState: UInt64 = 0x517CC1B727220A95
@@ -590,9 +656,9 @@ internal enum PanoramaRegistrationEngine {
             let inlierPairs = bestInliers.map { matches[$0] }
             if let refitH = estimateHomographyDLT(correspondences: inlierPairs),
                isPhysicallyPlausibleHomography(refitH, srcW: src.width, srcH: src.height) {
-                let refitCount = inlierIndices(for: refitH, matches: matches, thresholdSq: inlierThresholdSq).count
-                if refitCount >= bestInliers.count - 1 {
-                    return (refitH, refitCount)
+                let refitIdx = inlierIndices(for: refitH, matches: matches, thresholdSq: inlierThresholdSq)
+                if refitIdx.count >= bestInliers.count - 1 {
+                    return (refitH, refitIdx.map { proxyMatches[$0] }, proxyMatches)
                 }
             }
         }
@@ -600,14 +666,14 @@ internal enum PanoramaRegistrationEngine {
             let inlierPairs = bestInliers.map { matches[$0] }
             if let refitSim = estimateSimilarity(correspondences: inlierPairs),
                isPhysicallyPlausibleHomography(refitSim, srcW: src.width, srcH: src.height) {
-                let refitCount = inlierIndices(for: refitSim, matches: matches, thresholdSq: inlierThresholdSq).count
-                if refitCount >= bestInliers.count {
-                    return (refitSim, refitCount)
+                let refitIdx = inlierIndices(for: refitSim, matches: matches, thresholdSq: inlierThresholdSq)
+                if refitIdx.count >= bestInliers.count {
+                    return (refitSim, refitIdx.map { proxyMatches[$0] }, proxyMatches)
                 }
             }
         }
 
-        return (bestModel, bestInliers.count)
+        return (bestModel, bestInliers.map { proxyMatches[$0] }, proxyMatches)
     }
 
     private static func detectHarrisCorners(in proxy: GrayscaleProxy, maxCorners: Int) -> [SIMD2<Double>] {
@@ -915,6 +981,55 @@ internal enum PanoramaRegistrationEngine {
     }
 
     // MARK: - Global Bundle Leveling & Drift Estimation
+
+    /// Builds anchor-referenced planar homographies by traversing a Maximum Spanning Tree (Prim)
+    /// weighted by edge confidence (`inlierCount` + photometric overlap quality) so multi-row sweeps
+    /// propagate through the strongest overlap paths instead of fragile row-turn transitions.
+    private static func buildSpanningTreeHomographies(
+        frameCount: Int,
+        anchorIndex: Int,
+        edges: [PairwiseRegistration]
+    ) -> [simd_double3x3] {
+        var homographies = [simd_double3x3](repeating: matrix_identity_double3x3, count: frameCount)
+        var visited = [Bool](repeating: false, count: frameCount)
+        visited[anchorIndex] = true
+
+        // Precompute undirected adjacency with directed step homography `H_neighbor_to_current`.
+        var adj: [[(neighbor: Int, stepToCurrent: simd_double3x3, weight: Double)]] = Array(
+            repeating: [],
+            count: frameCount
+        )
+        for edge in edges {
+            let w = Double(edge.inlierCount) * 0.5 + max(0.05, edge.nccScore) * max(0.05, edge.overlapRatio) * 20.0
+            // edge.homography maps fromIndex -> toIndex.
+            adj[edge.toIndex].append((neighbor: edge.fromIndex, stepToCurrent: edge.homography, weight: w))
+            if let invH = invertHomography(edge.homography) {
+                adj[edge.fromIndex].append((neighbor: edge.toIndex, stepToCurrent: invH, weight: w))
+            }
+        }
+
+        for _ in 1..<frameCount {
+            var bestParent = -1
+            var bestChild = -1
+            var bestStep = matrix_identity_double3x3
+            var bestWeight = -Double.greatestFiniteMagnitude
+
+            for u in 0..<frameCount where visited[u] {
+                for item in adj[u] where !visited[item.neighbor] {
+                    if item.weight > bestWeight {
+                        bestWeight = item.weight
+                        bestParent = u
+                        bestChild = item.neighbor
+                        bestStep = item.stepToCurrent
+                    }
+                }
+            }
+            guard bestParent >= 0, bestChild >= 0 else { break }
+            visited[bestChild] = true
+            homographies[bestChild] = normalizeHomography(homographies[bestParent] * bestStep)
+        }
+        return homographies
+    }
 
     private static func solveGlobalOffsets(
         frameCount: Int,
@@ -1240,49 +1355,51 @@ internal enum PanoramaRegistrationEngine {
     }
 
     private static func makeGrayscaleProxy(from cgImage: CGImage, maxDimension: Int) -> GrayscaleProxy? {
-        let srcW = cgImage.width
-        let srcH = cgImage.height
-        guard srcW > 0, srcH > 0 else { return nil }
-        let longest = max(srcW, srcH)
-        let scale = longest > maxDimension ? Double(maxDimension) / Double(longest) : 1.0
-        let dstW = max(16, Int((Double(srcW) * scale).rounded()))
-        let dstH = max(16, Int((Double(srcH) * scale).rounded()))
+        autoreleasepool {
+            let srcW = cgImage.width
+            let srcH = cgImage.height
+            guard srcW > 0, srcH > 0 else { return nil }
+            let longest = max(srcW, srcH)
+            let scale = longest > maxDimension ? Double(maxDimension) / Double(longest) : 1.0
+            let dstW = max(16, Int((Double(srcW) * scale).rounded()))
+            let dstH = max(16, Int((Double(srcH) * scale).rounded()))
 
-        let graySpace = CGColorSpaceCreateDeviceGray()
-        var gray8 = [UInt8](repeating: 0, count: dstW * dstH)
-        let proxyCG: CGImage? = gray8.withUnsafeMutableBytes { buf in
-            guard let base = buf.baseAddress,
-                  let ctx = CGContext(
-                      data: base,
-                      width: dstW,
-                      height: dstH,
-                      bitsPerComponent: 8,
-                      bytesPerRow: dstW,
-                      space: graySpace,
-                      bitmapInfo: CGImageAlphaInfo.none.rawValue
-                  ) else {
-                return nil
+            let graySpace = CGColorSpaceCreateDeviceGray()
+            var gray8 = [UInt8](repeating: 0, count: dstW * dstH)
+            let proxyCG: CGImage? = gray8.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress,
+                      let ctx = CGContext(
+                          data: base,
+                          width: dstW,
+                          height: dstH,
+                          bitsPerComponent: 8,
+                          bytesPerRow: dstW,
+                          space: graySpace,
+                          bitmapInfo: CGImageAlphaInfo.none.rawValue
+                      ) else {
+                    return nil
+                }
+                ctx.interpolationQuality = .high
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+                return ctx.makeImage()
             }
-            ctx.interpolationQuality = .high
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
-            return ctx.makeImage()
+            guard let cg = proxyCG else { return nil }
+
+            var floats = [Float](repeating: 0, count: dstW * dstH)
+            vDSP.convertElements(of: gray8, to: &floats)
+            var inv255: Float = 1.0 / 255.0
+            vDSP_vsmul(floats, 1, &inv255, &floats, 1, vDSP_Length(floats.count))
+
+            return GrayscaleProxy(
+                width: dstW,
+                height: dstH,
+                scaleFromSource: Double(dstW) / Double(srcW),
+                sourceWidth: srcW,
+                sourceHeight: srcH,
+                pixels: floats,
+                cgImage: cg
+            )
         }
-        guard let cg = proxyCG else { return nil }
-
-        var floats = [Float](repeating: 0, count: dstW * dstH)
-        vDSP.convertElements(of: gray8, to: &floats)
-        var inv255: Float = 1.0 / 255.0
-        vDSP_vsmul(floats, 1, &inv255, &floats, 1, vDSP_Length(floats.count))
-
-        return GrayscaleProxy(
-            width: dstW,
-            height: dstH,
-            scaleFromSource: Double(dstW) / Double(srcW),
-            sourceWidth: srcW,
-            sourceHeight: srcH,
-            pixels: floats,
-            cgImage: cg
-        )
     }
 
     private static func linearToLuminance(_ img: PanoramaLinearImage) -> [Float] {

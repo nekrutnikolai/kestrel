@@ -4,8 +4,9 @@ import simd
 import KestrelCore
 
 /// Resolves automatic vs. explicit panorama projections (`.planar`, `.cylindrical`, `.spherical`),
-/// computes horizon-leveled canvas layouts, and provides exact forward/inverse coordinate maps
-/// matching `PanoramaShaders.swift` 1:1.
+/// performs 3D spherical rotation bundle adjustment (`R_i ∈ SO(3), f`) with Brown & Lowe (2007) §5
+/// horizon wave straightening, and provides exact forward/inverse coordinate maps matching
+/// `PanoramaShaders.swift` 1:1.
 internal enum PanoramaProjectionSolver {
     /// Maximum safe output canvas width supported by tiled rendering.
     static let maxSafeCanvasWidth: Int = 32_768
@@ -13,16 +14,16 @@ internal enum PanoramaProjectionSolver {
     static let maxSafeCanvasHeight: Int = 16_384
 
     /// Builds a complete `PanoramaCanvasLayout` from registration output, EXIF focal lengths,
-    /// requested projection, horizon angle, and optional `maxWorkingDimension` cap.
+    /// 3D spherical rotation bundle adjustment, horizon wave straightening, and size caps.
     ///
     /// Args:
     ///   request: Original `PanoramaRequest` specifying projection mode, horizon angle, and size cap.
     ///   decodedImages: Decoded `CGImage` frames corresponding 1:1 with `request.assets`.
     ///   registration: Global registration result from `PanoramaRegistrationEngine`.
-    ///   linearProxies: Downscaled linear RGBA proxies used for optional cylindrical/spherical offset polish.
+    ///   linearProxies: Downscaled linear RGBA proxies matching `decodedImages`.
     ///
     /// Returns:
-    ///   A resolved `PanoramaCanvasLayout` ready for gain compensation, seam finding, and blending.
+    ///   A resolved `PanoramaCanvasLayout` ready for vignette/gain compensation, seam finding, and blending.
     ///
     /// Throws:
     ///   `PanoramaError.invalidCanvasBounds` if computed output bounds are degenerate.
@@ -32,17 +33,23 @@ internal enum PanoramaProjectionSolver {
         registration: GlobalRegistrationResult,
         linearProxies: [PanoramaLinearImage]
     ) throws -> PanoramaCanvasLayout {
+        _ = linearProxies
         let count = decodedImages.count
         let anchorIndex = registration.anchorIndex
         let refW = Double(decodedImages[anchorIndex].width)
         let refH = Double(decodedImages[anchorIndex].height)
+        let refLongestPx = max(refW, refH)
 
-        // 1. Estimate focal length in full-res pixels from EXIF `focalLengthMM` (35mm equivalent baseline).
-        let focalMM = estimateFocalLengthMM(assets: request.assets)
-        let sensorWidthMM = 36.0
-        let singleFrameFOVXRad = 2.0 * atan(sensorWidthMM / (2.0 * focalMM))
-        let singleFrameFOVXDeg = singleFrameFOVXRad * 180.0 / .pi
-        let baseFocalLengthPx = (refW * 0.5) / tan(singleFrameFOVXRad * 0.5)
+        // 1. Resolve 35mm-equivalent focal length (auto-inferring APS-C/MFT/GFX crop factors)
+        //    and map 36.0 mm full-frame width to the LONGEST sensor dimension `max(refW, refH)`
+        //    so portrait-oriented sweeps use 24 mm horizontal width instead of 36 mm.
+        let (focalMM, hasEXIFFocal) = estimateFocalLength35mm(assets: request.assets)
+        let sensorLongestMM = 36.0
+        let fov35mmLongestRad = 2.0 * atan(sensorLongestMM / (2.0 * focalMM))
+        let exifFocalLengthPx = (refLongestPx * 0.5) / tan(fov35mmLongestRad * 0.5)
+
+        let singleFrameFOVXDeg = 2.0 * atan((refW * 0.5) / max(exifFocalLengthPx, 1.0)) * 180.0 / .pi
+        let singleFrameFOVYDeg = 2.0 * atan((refH * 0.5) / max(exifFocalLengthPx, 1.0)) * 180.0 / .pi
 
         // 2. Estimate total horizontal and vertical sweep FOV from registered centers + frame size.
         let xs = registration.globalCenters.map(\.x)
@@ -50,12 +57,36 @@ internal enum PanoramaProjectionSolver {
         let totalSpanX = ((xs.max() ?? 0) - (xs.min() ?? 0)) + refW
         let totalSpanY = ((ys.max() ?? 0) - (ys.min() ?? 0)) + refH
 
-        let estimatedFOVXDeg = singleFrameFOVXDeg * (totalSpanX / max(refW, 1.0))
-        let singleFrameFOVYDeg = 2.0 * atan((refH * 0.5) / max(baseFocalLengthPx, 1.0)) * 180.0 / .pi
-        let estimatedFOVYDeg = singleFrameFOVYDeg * (totalSpanY / max(refH, 1.0))
+        var estimatedFOVXDeg = singleFrameFOVXDeg * (totalSpanX / max(refW, 1.0))
+        var estimatedFOVYDeg = singleFrameFOVYDeg * (totalSpanY / max(refH, 1.0))
 
-        // 3. Resolve `.auto` projection:
-        //    - `.planar` for narrow sweeps (`< 55°` estimated horizontal FOV)
+        // 3. Solve 3D spherical camera rotations `R_i ∈ SO(3)` and refined focal length `f` via
+        //    Huber-weighted Levenberg-Marquardt over ALL pairwise + cross-row matched feature rays,
+        //    then apply Brown & Lowe (2007) §5 covariance-based horizon wave straightening.
+        let frameSizes: [(width: Double, height: Double)] = decodedImages.map {
+            (Double($0.width), Double($0.height))
+        }
+        let bundle = solve3DRotationBundle(
+            frameSizes: frameSizes,
+            anchorIndex: anchorIndex,
+            edges: registration.pairwiseEdges,
+            initialFocalPx: exifFocalLengthPx,
+            hasEXIFFocal: hasEXIFFocal
+        )
+        let refinedFocalPx = bundle.focalLengthPixels
+        let straightenedRotations = straightenHorizonWave(
+            rotations: bundle.rotations,
+            isMultiRowGrid: registration.isMultiRowGrid
+        )
+
+        // Recompute FOV estimate using bundle-refined focal length when well-conditioned.
+        let refinedSingleFOVXDeg = 2.0 * atan((refW * 0.5) / max(refinedFocalPx, 1.0)) * 180.0 / .pi
+        let refinedSingleFOVYDeg = 2.0 * atan((refH * 0.5) / max(refinedFocalPx, 1.0)) * 180.0 / .pi
+        estimatedFOVXDeg = refinedSingleFOVXDeg * (totalSpanX / max(refW, 1.0))
+        estimatedFOVYDeg = refinedSingleFOVYDeg * (totalSpanY / max(refH, 1.0))
+
+        // 4. Resolve `.auto` projection:
+        //    - `.planar` for narrow single-row sweeps (`< 55°` estimated horizontal FOV)
         //    - `.spherical` for genuine multi-row 2D sweeps or extreme vertical coverage
         //    - `.cylindrical` for wider single-row horizontal sweeps (`>= 55°`)
         let verticalSpanFrames = totalSpanY / max(refH, 1.0)
@@ -73,68 +104,13 @@ internal enum PanoramaProjectionSolver {
             resolvedProjection = request.projection
         }
 
-        // 4. Compute projected offsets for cylindrical/spherical sweeps and refine pairwise alignment on the curve.
-        var projOffsets = [SIMD2<Double>](repeating: .zero, count: count)
-        var localRolls = registration.localRollsRadians
-
-        if resolvedProjection == .cylindrical || resolvedProjection == .spherical {
-            // Convert consecutive full-res translations to cylindrical/spherical arc displacements.
-            var consecutiveOffsets = [SIMD2<Double>](repeating: .zero, count: count)
-            for i in 0..<(count - 1) {
-                let edge = registration.pairwiseEdges[i]
-                let step = projectedArcStep(
-                    delta: edge.translation,
-                    focalLength: baseFocalLengthPx,
-                    projection: resolvedProjection
-                )
-                consecutiveOffsets[i + 1] = consecutiveOffsets[i] + step
-            }
-
-            // Optionally refine adjacent projected offsets using warped linear proxies for subpixel seam lock.
-            if linearProxies.count == count, linearProxies[anchorIndex].width > 0 {
-                let proxyScale = Double(linearProxies[anchorIndex].width) / max(refW, 1.0)
-                let proxyFocal = baseFocalLengthPx * proxyScale
-                var warpedProxies: [PanoramaLinearImage] = []
-                warpedProxies.reserveCapacity(count)
-                for i in 0..<count {
-                    warpedProxies.append(
-                        warpProxyToCurve(
-                            linearProxies[i],
-                            focalLength: proxyFocal,
-                            roll: localRolls[i],
-                            projection: resolvedProjection
-                        )
-                    )
-                }
-
-                var refinedOffsets = [SIMD2<Double>](repeating: .zero, count: count)
-                for i in 0..<(count - 1) {
-                    let initialStepProxy = (consecutiveOffsets[i + 1] - consecutiveOffsets[i]) * proxyScale
-                    let refined = PanoramaRegistrationEngine.refineProjectedTranslation(
-                        fromProxy: warpedProxies[i + 1],
-                        toProxy: warpedProxies[i],
-                        initialOffset: initialStepProxy
-                    )
-                    if refined.ncc > 0.35 {
-                        refinedOffsets[i + 1] = refinedOffsets[i] + (refined.offset / proxyScale)
-                    } else {
-                        refinedOffsets[i + 1] = refinedOffsets[i] + (consecutiveOffsets[i + 1] - consecutiveOffsets[i])
-                    }
-                }
-                consecutiveOffsets = refinedOffsets
-            }
-
-            let anchorPos = consecutiveOffsets[anchorIndex]
-            for i in 0..<count {
-                projOffsets[i] = consecutiveOffsets[i] - anchorPos
-                // Clamp residual roll tightly in curved projections so straight horizons don't twist.
-                localRolls[i] = max(-0.12, min(0.12, localRolls[i]))
-            }
-        }
-
-        // 5. Combined horizon angle: automatic drift leveling + explicit user `request.horizonAngleDegrees`.
+        // 5. Combined post-projection horizon rotation angle:
+        //    - Cylindrical & spherical already have 3D wave straightening baked into `R_i`, so only user tilt applies.
+        //    - Planar applies automatic horizontal drift leveling + user tilt.
         let userHorizonRad = request.horizonAngleDegrees * .pi / 180.0
-        let totalHorizonRad = registration.autoLevelRadians + userHorizonRad
+        let totalHorizonRad: Double = (resolvedProjection == .planar)
+            ? (registration.autoLevelRadians + userHorizonRad)
+            : userHorizonRad
 
         // 6. Compute unrotated bounding box at unit scale (`frameScale = 1.0`) across all frames.
         let initialFrames: [PanoramaFrameGeometry] = (0..<count).map { i in
@@ -142,15 +118,15 @@ internal enum PanoramaProjectionSolver {
             let h = decodedImages[i].height
             let fwdH = registration.homographiesToAnchor[i]
             let invH = PanoramaRegistrationEngine.invertHomography(fwdH) ?? matrix_identity_double3x3
+            let fSource = refinedFocalPx * (Double(max(w, h)) / max(refLongestPx, 1.0))
             return PanoramaFrameGeometry(
                 index: i,
                 sourceWidth: w,
                 sourceHeight: h,
                 forwardHomography: fwdH,
                 inverseHomography: invH,
-                projectedOffsetX: projOffsets[i].x,
-                projectedOffsetY: projOffsets[i].y,
-                localRollRadians: localRolls[i],
+                rotationMatrix: straightenedRotations[i],
+                sourceFocalLengthPixels: fSource,
                 frameScale: 1.0,
                 linearGain: SIMD3<Float>(1, 1, 1),
                 canvasBounds: .zero
@@ -160,7 +136,7 @@ internal enum PanoramaProjectionSolver {
         let unrotatedRect = computeUnrotatedBounds(
             frames: initialFrames,
             projection: resolvedProjection,
-            focalLength: baseFocalLengthPx
+            focalLength: refinedFocalPx
         )
         guard unrotatedRect.width > 16, unrotatedRect.height > 16,
               unrotatedRect.width.isFinite, unrotatedRect.height.isFinite else {
@@ -173,11 +149,11 @@ internal enum PanoramaProjectionSolver {
         let unrotCX = unrotatedRect.midX
         let unrotCY = unrotatedRect.midY
 
-        // 7. Compute rotated bounding box after applying horizon leveling rotation.
+        // 7. Compute rotated bounding box after applying horizon rotation.
         let rawRotatedSize = computeRotatedBoundsSize(
             frames: initialFrames,
             projection: resolvedProjection,
-            focalLength: baseFocalLengthPx,
+            focalLength: refinedFocalPx,
             unrotatedCenterX: unrotCX,
             unrotatedCenterY: unrotCY,
             horizonRadians: totalHorizonRad
@@ -200,13 +176,14 @@ internal enum PanoramaProjectionSolver {
 
         let finalWidth = max(16, Int((rawRotatedSize.width * canvasScale).rounded(.up)))
         let finalHeight = max(16, Int((rawRotatedSize.height * canvasScale).rounded(.up)))
-        let scaledFocal = max(16.0, baseFocalLengthPx * canvasScale)
+        let scaledFocal = max(16.0, refinedFocalPx * canvasScale)
         let scaledUnrotCX = unrotCX * canvasScale
         let scaledUnrotCY = unrotCY * canvasScale
         let canvasCX = Double(finalWidth) * 0.5
         let canvasCY = Double(finalHeight) * 0.5
 
-        // Scale planar homographies and cylindrical/spherical offsets into final canvas pixel units.
+        // Scale planar homographies into final canvas pixel units; 3D rotations remain unit-scale
+        // while `scaledFocal` scales the cylinder/sphere projection radius cleanly.
         let scaleM = simd_double3x3(
             SIMD3<Double>(canvasScale, 0, 0),
             SIMD3<Double>(0, canvasScale, 0),
@@ -226,9 +203,8 @@ internal enum PanoramaProjectionSolver {
                 sourceHeight: f.sourceHeight,
                 forwardHomography: scaledFwdH,
                 inverseHomography: scaledInvH,
-                projectedOffsetX: f.projectedOffsetX * canvasScale,
-                projectedOffsetY: f.projectedOffsetY * canvasScale,
-                localRollRadians: f.localRollRadians,
+                rotationMatrix: f.rotationMatrix,
+                sourceFocalLengthPixels: f.sourceFocalLengthPixels,
                 frameScale: canvasScale,
                 linearGain: SIMD3<Float>(1, 1, 1),
                 canvasBounds: .zero
@@ -260,11 +236,12 @@ internal enum PanoramaProjectionSolver {
             unrotatedCenterY: scaledUnrotCY,
             estimatedHorizontalFOVDegrees: estimatedFOVXDeg,
             estimatedVerticalFOVDegrees: estimatedFOVYDeg,
+            vignette: .identity,
             frames: finalFrames
         )
     }
 
-    // MARK: - Exact Forward & Inverse Projection Math (Mirrors PanoramaShaders.swift)
+    // MARK: - Exact Forward & Inverse Projection Math (Mirrors PanoramaShaders.swift 1:1)
 
     /// Maps a source frame pixel `(sx, sy)` into unrotated projected canvas coordinates `(u, v)`.
     ///
@@ -273,7 +250,7 @@ internal enum PanoramaProjectionSolver {
     ///   sy: Source Y pixel coordinate.
     ///   frame: Frame geometry descriptor.
     ///   projection: Resolved projection mode.
-    ///   focalLength: Working focal length in pixels.
+    ///   focalLength: Working canvas focal length in pixels (cylinder/sphere radius).
     ///
     /// Returns:
     ///   Unrotated projected coordinate `(u, v)`, or `nil` if behind the camera plane.
@@ -292,30 +269,68 @@ internal enum PanoramaProjectionSolver {
             return SIMD2<Double>(p.x / p.z, p.y / p.z)
 
         case .cylindrical:
-            let px = (sx - Double(frame.sourceWidth) * 0.5) * frame.frameScale
-            let py = (sy - Double(frame.sourceHeight) * 0.5) * frame.frameScale
-            let theta = atan2(px, focalLength)
-            let rx = focalLength * theta
-            let ry = py * cos(theta)
-            let cosR = cos(frame.localRollRadians)
-            let sinR = sin(frame.localRollRadians)
-            let du = rx * cosR - ry * sinR
-            let dv = rx * sinR + ry * cosR
-            return SIMD2<Double>(du + frame.projectedOffsetX, dv + frame.projectedOffsetY)
+            let camRay = SIMD3<Double>(
+                sx - Double(frame.sourceWidth) * 0.5,
+                sy - Double(frame.sourceHeight) * 0.5,
+                frame.sourceFocalLengthPixels
+            )
+            let w = frame.rotationMatrix * camRay
+            let xz = hypot(w.x, w.z)
+            guard xz > 1e-6 else { return nil }
+            let theta = atan2(w.x, w.z)
+            let u = focalLength * theta
+            let v = focalLength * (w.y / xz)
+            return SIMD2<Double>(u, v)
 
         case .spherical:
-            let px = (sx - Double(frame.sourceWidth) * 0.5) * frame.frameScale
-            let py = (sy - Double(frame.sourceHeight) * 0.5) * frame.frameScale
-            let theta = atan2(px, focalLength)
-            let phi = atan2(py, hypot(px, focalLength))
-            let rx = focalLength * theta
-            let ry = focalLength * phi
-            let cosR = cos(frame.localRollRadians)
-            let sinR = sin(frame.localRollRadians)
-            let du = rx * cosR - ry * sinR
-            let dv = rx * sinR + ry * cosR
-            return SIMD2<Double>(du + frame.projectedOffsetX, dv + frame.projectedOffsetY)
+            let camRay = SIMD3<Double>(
+                sx - Double(frame.sourceWidth) * 0.5,
+                sy - Double(frame.sourceHeight) * 0.5,
+                frame.sourceFocalLengthPixels
+            )
+            let w = frame.rotationMatrix * camRay
+            let xz = hypot(w.x, w.z)
+            let rLen = hypot(xz, w.y)
+            guard rLen > 1e-6 else { return nil }
+            let theta = atan2(w.x, w.z)
+            let phi = atan2(w.y, xz)
+            return SIMD2<Double>(focalLength * theta, focalLength * phi)
         }
+    }
+
+    /// Maps a source frame pixel `(sx, sy)` all the way into final rotated output canvas coordinates.
+    ///
+    /// Args:
+    ///   sx: Source X pixel coordinate.
+    ///   sy: Source Y pixel coordinate.
+    ///   frame: Frame geometry descriptor.
+    ///   layout: Active panorama canvas layout.
+    ///
+    /// Returns:
+    ///   Output canvas coordinates `(canvasX, canvasY)`, or `nil` if projection is degenerate.
+    @inline(__always)
+    static func forwardProjectToCanvas(
+        sx: Double,
+        sy: Double,
+        frame: PanoramaFrameGeometry,
+        layout: PanoramaCanvasLayout
+    ) -> SIMD2<Double>? {
+        guard let u = forwardProjectUnrotated(
+            sx: sx,
+            sy: sy,
+            frame: frame,
+            projection: layout.resolvedProjection,
+            focalLength: layout.focalLengthPixels
+        ) else {
+            return nil
+        }
+        let cosH = cos(layout.horizonRadians)
+        let sinH = sin(layout.horizonRadians)
+        let dx = u.x - layout.unrotatedCenterX
+        let dy = u.y - layout.unrotatedCenterY
+        let cx = (dx * cosH - dy * sinH) + layout.canvasCenterX
+        let cy = (dx * sinH + dy * cosH) + layout.canvasCenterY
+        return SIMD2<Double>(cx, cy)
     }
 
     /// Maps an output canvas pixel `(canvasX, canvasY)` back to continuous source frame pixel `(sx, sy)`.
@@ -355,43 +370,30 @@ internal enum PanoramaProjectionSolver {
             sy = p.y / p.z
 
         case .cylindrical:
-            let du = ux - frame.projectedOffsetX
-            let dv = vy - frame.projectedOffsetY
-            let cosR = cos(frame.localRollRadians)
-            let sinR = sin(frame.localRollRadians)
-            let rx = du * cosR + dv * sinR
-            let ry = -du * sinR + dv * cosR
-            let theta = rx / max(layout.focalLengthPixels, 1.0)
-            guard abs(theta) < 1.36 else { return nil }
-            let cosT = cos(theta)
-            guard cosT > 0.15 else { return nil }
-            let px = layout.focalLengthPixels * tan(theta)
-            let py = ry / cosT
-            sx = px / max(frame.frameScale, 1e-5) + Double(frame.sourceWidth) * 0.5
-            sy = py / max(frame.frameScale, 1e-5) + Double(frame.sourceHeight) * 0.5
+            let invF = 1.0 / max(layout.focalLengthPixels, 1.0)
+            let theta = ux * invF
+            let h = vy * invF
+            guard abs(theta) <= .pi else { return nil }
+            let worldRay = SIMD3<Double>(sin(theta), h, cos(theta))
+            let camRay = frame.rotationMatrix.transpose * worldRay
+            let camLen = simd_length(camRay)
+            guard camLen > 1e-6, camRay.z > 0.15 * camLen else { return nil }
+            let invZ = frame.sourceFocalLengthPixels / camRay.z
+            sx = camRay.x * invZ + Double(frame.sourceWidth) * 0.5
+            sy = camRay.y * invZ + Double(frame.sourceHeight) * 0.5
 
         case .spherical:
-            let du = ux - frame.projectedOffsetX
-            let dv = vy - frame.projectedOffsetY
-            let cosR = cos(frame.localRollRadians)
-            let sinR = sin(frame.localRollRadians)
-            let rx = du * cosR + dv * sinR
-            let ry = -du * sinR + dv * cosR
-            let theta = rx / max(layout.focalLengthPixels, 1.0)
-            let phi = ry / max(layout.focalLengthPixels, 1.0)
-            guard abs(theta) < 1.36, abs(phi) < 1.36 else { return nil }
+            let invF = 1.0 / max(layout.focalLengthPixels, 1.0)
+            let theta = ux * invF
+            let phi = vy * invF
+            guard abs(theta) <= .pi, abs(phi) < (.pi * 0.495) else { return nil }
             let cosPhi = cos(phi)
-            let sinPhi = sin(phi)
-            let cosTheta = cos(theta)
-            let sinTheta = sin(theta)
-            let rayX = cosPhi * sinTheta
-            let rayY = sinPhi
-            let rayZ = cosPhi * cosTheta
-            guard rayZ > 0.15 else { return nil }
-            let px = layout.focalLengthPixels * (rayX / rayZ)
-            let py = layout.focalLengthPixels * (rayY / rayZ)
-            sx = px / max(frame.frameScale, 1e-5) + Double(frame.sourceWidth) * 0.5
-            sy = py / max(frame.frameScale, 1e-5) + Double(frame.sourceHeight) * 0.5
+            let worldRay = SIMD3<Double>(cosPhi * sin(theta), sin(phi), cosPhi * cos(theta))
+            let camRay = frame.rotationMatrix.transpose * worldRay
+            guard camRay.z > 0.15 else { return nil }
+            let invZ = frame.sourceFocalLengthPixels / camRay.z
+            sx = camRay.x * invZ + Double(frame.sourceWidth) * 0.5
+            sy = camRay.y * invZ + Double(frame.sourceHeight) * 0.5
         }
 
         guard sx >= 0.5, sy >= 0.5,
@@ -402,80 +404,553 @@ internal enum PanoramaProjectionSolver {
         return SIMD2<Double>(sx, sy)
     }
 
-    // MARK: - Private Geometry Helpers
+    // MARK: - 3D Spherical Rotation Bundle Adjustment (R_i ∈ SO(3), f)
 
-    private static func estimateFocalLengthMM(assets: [PhotoAsset]) -> Double {
-        let valid = assets.compactMap(\.metadata.focalLengthMM).filter { $0 >= 8.0 && $0 <= 1200.0 }.sorted()
-        guard !valid.isEmpty else {
-            return 35.0 // Standard default when EXIF focal length is absent.
-        }
-        return valid[valid.count / 2]
+    private struct BundleResidualSample {
+        let fromIndex: Int
+        let toIndex: Int
+        let fromPt: SIMD2<Double>
+        let toPt: SIMD2<Double>
+        let weight: Double
     }
 
-    private static func projectedArcStep(
-        delta: SIMD2<Double>,
-        focalLength: Double,
-        projection: PanoramaProjection
-    ) -> SIMD2<Double> {
-        let theta = atan2(delta.x, focalLength)
-        let du = focalLength * theta
-        let dv: Double
-        if projection == .spherical {
-            let phi = atan2(delta.y, hypot(delta.x, focalLength))
-            dv = focalLength * phi
-        } else {
-            dv = delta.y * cos(theta)
+    /// Solves per-frame 3D camera rotations `R_i ∈ SO(3)` and refined focal length `f` via
+    /// Maximum Spanning Tree initialization followed by Huber-weighted Levenberg-Marquardt
+    /// over all pairwise + cross-row matched RANSAC feature rays.
+    private static func solve3DRotationBundle(
+        frameSizes: [(width: Double, height: Double)],
+        anchorIndex: Int,
+        edges: [PairwiseRegistration],
+        initialFocalPx: Double,
+        hasEXIFFocal: Bool
+    ) -> (rotations: [simd_double3x3], focalLengthPixels: Double) {
+        let n = frameSizes.count
+        let refLongest = max(frameSizes[anchorIndex].width, frameSizes[anchorIndex].height)
+        let fMin = hasEXIFFocal ? max(refLongest * 0.30, initialFocalPx * 0.65) : max(refLongest * 0.35, 64.0)
+        let fMax = hasEXIFFocal ? min(refLongest * 24.0, initialFocalPx * 1.55) : max(refLongest * 14.0, initialFocalPx * 2.5)
+        var focal = max(fMin, min(fMax, initialFocalPx))
+
+        @inline(__always)
+        func frameFocal(_ i: Int, _ baseF: Double) -> Double {
+            let longest = max(frameSizes[i].width, frameSizes[i].height)
+            return baseF * (longest / max(refLongest, 1.0))
         }
-        return SIMD2<Double>(du, dv)
-    }
 
-    private static func warpProxyToCurve(
-        _ proxy: PanoramaLinearImage,
-        focalLength: Double,
-        roll: Double,
-        projection: PanoramaProjection
-    ) -> PanoramaLinearImage {
-        var out = PanoramaLinearImage(width: proxy.width, height: proxy.height)
-        let cx = Double(proxy.width) * 0.5
-        let cy = Double(proxy.height) * 0.5
-        let cosR = cos(roll)
-        let sinR = sin(roll)
-        let f = max(16.0, focalLength)
+        @inline(__always)
+        func intrinsicK(_ i: Int, _ baseF: Double) -> simd_double3x3 {
+            let fi = frameFocal(i, baseF)
+            let cx = frameSizes[i].width * 0.5
+            let cy = frameSizes[i].height * 0.5
+            return simd_double3x3(
+                SIMD3<Double>(fi, 0, 0),
+                SIMD3<Double>(0, fi, 0),
+                SIMD3<Double>(cx, cy, 1)
+            )
+        }
 
-        for y in 0..<proxy.height {
-            let dv = Double(y) + 0.5 - cy
-            for x in 0..<proxy.width {
-                let du = Double(x) + 0.5 - cx
-                let rx = du * cosR + dv * sinR
-                let ry = -du * sinR + dv * cosR
-                let theta = rx / f
-                guard abs(theta) < 1.35 else { continue }
-                let sx: Double
-                let sy: Double
-                if projection == .cylindrical {
-                    let cosT = cos(theta)
-                    guard cosT > 0.15 else { continue }
-                    sx = f * tan(theta) + cx
-                    sy = ry / cosT + cy
-                } else {
-                    let phi = ry / f
-                    guard abs(phi) < 1.35 else { continue }
-                    let rayZ = cos(phi) * cos(theta)
-                    guard rayZ > 0.15 else { continue }
-                    sx = f * (cos(phi) * sin(theta) / rayZ) + cx
-                    sy = f * (sin(phi) / rayZ) + cy
+        @inline(__always)
+        func invIntrinsicK(_ i: Int, _ baseF: Double) -> simd_double3x3 {
+            let invF = 1.0 / max(frameFocal(i, baseF), 1.0)
+            let cx = frameSizes[i].width * 0.5
+            let cy = frameSizes[i].height * 0.5
+            return simd_double3x3(
+                SIMD3<Double>(invF, 0, 0),
+                SIMD3<Double>(0, invF, 0),
+                SIMD3<Double>(-cx * invF, -cy * invF, 1)
+            )
+        }
+
+        // 1. Initialize R_i ∈ SO(3) along a confidence-weighted Maximum Spanning Tree rooted at anchorIndex.
+        //    For edge (a -> b) with H_{a->b} ≈ K_b R_b^T R_a K_a^{-1}, relative rotation is R_{rel} = R_b^T R_a.
+        var rotations = [simd_double3x3](repeating: matrix_identity_double3x3, count: n)
+        var visited = [Bool](repeating: false, count: n)
+        visited[anchorIndex] = true
+
+        var adj: [[(neighbor: Int, relR: simd_double3x3, weight: Double)]] = Array(repeating: [], count: n)
+        for edge in edges {
+            let a = edge.fromIndex
+            let b = edge.toIndex
+            let rawRel = invIntrinsicK(b, focal) * edge.homography * intrinsicK(a, focal)
+            let relR = projectToSO3(rawRel) // ≈ R_b^T * R_a => R_a = R_b * relR, R_b = R_a * relR^T
+            let weight = Double(edge.inlierCount) * 0.5 + max(0.05, edge.nccScore) * max(0.05, edge.overlapRatio) * 20.0
+            adj[b].append((neighbor: a, relR: relR, weight: weight))
+            adj[a].append((neighbor: b, relR: relR.transpose, weight: weight))
+        }
+
+        for _ in 1..<n {
+            var bestParent = -1
+            var bestChild = -1
+            var bestRel = matrix_identity_double3x3
+            var bestW = -Double.greatestFiniteMagnitude
+            for u in 0..<n where visited[u] {
+                for item in adj[u] where !visited[item.neighbor] {
+                    if item.weight > bestW {
+                        bestW = item.weight
+                        bestParent = u
+                        bestChild = item.neighbor
+                        bestRel = item.relR
+                    }
                 }
-                if sx >= 0, sy >= 0, sx <= Double(proxy.width - 1), sy <= Double(proxy.height - 1) {
-                    let sample = proxy.sampleBilinear(x: sx, y: sy)
-                    let base = (y * out.width + x) * 4
-                    out.pixels[base + 0] = sample.x
-                    out.pixels[base + 1] = sample.y
-                    out.pixels[base + 2] = sample.z
-                    out.pixels[base + 3] = 1.0
+            }
+            guard bestParent >= 0, bestChild >= 0 else { break }
+            visited[bestChild] = true
+            rotations[bestChild] = projectToSO3(rotations[bestParent] * bestRel)
+        }
+
+        // 2. Gather matched RANSAC inlier correspondences across ALL edges (consecutive + cross-row).
+        //    For low-texture / synthetic edges with fewer than 6 Harris matches, add a compact 3x3 grid
+        //    of verified homography correspondences so LM remains rock-solid on every edge.
+        var samples: [BundleResidualSample] = []
+        samples.reserveCapacity(edges.count * 64)
+        for edge in edges {
+            let a = edge.fromIndex
+            let b = edge.toIndex
+            if edge.inlierMatches.count >= 6 {
+                // Subsample evenly if an edge has an unusually huge match count (> 80) to keep LM < 5 ms.
+                let strideStep = max(1, edge.inlierMatches.count / 80)
+                var idx = 0
+                while idx < edge.inlierMatches.count {
+                    let m = edge.inlierMatches[idx]
+                    samples.append(BundleResidualSample(
+                        fromIndex: a,
+                        toIndex: b,
+                        fromPt: m.fromPoint,
+                        toPt: m.toPoint,
+                        weight: max(0.35, Double(m.confidence))
+                    ))
+                    idx += strideStep
+                }
+            } else {
+                // Keep real inliers at full weight plus verified overlap anchors from `edge.homography`.
+                for m in edge.inlierMatches {
+                    samples.append(BundleResidualSample(
+                        fromIndex: a,
+                        toIndex: b,
+                        fromPt: m.fromPoint,
+                        toPt: m.toPoint,
+                        weight: max(0.4, Double(m.confidence))
+                    ))
+                }
+                let srcW = frameSizes[a].width
+                let srcH = frameSizes[a].height
+                let dstW = frameSizes[b].width
+                let dstH = frameSizes[b].height
+                for gy in 1...4 {
+                    let sy = srcH * (Double(gy) / 5.0)
+                    for gx in 1...4 {
+                        let sx = srcW * (Double(gx) / 5.0)
+                        let p = edge.homography * SIMD3<Double>(sx, sy, 1.0)
+                        guard p.z > 1e-5 else { continue }
+                        let dx = p.x / p.z
+                        let dy = p.y / p.z
+                        if dx >= dstW * 0.05 && dx <= dstW * 0.95 && dy >= dstH * 0.05 && dy <= dstH * 0.95 {
+                            samples.append(BundleResidualSample(
+                                fromIndex: a,
+                                toIndex: b,
+                                fromPt: SIMD2<Double>(sx, sy),
+                                toPt: SIMD2<Double>(dx, dy),
+                                weight: 0.45
+                            ))
+                        }
+                    }
                 }
             }
         }
-        return out
+
+        guard !samples.isEmpty, n >= 2 else {
+            return (rotations, focal)
+        }
+
+        // Map frame index -> parameter block index (skipping anchored frame `anchorIndex`).
+        var paramSlot = [Int](repeating: -1, count: n)
+        var nextSlot = 0
+        for i in 0..<n where i != anchorIndex {
+            paramSlot[i] = nextSlot
+            nextSlot += 3
+        }
+        let focalParamIndex = nextSlot
+        let totalParams = focalParamIndex + 1
+
+        // Huber threshold scaled to sensor size (~0.35% of longest edge, e.g., ~20 px at 6000 px, ~3 px at 800 px).
+        let huberDelta = max(2.0, refLongest * 0.0035)
+        let invNormPx = 1.0 / max(refLongest, 1.0)
+        // Soft EXIF focal prior in log-focal space so narrow sweeps cannot drift focal length wildly.
+        let focalPriorWeight = hasEXIFFocal ? 2.5 : 0.15
+
+        @inline(__always)
+        func reprojectionResidual(
+            sample: BundleResidualSample,
+            rots: [simd_double3x3],
+            baseF: Double
+        ) -> SIMD2<Double>? {
+            let a = sample.fromIndex
+            let b = sample.toIndex
+            let fa = frameFocal(a, baseF)
+            let fb = frameFocal(b, baseF)
+            let ca = SIMD3<Double>(
+                sample.fromPt.x - frameSizes[a].width * 0.5,
+                sample.fromPt.y - frameSizes[a].height * 0.5,
+                fa
+            )
+            let cb = rots[b].transpose * (rots[a] * ca)
+            guard cb.z > 1e-3 else { return nil }
+            let predX = fb * (cb.x / cb.z) + frameSizes[b].width * 0.5
+            let predY = fb * (cb.y / cb.z) + frameSizes[b].height * 0.5
+            return SIMD2<Double>(predX - sample.toPt.x, predY - sample.toPt.y)
+        }
+
+        func evaluateCost(rots: [simd_double3x3], baseF: Double) -> Double {
+            var total = 0.0
+            for s in samples {
+                guard let r = reprojectionResidual(sample: s, rots: rots, baseF: baseF) else {
+                    total += s.weight * 10.0
+                    continue
+                }
+                let e = simd_length(r)
+                let huber: Double
+                if e <= huberDelta {
+                    huber = 0.5 * e * e
+                } else {
+                    huber = huberDelta * (e - 0.5 * huberDelta)
+                }
+                total += s.weight * huber * (invNormPx * invNormPx)
+            }
+            let logDiff = log(baseF / max(initialFocalPx, 1.0))
+            total += 0.5 * focalPriorWeight * logDiff * logDiff
+            return total
+        }
+
+        // 3. Damped Levenberg-Marquardt iterations over (R_i, log f).
+        var currentCost = evaluateCost(rots: rotations, baseF: focal)
+        var lambda = 1e-2
+        let epsRot = 1e-5
+        let epsLogF = 1e-4
+
+        let rotPerturbations: [simd_double3x3] = [
+            rodriguesMatrix(SIMD3<Double>(epsRot, 0, 0)),
+            rodriguesMatrix(SIMD3<Double>(0, epsRot, 0)),
+            rodriguesMatrix(SIMD3<Double>(0, 0, epsRot))
+        ]
+
+        var jtj = [Double](repeating: 0, count: totalParams * totalParams)
+        var jtr = [Double](repeating: 0, count: totalParams)
+
+        for _ in 0..<14 {
+            for idx in 0..<jtj.count { jtj[idx] = 0 }
+            for idx in 0..<jtr.count { jtr[idx] = 0 }
+
+            let focalPerturbed = focal * exp(epsLogF)
+
+            for s in samples {
+                guard let r0 = reprojectionResidual(sample: s, rots: rotations, baseF: focal) else { continue }
+                let err = simd_length(r0)
+                let huberW = (err <= huberDelta) ? 1.0 : (huberDelta / max(err, 1e-9))
+                let w = s.weight * huberW * (invNormPx * invNormPx)
+
+                let a = s.fromIndex
+                let b = s.toIndex
+                let slotA = paramSlot[a]
+                let slotB = paramSlot[b]
+
+                // Collect active parameter indices and 2-vector Jacobian columns for this residual.
+                var activeCols: [(index: Int, jac: SIMD2<Double>)] = []
+                activeCols.reserveCapacity(7)
+
+                if slotA >= 0 {
+                    let origA = rotations[a]
+                    for axis in 0..<3 {
+                        var tmpA = rotations
+                        tmpA[a] = rotPerturbations[axis] * origA
+                        if let rp = reprojectionResidual(sample: s, rots: tmpA, baseF: focal) {
+                            activeCols.append((slotA + axis, (rp - r0) / epsRot))
+                        }
+                    }
+                }
+                if slotB >= 0 {
+                    let origB = rotations[b]
+                    for axis in 0..<3 {
+                        var tmpB = rotations
+                        tmpB[b] = rotPerturbations[axis] * origB
+                        if let rp = reprojectionResidual(sample: s, rots: tmpB, baseF: focal) {
+                            activeCols.append((slotB + axis, (rp - r0) / epsRot))
+                        }
+                    }
+                }
+                if let rpf = reprojectionResidual(sample: s, rots: rotations, baseF: focalPerturbed) {
+                    activeCols.append((focalParamIndex, (rpf - r0) / epsLogF))
+                }
+
+                // Accumulate symmetric normal equations (J^T W J) delta = -J^T W r.
+                for p in 0..<activeCols.count {
+                    let ci = activeCols[p].index
+                    let ji = activeCols[p].jac
+                    jtr[ci] -= w * simd_dot(ji, r0)
+                    for q in p..<activeCols.count {
+                        let cj = activeCols[q].index
+                        let jj = activeCols[q].jac
+                        let contrib = w * simd_dot(ji, jj)
+                        jtj[ci * totalParams + cj] += contrib
+                        if ci != cj {
+                            jtj[cj * totalParams + ci] += contrib
+                        }
+                    }
+                }
+            }
+
+            // Add log-focal EXIF prior normal equation contribution.
+            let logDiff = log(focal / max(initialFocalPx, 1.0))
+            jtj[focalParamIndex * totalParams + focalParamIndex] += focalPriorWeight
+            jtr[focalParamIndex] -= focalPriorWeight * logDiff
+
+            // Apply Levenberg-Marquardt diagonal damping.
+            var dampedA = jtj
+            for i in 0..<totalParams {
+                let diag = dampedA[i * totalParams + i]
+                dampedA[i * totalParams + i] = diag + lambda * max(diag, 1e-4) + 1e-7
+            }
+
+            guard let delta = PanoramaRegistrationEngine.solveLinearSystem(
+                matrix: dampedA,
+                rhs: jtr,
+                dimension: totalParams
+            ) else {
+                lambda *= 5.0
+                if lambda > 1e6 { break }
+                continue
+            }
+
+            // Build candidate update on SO(3) and positive focal length.
+            var candRots = rotations
+            var maxStep = 0.0
+            for i in 0..<n where paramSlot[i] >= 0 {
+                let k = paramSlot[i]
+                let omega = SIMD3<Double>(delta[k], delta[k + 1], delta[k + 2])
+                let stepNorm = simd_length(omega)
+                maxStep = max(maxStep, stepNorm)
+                // Clamp single-iteration rotation step to 0.25 rad for stability.
+                let clampedOmega = stepNorm > 0.25 ? omega * (0.25 / stepNorm) : omega
+                candRots[i] = projectToSO3(rodriguesMatrix(clampedOmega) * rotations[i])
+            }
+            let dLogF = max(-0.20, min(0.20, delta[focalParamIndex]))
+            maxStep = max(maxStep, abs(dLogF))
+            let candFocal = max(fMin, min(fMax, focal * exp(dLogF)))
+
+            let candCost = evaluateCost(rots: candRots, baseF: candFocal)
+            if candCost < currentCost {
+                rotations = candRots
+                focal = candFocal
+                let improvement = (currentCost - candCost) / max(currentCost, 1e-9)
+                currentCost = candCost
+                lambda = max(1e-5, lambda * 0.35)
+                if improvement < 1e-5 || maxStep < 1e-5 {
+                    break
+                }
+            } else {
+                lambda *= 5.0
+                if lambda > 1e6 { break }
+            }
+        }
+
+        return (rotations, focal)
+    }
+
+    /// Brown & Lowe (2007) §5 Automatic Panorama Straightening.
+    ///
+    /// Computes the covariance matrix of camera horizontal X-vectors `C = sum(x_i x_i^T)` and finds
+    /// the global vertical up/down axis as the eigenvector corresponding to the smallest eigenvalue,
+    /// eliminating pitched handheld sinusoidal horizon waves across wide sweeps.
+    private static func straightenHorizonWave(
+        rotations: [simd_double3x3],
+        isMultiRowGrid: Bool
+    ) -> [simd_double3x3] {
+        let n = rotations.count
+        guard n >= 2 else { return rotations }
+
+        var meanY = SIMD3<Double>.zero
+        var meanZ = SIMD3<Double>.zero
+        var cov = simd_double3x3(0)
+
+        for r in rotations {
+            let xVec = r.columns.0 // camera right axis in world
+            let yVec = r.columns.1 // camera down axis in world (top-left coordinates)
+            let zVec = r.columns.2 // camera optical viewing axis in world
+            meanY += yVec
+            meanZ += zVec
+            cov.columns.0 += xVec * xVec.x
+            cov.columns.1 += xVec * xVec.y
+            cov.columns.2 += xVec * xVec.z
+        }
+
+        let meanYNorm = simd_length(meanY) > 1e-6 ? simd_normalize(meanY) : SIMD3<Double>(0, 1, 0)
+        let meanZNorm = simd_length(meanZ) > 1e-6 ? simd_normalize(meanZ) : SIMD3<Double>(0, 0, 1)
+
+        // Eigendecompose symmetric covariance matrix C (sorted ascending: lambda0 <= lambda1 <= lambda2).
+        let (eigenvalues, eigenvectors) = symmetricEigen3x3(cov)
+
+        // Select vertical axis `e_y` (pointing downward in top-left coordinates):
+        // Use smallest eigenvector when cameras span a well-conditioned horizontal sweep plane
+        // and the estimated up-vector stays within 40° of mean camera vertical (guards vertical sweeps).
+        var eY = meanYNorm
+        if !isMultiRowGrid && eigenvalues.z > 1e-6 && (eigenvalues.y / eigenvalues.z) > 1e-3 {
+            var candidate = eigenvectors.columns.0
+            if simd_dot(candidate, meanYNorm) < 0 {
+                candidate = -candidate
+            }
+            if simd_dot(candidate, meanYNorm) > 0.76 {
+                eY = simd_normalize(candidate)
+            }
+        } else if isMultiRowGrid && eigenvalues.z > 1e-6 && (eigenvalues.y / eigenvalues.z) > 2e-3 {
+            var candidate = eigenvectors.columns.0
+            if simd_dot(candidate, meanYNorm) < 0 {
+                candidate = -candidate
+            }
+            if simd_dot(candidate, meanYNorm) > 0.85 {
+                eY = simd_normalize(candidate)
+            }
+        }
+
+        // Project mean viewing direction orthogonal to `eY` so panorama is centered at theta = 0.
+        var projZ = meanZNorm - eY * simd_dot(meanZNorm, eY)
+        if simd_length(projZ) < 1e-5 {
+            projZ = SIMD3<Double>(0, 0, 1) - eY * eY.z
+        }
+        let eZ = simd_normalize(projZ)
+        // Right-handed basis: eY × eZ = eX (matching (0,1,0) × (0,0,1) = (1,0,0)).
+        let eX = simd_normalize(simd_cross(eY, eZ))
+        let orthoY = simd_normalize(simd_cross(eZ, eX))
+
+        // R_straighten has rows [eX^T; orthoY^T; eZ^T] so R_straighten * eX = (1,0,0), etc.
+        let rStraighten = simd_double3x3(
+            SIMD3<Double>(eX.x, orthoY.x, eZ.x),
+            SIMD3<Double>(eX.y, orthoY.y, eZ.y),
+            SIMD3<Double>(eX.z, orthoY.z, eZ.z)
+        )
+
+        return rotations.map { projectToSO3(rStraighten * $0) }
+    }
+
+    // MARK: - Exact 3×3 Lie Group & Linear Algebra Helpers
+
+    /// Rodrigues exponential map `exp([w]_x) ∈ SO(3)`.
+    private static func rodriguesMatrix(_ w: SIMD3<Double>) -> simd_double3x3 {
+        let theta = simd_length(w)
+        if theta < 1e-10 {
+            return simd_double3x3(
+                SIMD3<Double>(1, w.z, -w.y),
+                SIMD3<Double>(-w.z, 1, w.x),
+                SIMD3<Double>(w.y, -w.x, 1)
+            )
+        }
+        let k = w / theta
+        let c = cos(theta)
+        let s = sin(theta)
+        let t = 1.0 - c
+        return simd_double3x3(
+            SIMD3<Double>(t * k.x * k.x + c, t * k.x * k.y + s * k.z, t * k.x * k.z - s * k.y),
+            SIMD3<Double>(t * k.x * k.y - s * k.z, t * k.y * k.y + c, t * k.y * k.z + s * k.x),
+            SIMD3<Double>(t * k.x * k.z + s * k.y, t * k.y * k.z - s * k.x, t * k.z * k.z + c)
+        )
+    }
+
+    /// Frobenius-optimal projection of an arbitrary 3×3 matrix onto `SO(3)` via polar decomposition
+    /// `R = M * (M^T M)^{-1/2}` using exact Jacobi symmetric eigendecomposition.
+    internal static func projectToSO3(_ m: simd_double3x3) -> simd_double3x3 {
+        var a = m
+        let detA = a.determinant
+        if !detA.isFinite || abs(detA) < 1e-12 {
+            return matrix_identity_double3x3
+        }
+        if detA < 0 {
+            a = simd_double3x3(-a.columns.0, -a.columns.1, -a.columns.2)
+        }
+        let s = a.transpose * a
+        let (evals, evecs) = symmetricEigen3x3(s)
+        let invSqrt0 = 1.0 / sqrt(max(evals.x, 1e-12))
+        let invSqrt1 = 1.0 / sqrt(max(evals.y, 1e-12))
+        let invSqrt2 = 1.0 / sqrt(max(evals.z, 1e-12))
+        let diagInvSqrt = simd_double3x3(
+            SIMD3<Double>(invSqrt0, 0, 0),
+            SIMD3<Double>(0, invSqrt1, 0),
+            SIMD3<Double>(0, 0, invSqrt2)
+        )
+        let uInv = evecs * diagInvSqrt * evecs.transpose
+        var r = a * uInv
+        if r.determinant < 0 {
+            r = simd_double3x3(-r.columns.0, -r.columns.1, -r.columns.2)
+        }
+        return r
+    }
+
+    /// Exact cyclic Jacobi eigendecomposition of a real symmetric 3×3 matrix.
+    ///
+    /// Returns eigenvalues `(λ0, λ1, λ2)` sorted ascending and orthonormal column eigenvectors `V`.
+    private static func symmetricEigen3x3(_ sym: simd_double3x3) -> (values: SIMD3<Double>, vectors: simd_double3x3) {
+        var a00 = sym.columns.0.x
+        var a11 = sym.columns.1.y
+        var a22 = sym.columns.2.z
+        var a01 = 0.5 * (sym.columns.0.y + sym.columns.1.x)
+        var a02 = 0.5 * (sym.columns.0.z + sym.columns.2.x)
+        var a12 = 0.5 * (sym.columns.1.z + sym.columns.2.y)
+
+        var v0 = SIMD3<Double>(1, 0, 0)
+        var v1 = SIMD3<Double>(0, 1, 0)
+        var v2 = SIMD3<Double>(0, 0, 1)
+
+        func jacobiRotate(
+            _ p: inout Double,
+            _ q: inout Double,
+            _ pq: inout Double,
+            _ pr: inout Double,
+            _ qr: inout Double,
+            _ vp: inout SIMD3<Double>,
+            _ vq: inout SIMD3<Double>
+        ) {
+            guard abs(pq) > 1e-14 else { return }
+            let tau = (q - p) / (2.0 * pq)
+            let t = (tau >= 0 ? 1.0 : -1.0) / (abs(tau) + sqrt(1.0 + tau * tau))
+            let c = 1.0 / sqrt(1.0 + t * t)
+            let s = t * c
+            let newP = p - t * pq
+            let newQ = q + t * pq
+            let newPR = c * pr - s * qr
+            let newQR = s * pr + c * qr
+            p = newP
+            q = newQ
+            pq = 0.0
+            pr = newPR
+            qr = newQR
+            let newVP = c * vp - s * vq
+            let newVQ = s * vp + c * vq
+            vp = newVP
+            vq = newVQ
+        }
+
+        for _ in 0..<18 {
+            jacobiRotate(&a00, &a11, &a01, &a02, &a12, &v0, &v1)
+            jacobiRotate(&a00, &a22, &a02, &a01, &a12, &v0, &v2)
+            jacobiRotate(&a11, &a22, &a12, &a01, &a02, &v1, &v2)
+            if abs(a01) + abs(a02) + abs(a12) < 1e-13 {
+                break
+            }
+        }
+
+        var pairs: [(Double, SIMD3<Double>)] = [(a00, v0), (a11, v1), (a22, v2)]
+        pairs.sort { $0.0 < $1.0 }
+        let vecs = simd_double3x3(pairs[0].1, pairs[1].1, pairs[2].1)
+        return (SIMD3<Double>(pairs[0].0, pairs[1].0, pairs[2].0), vecs)
+    }
+
+    // MARK: - Private Geometry & EXIF Helpers
+
+    private static func estimateFocalLength35mm(assets: [PhotoAsset]) -> (focalMM: Double, hasEXIF: Bool) {
+        let valid = assets
+            .compactMap { $0.metadata.resolved35mmFocalLengthMM ?? $0.metadata.focalLengthMM }
+            .filter { $0 >= 8.0 && $0 <= 1600.0 }
+            .sorted()
+        guard !valid.isEmpty else {
+            return (35.0, false) // Standard default when EXIF focal length is absent.
+        }
+        return (valid[valid.count / 2], true)
     }
 
     private static func boundarySamples(width: Int, height: Int, steps: Int = 24) -> [SIMD2<Double>] {

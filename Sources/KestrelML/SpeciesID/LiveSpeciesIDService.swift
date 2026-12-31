@@ -48,10 +48,10 @@ private actor SpeciesRuntimeState {
             let resolved = try await loadTask.value
             if inFlightLoad?.version == version {
                 inFlightLoad = nil
+                self.loadedVersion = version
+                self.encoder = resolved.encoder
+                self.taxonomyBank = resolved.bank
             }
-            self.loadedVersion = version
-            self.encoder = resolved.encoder
-            self.taxonomyBank = resolved.bank
             return resolved
         } catch {
             if inFlightLoad?.version == version {
@@ -552,5 +552,14 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
     /// Clears cached online verification responses from memory and disk.
     public func clearOnlineVerificationCache() async {
         await onlineVerifier.clearCache()
+    }
+
+    /// Unloads idle BioCLIP 2.5 Core ML model parts and the 36k-taxon embedding matrix under Unified Memory pressure.
+    ///
+    /// Subsequent calls to `identifySpecies(for:preview:neighborAssets:)` lazily reload the active pack on demand,
+    /// preserving responsive desktop memory headroom per Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    public func purgeIdleRuntime() async {
+        await runtimeState.invalidate()
     }
 }

@@ -243,6 +243,11 @@ public final class ContextualWorkflowController {
 
     // MARK: - Focus Stack Preview & Task State
 
+    /// Selected Metal focus-fusion algorithm (`.natural` Guided Depth Map vs `.detailed` Linear Pyramid).
+    ///
+    /// Exposed in `ContextualGroupWorkflowHUD` per Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) as a compact two-segment control.
+    public var focusStackMode: FocusStackMode = .detailed
     public var focusPreviewMode: FocusStackPreviewMode = .result
     public var splitPosition: Double = 0.5
     public var hiddenMergedGroupIDs: Set<String> = []
@@ -256,6 +261,14 @@ public final class ContextualWorkflowController {
     public var panoramaProjection: PanoramaProjection = .auto
     public var horizonAngleDegrees: Double = 0.0
     public var panoramaAutoCrop: Bool = true
+    /// Content-preserving boundary warp strength in `0.0 ... 1.0` (`0% ... 100%`) that smoothly
+    /// pulls curved panorama borders toward the rectangular frame without cropping.
+    public var panoramaBoundaryWarp: Double = 0.0
+    /// Active canvas inspection mode for stitched panoramas (`.result` vs `.alignmentMap`).
+    ///
+    /// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    /// to mirror Focus Stack's inline canvas preview switcher.
+    public var panoramaPreviewMode: PanoramaPreviewMode = .result
     public var isStitchingPanorama: Bool = false
     public var activePanoramaGroupID: String?
     public var panoramaStageLabel: String = ""
@@ -415,7 +428,8 @@ public final class ContextualWorkflowController {
             groupID: group.id,
             assets: memberAssets,
             excludedAssetIDs: excluded,
-            referenceAssetID: group.primaryAssetID
+            referenceAssetID: group.primaryAssetID,
+            mode: focusStackMode
         )
         let primaryAsset = group.primaryAssetID.flatMap { assetLookup[$0] } ?? memberAssets.first
         let title = makeJobTitle(kind: .focusStack, primaryAsset: primaryAsset, itemCount: includedCount)
@@ -464,7 +478,8 @@ public final class ContextualWorkflowController {
             assets: memberAssets,
             projection: panoramaProjection,
             horizonAngleDegrees: horizonAngleDegrees,
-            autoCrop: panoramaAutoCrop
+            autoCrop: panoramaAutoCrop,
+            boundaryWarp: panoramaBoundaryWarp
         )
         let primaryAsset = group.primaryAssetID.flatMap { assetLookup[$0] } ?? memberAssets.first
         let title = makeJobTitle(kind: .panorama, primaryAsset: primaryAsset, itemCount: memberAssets.count)
@@ -670,6 +685,9 @@ public final class ContextualWorkflowController {
                     state.storePanoramaResult(result, for: targetGroupID)
                     self.hiddenMergedGroupIDs.remove(targetGroupID)
                     self.hiddenMergedGroupIDs.remove(jobSnapshot.groupID)
+                    if self.panoramaPreviewMode != .alignmentMap {
+                        self.panoramaPreviewMode = .result
+                    }
 
                     let summary = "Panorama (\(result.resolvedProjection.rawValue))"
                     self.finishRunningJob(
@@ -843,6 +861,7 @@ public final class ContextualWorkflowController {
         guard splitResult.count > 1,
               let idx = state.groupIndex(forID: group.id) else { return }
 
+        state.recordUserGroupMutation(forAssetIDs: group.assetIDs)
         let containingGroupID = splitResult.first(where: { $0.assetIDs.contains(assetID) })?.id ?? splitResult.first?.id
 
         applyGroupsMutation(
@@ -870,6 +889,7 @@ public final class ContextualWorkflowController {
             return
         }
 
+        state.recordUserGroupMutation(forAssetIDs: group.assetIDs + nextGroup.assetIDs)
         applyGroupsMutation(
             range: idx..<(idx + 2),
             replacementSlice: [merged],
@@ -1115,12 +1135,14 @@ public struct ContextualGroupWorkflowHUD: View {
                         : "Show merged focus stack preview"
                 )
 
+                focusStackModePicker()
+
                 Button("Re-Merge") {
                     controller.startFocusStackMerge(group: group, state: state)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Re-merge focus stack with current slice selection")
+                .help("Re-merge focus stack with current slice selection and fusion mode")
 
                 Button {
                     state.flagGroupMisclassification(
@@ -1169,6 +1191,8 @@ public struct ContextualGroupWorkflowHUD: View {
                 .controlSize(.small)
                 .help("Flag misclassified focus stack and convert to Burst")
 
+                focusStackModePicker()
+
                 Button {
                     controller.startFocusStackMerge(group: group, state: state)
                 } label: {
@@ -1181,6 +1205,23 @@ public struct ContextualGroupWorkflowHUD: View {
                 .help("Align and fuse included focus slices on Metal")
             }
         }
+    }
+
+    private func focusStackModePicker() -> some View {
+        Picker("Fusion Mode", selection: Binding(
+            get: { controller.focusStackMode },
+            set: { controller.focusStackMode = $0 }
+        )) {
+            ForEach(FocusStackMode.allCases) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .controlSize(.small)
+        .frame(width: 132)
+        .help("Natural (Guided Depth Map: smooth single-slice bokeh) vs Detailed (Linear Pyramid: crisp crossing hairs & twigs)")
+        .accessibilityLabel("Focus stack fusion mode")
     }
 
     // MARK: - Panorama HUD Controls
@@ -1287,7 +1328,54 @@ public struct ContextualGroupWorkflowHUD: View {
                 .toggleStyle(.checkbox)
                 .controlSize(.small)
 
+                HStack(spacing: 5) {
+                    Text("Warp")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .onTapGesture(count: 2) {
+                            controller.panoramaBoundaryWarp = 0.0
+                        }
+                    Slider(
+                        value: Binding(
+                            get: { controller.panoramaBoundaryWarp },
+                            set: { controller.panoramaBoundaryWarp = $0 }
+                        ),
+                        in: 0.0...1.0,
+                        step: 0.01
+                    )
+                    .controlSize(.mini)
+                    .frame(width: 64)
+                    .accessibilityLabel("Panorama boundary warp")
+                    .accessibilityValue("\(Int((controller.panoramaBoundaryWarp * 100.0).rounded())) percent")
+                    Text("\(Int((controller.panoramaBoundaryWarp * 100.0).rounded()))%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 32, alignment: .trailing)
+                        .onTapGesture(count: 2) {
+                            controller.panoramaBoundaryWarp = 0.0
+                        }
+                }
+                .help("Boundary Warp (0–100%): smoothly stretches curved panorama edges to fill the frame without cropping")
+
                 if stitchedResult != nil {
+                    Picker("Panorama Preview", selection: Binding(
+                        get: { controller.panoramaPreviewMode },
+                        set: { newMode in
+                            controller.panoramaPreviewMode = newMode
+                            controller.hiddenMergedGroupIDs.remove(group.id)
+                        }
+                    )) {
+                        ForEach(PanoramaPreviewMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                    .frame(width: 138)
+                    .help("Switch between stitched panorama and diagnostic Alignment, Seams & Matched Features map")
+                    .accessibilityLabel("Panorama preview mode")
+
                     Button {
                         controller.toggleMergedOverlayVisibility(for: group.id)
                     } label: {
@@ -1490,7 +1578,12 @@ public struct ContextualGroupWorkflowHUD: View {
 }
 
 /// Companion canvas overlay rendering merged `FocusStackResult` (Result, interactive Before/After
-/// Split wipe, and Focus Coverage Map) or stitched `PanoramaResult` over the Loupe canvas.
+/// Split wipe, and Focus Coverage Map) or stitched `PanoramaResult` (Result and diagnostic Alignment,
+/// Graph-Cut Seams & RANSAC Matched Features map) over the Loupe canvas.
+///
+/// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+/// with full 120 Hz two-finger trackpad panning and cursor-anchored pinch magnification across both
+/// rendered results and diagnostic maps.
 public struct MergedMasterCanvasOverlay: View {
     @Bindable var state: KestrelAppState
     private let controller: ContextualWorkflowController
@@ -1635,21 +1728,71 @@ public struct MergedMasterCanvasOverlay: View {
         }
     }
 
-    // MARK: - Stitched Panorama Result
+    // MARK: - Stitched Panorama Result & Diagnostic Alignment Map
 
+    @ViewBuilder
     private func panoramaOverlay(result: PanoramaResult) -> some View {
         ZStack(alignment: .topLeading) {
             Color(red: 0.118, green: 0.118, blue: 0.125)
-            zoomableImage(
-                result.stitchedImage,
-                accessibilityLabel: "Stitched \(result.resolvedProjection.rawValue) panorama"
-            )
-            Text("\(result.resolvedProjection.rawValue) · \(result.pixelWidth) × \(result.pixelHeight)")
-                .font(.caption.monospacedDigit().weight(.medium))
+
+            switch controller.panoramaPreviewMode {
+            case .result:
+                zoomableImage(
+                    result.stitchedImage,
+                    accessibilityLabel: "Stitched \(result.resolvedProjection.rawValue) panorama"
+                )
+                Text("\(result.resolvedProjection.rawValue) · \(result.pixelWidth) × \(result.pixelHeight)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(14)
+                    .allowsHitTesting(false)
+
+            case .alignmentMap:
+                zoomableImage(
+                    result.alignmentMapImage ?? result.stitchedImage,
+                    accessibilityLabel: "Panorama alignment seams and matched features map"
+                )
+                HStack(spacing: 8) {
+                    Text("Alignment & Seams · \(result.matchedFeatureCount) matched features · \(result.resolvedProjection.rawValue)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+
+                    Divider()
+                        .frame(height: 11)
+
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color.cyan)
+                            .frame(width: 6, height: 6)
+                        Text("Seams")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(Color.yellow)
+                            .frame(width: 6, height: 6)
+                        Text("RANSAC Matches")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                )
                 .padding(14)
+                .allowsHitTesting(false)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(
+                    "Alignment and seams diagnostic map, \(result.matchedFeatureCount) matched RANSAC features, \(result.resolvedProjection.rawValue) projection"
+                )
+            }
         }
         .environment(\.colorScheme, .dark)
     }

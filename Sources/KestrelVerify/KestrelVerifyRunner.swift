@@ -335,7 +335,7 @@ struct KestrelVerifyRunner {
             try expect(kestrelBin?.sightingGroupCount == 1 && kestrelBin?.totalFrameCount == 2, "Species distribution must count Sightings (Groups), not raw burst frames")
 
             try expect(state.hasMixedFormats == true, "Expected mixed RAW + JPG detection")
-            try expect(state.windowSubtitle == "1 Picked · 3 Photos · 2 Groups", "Unexpected windowSubtitle: \(state.windowSubtitle)")
+            try expect(state.windowSubtitle == "3 Photos · 2 Groups", "Unexpected windowSubtitle: \(state.windowSubtitle)")
 
             let z100 = state.true100PercentZoomScale()
             try expect(abs(z100 - 4.0) < 0.01, "Expected 6000px in 1500px drawable to have 4.0x 1:1 zoom, got \(z100)")

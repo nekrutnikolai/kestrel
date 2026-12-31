@@ -140,14 +140,16 @@ enum LiveServicesFactory {
     ) async throws -> CGImage {
         try Task.checkCancellation()
         let rendered: CGImage? = try await Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            guard let rawFilter = CIRAWFilter(imageURL: url) else { return nil }
-            return Self.renderRAWFilterTo16BitCGImage(
-                rawFilter,
-                orientation: nil,
-                targetMax: targetMax,
-                metalContext: metalContext
-            )
+            try autoreleasepool {
+                try Task.checkCancellation()
+                guard let rawFilter = CIRAWFilter(imageURL: url) else { return nil }
+                return Self.renderRAWFilterTo16BitCGImage(
+                    rawFilter,
+                    orientation: nil,
+                    targetMax: targetMax,
+                    metalContext: metalContext
+                )
+            }
         }.value
 
         if let rendered {
@@ -179,14 +181,16 @@ enum LiveServicesFactory {
     ) async throws -> CGImage {
         try Task.checkCancellation()
         let rendered: CGImage? = try await Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            guard let rawFilter = CIRAWFilter(imageData: data, identifierHint: identifierHint) else { return nil }
-            return Self.renderRAWFilterTo16BitCGImage(
-                rawFilter,
-                orientation: orientation,
-                targetMax: targetMax,
-                metalContext: metalContext
-            )
+            try autoreleasepool {
+                try Task.checkCancellation()
+                guard let rawFilter = CIRAWFilter(imageData: data, identifierHint: identifierHint) else { return nil }
+                return Self.renderRAWFilterTo16BitCGImage(
+                    rawFilter,
+                    orientation: orientation,
+                    targetMax: targetMax,
+                    metalContext: metalContext
+                )
+            }
         }.value
 
         if let rendered {
@@ -238,12 +242,17 @@ enum LiveServicesFactory {
             .outputColorSpace: displayP3,
             .cacheIntermediates: false
         ])
-        return ciContext.createCGImage(
+        let rendered = ciContext.createCGImage(
             output,
             from: output.extent.integral,
             format: .RGBA16,
             colorSpace: displayP3
         )
+        metalContext?.ciContext.clearCaches()
+        if metalContext == nil {
+            ciContext.clearCaches()
+        }
+        return rendered
     }
 }
 
@@ -504,7 +513,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
             if let fastTex = try? rawDecoder.uploadFastPreview(cgImage: cgImage, metalContext: metalContext) {
                 return RenderedFrame(
                     backendObject: fastTex.texture,
-                    previewCGImage: cgImage,
+                    previewCGImage: nil,
                     pixelWidth: fastTex.width,
                     pixelHeight: fastTex.height,
                     isFullSensor: false,
@@ -514,7 +523,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
             let tex = try await rawDecoder.upload(cgImage: cgImage, metalContext: metalContext)
             return RenderedFrame(
                 backendObject: tex.texture,
-                previewCGImage: cgImage,
+                previewCGImage: nil,
                 pixelWidth: tex.width,
                 pixelHeight: tex.height,
                 isFullSensor: false,
@@ -1097,12 +1106,31 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
     }
 
+    /// Purges all in-flight decode/prefetch tasks, GPU `TextureCache` entries, and Core Image intermediate caches.
     func clearCaches() {
         cancelAllInFlightWork()
         textureCache.removeAll()
+        metalContext?.ciContext.clearCaches()
     }
 
-    private func cancelAllInFlightWork() {
+    /// Trims GPU `TextureCache` to `targetBytes`, cancels background neighbor prefetch tasks, and clears Core Image caches.
+    ///
+    /// Preserves smooth Loupe responsiveness under Unified Memory pressure per
+    /// `https://developer.apple.com/design/human-interface-guidelines`.
+    ///
+    /// Args:
+    ///   targetBytes: Target byte ceiling for cached GPU textures (`<= 0` performs a full `clearCaches()`).
+    func trimCaches(targetBytes: Int) {
+        if targetBytes <= 0 {
+            clearCaches()
+            return
+        }
+        cancelPrefetchWork()
+        textureCache.trim(toBytes: targetBytes)
+        metalContext?.ciContext.clearCaches()
+    }
+
+    private func cancelPrefetchWork() {
         let activePrefetch = prefetchTasks.withLock { tasks -> [Task<Void, Never>] in
             let all = Array(tasks.values)
             tasks.removeAll()
@@ -1111,6 +1139,10 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         for task in activePrefetch {
             task.cancel()
         }
+    }
+
+    private func cancelAllInFlightWork() {
+        cancelPrefetchWork()
 
         let activeScrub = inFlightScrubTasks.withLock { tasks -> [Task<RenderedFrame, Error>] in
             let all = Array(tasks.values)

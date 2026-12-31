@@ -4,20 +4,22 @@ import Foundation
 import Metal
 import simd
 
-/// Rendered tiled panorama pixel output prior to optional auto-crop and `CGImage` wrapping.
+/// Rendered 16-bit Display P3 tiled panorama pixel output prior to optional boundary warp,
+/// auto-crop, and `CGImage` wrapping.
 internal struct PanoramaRenderedOutput: Sendable {
-    /// Display P3 RGBA8 pixel data (`width * height * 4` bytes, premultipliedLast).
-    let rgba8: [UInt8]
+    /// Display P3 16-bit RGBA pixel data (`width * height * 4` `UInt16` elements, premultipliedLast).
+    var rgba16: [UInt16]
     /// Exact binary pixel coverage mask (`width * height` bytes; `1` = covered, `0` = warp border).
-    let coverageMask: [UInt8]
+    var coverageMask: [UInt8]
     let width: Int
     let height: Int
 }
 
-/// GPU-accelerated Apple Silicon Metal tiled panorama warper and multi-band Laplacian pyramid blender.
+/// GPU-accelerated Apple Silicon Metal tiled panorama warper and 6-level multi-band Laplacian
+/// pyramid blender operating end-to-end at 16-bit precision.
 ///
 /// Renders arbitrary-width panoramas (including `> 16384` px wide sweeps) in bounded overlapping
-/// tiles (`2048 × 2048` inner + `64` px halo) so peak GPU texture allocations stay safely below
+/// tiles (`2048 × 2048` inner + `96` px halo) so peak GPU texture allocations stay safely below
 /// Metal's `16384` max texture dimension and Unified Memory working-set limits.
 internal final class MetalPanoramaTileBlender: @unchecked Sendable {
     private let device: MTLDevice
@@ -34,10 +36,10 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
     private let collapsePipeline: MTLComputePipelineState
     private let linearToDisplayPipeline: MTLComputePipelineState
 
-    /// Inner tile edge size in pixels (padded by `tilePadding` on each side for seamless pyramid blending).
+    /// Inner tile edge size in pixels (padded by `tilePadding` on each side for seamless 6-level pyramid blending).
     private let innerTileSize: Int = 2048
-    /// Pyramid overlap halo in pixels on each side of a tile (`2^5 = 32`, `64` px covers 5-6 levels cleanly).
-    private let tilePadding: Int = 64
+    /// Pyramid overlap halo in pixels on each side of a tile (`2^5 = 32`; `96` px covers 6 levels cleanly).
+    private let tilePadding: Int = 96
 
     /// Compiles all panorama compute pipelines on the provided Metal device.
     ///
@@ -78,19 +80,19 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         self.accumulatePipeline = try makePipeline("panoPyramidAccumulate")
         self.normalizePipeline = try makePipeline("panoPyramidNormalize")
         self.collapsePipeline = try makePipeline("panoPyramidCollapse")
-        self.linearToDisplayPipeline = try makePipeline("panoLinearToDisplayRGBA8")
+        self.linearToDisplayPipeline = try makePipeline("panoLinearToDisplayRGBA16")
     }
 
-    /// Warps and multi-band blends all source frames into a full-resolution tiled Display P3 output buffer.
+    /// Warps and multi-band blends all source frames into a full-resolution 16-bit Display P3 output buffer.
     ///
     /// Args:
-    ///   images: Full-resolution decoded source `CGImage` frames.
-    ///   layout: Resolved panorama canvas layout with gains populated.
-    ///   seamMap: Global minimum-energy seam ownership map.
+    ///   images: Full-resolution decoded source `CGImage` frames (8-bit or 16-bit).
+    ///   layout: Resolved panorama canvas layout with gains and vignette parameters populated.
+    ///   seamMap: Global Graph-Cut optimal seam ownership map.
     ///   onTileProgress: Optional progress callback `[0, 1]` emitted after each completed tile.
     ///
     /// Returns:
-    ///   A `PanoramaRenderedOutput` containing Display P3 RGBA8 pixels and exact coverage mask.
+    ///   A `PanoramaRenderedOutput` containing 16-bit Display P3 RGBA pixels and exact coverage mask.
     ///
     /// Throws:
     ///   `CancellationError` or `PanoramaError.renderFailed`.
@@ -110,9 +112,9 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         // Upload global seam ownership map once to a shared `.r32Sint` texture.
         let seamTex = try uploadSeamTexture(seamMap)
 
-        // Lazily upload source frames as needed, capping simultaneous uploaded textures to preserve RAM.
+        // Lazily upload 16-bit source frames as needed, capping simultaneous uploaded textures to preserve RAM.
         var uploadedFrames: [Int: MTLTexture] = [:]
-        let maxCachedSourceTextures = 8
+        let maxCachedSourceTextures = 6
         var uploadLRU: [Int] = []
 
         func sourceTexture(for index: Int) throws -> MTLTexture {
@@ -127,13 +129,13 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                 let oldest = uploadLRU.removeFirst()
                 uploadedFrames.removeValue(forKey: oldest)
             }
-            let tex = try uploadCGImageAsRGBA8Texture(images[index])
+            let tex = try uploadCGImageAsRGBA16Texture(images[index])
             uploadedFrames[index] = tex
             uploadLRU.append(index)
             return tex
         }
 
-        var outputRGBA = [UInt8](repeating: 0, count: outW * outH * 4)
+        var outputRGBA16 = [UInt16](repeating: 0, count: outW * outH * 4)
         var coverageMask = [UInt8](repeating: 0, count: outW * outH)
 
         let tilesX = max(1, (outW + innerTileSize - 1) / innerTileSize)
@@ -161,7 +163,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                 let intersectingFrames = layout.frames.filter { $0.canvasBounds.intersects(paddedTileRect) }
 
                 if !intersectingFrames.isEmpty {
-                    let tileBytes = try await renderSingleTile(
+                    let tilePixels = try await renderSingleTile(
                         padX0: padX0,
                         padY0: padY0,
                         padW: padW,
@@ -173,11 +175,11 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                         sourceTextureProvider: sourceTexture
                     )
 
-                    // Copy unpadded inner region into final output buffer and exact coverage mask.
+                    // Copy unpadded inner region into final 16-bit output buffer and exact coverage mask.
                     let localOffsetX = innerX0 - padX0
                     let localOffsetY = innerY0 - padY0
-                    tileBytes.withUnsafeBufferPointer { srcPtr in
-                        outputRGBA.withUnsafeMutableBufferPointer { dstPtr in
+                    tilePixels.withUnsafeBufferPointer { srcPtr in
+                        outputRGBA16.withUnsafeMutableBufferPointer { dstPtr in
                             coverageMask.withUnsafeMutableBufferPointer { covPtr in
                                 for row in 0..<innerH {
                                     let srcRowStart = ((localOffsetY + row) * padW + localOffsetX) * 4
@@ -191,8 +193,8 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                                         dstPtr[d + 0] = srcPtr[s + 0]
                                         dstPtr[d + 1] = srcPtr[s + 1]
                                         dstPtr[d + 2] = srcPtr[s + 2]
-                                        dstPtr[d + 3] = alpha > 0 ? 255 : 0
-                                        covPtr[covRowStart + col] = alpha > 127 ? 1 : 0
+                                        dstPtr[d + 3] = alpha > 0 ? 65535 : 0
+                                        covPtr[covRowStart + col] = alpha > 32767 ? 1 : 0
                                     }
                                 }
                             }
@@ -206,7 +208,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         }
 
         return PanoramaRenderedOutput(
-            rgba8: outputRGBA,
+            rgba16: outputRGBA16,
             coverageMask: coverageMask,
             width: outW,
             height: outH
@@ -223,12 +225,12 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         seamMap: PanoramaSeamMap,
         seamTex: MTLTexture,
         sourceTextureProvider: (Int) throws -> MTLTexture
-    ) async throws -> [UInt8] {
-        // Determine pyramid depth (up to 5 levels while keeping coarsest >= 8 px).
+    ) async throws -> [UInt16] {
+        // 6-level Burt-Adelson Laplacian pyramid while keeping coarsest >= 8 px (2x wider smooth sky transitions).
         let minDim = min(padW, padH)
         var levels = 1
         var d = minDim
-        while levels < 5 && d >= 16 {
+        while levels < 6 && d >= 16 {
             d /= 2
             levels += 1
         }
@@ -261,9 +263,9 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             accumWeightB.append(try makePrivateTexture(width: w, height: h, format: .r16Float))
         }
 
-        // Shared readback texture for final gamma-encoded Display P3 RGBA8 tile.
+        // Shared 16-bit readback texture for final gamma-encoded Display P3 RGBA16Unorm tile.
         let outDesc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
+            pixelFormat: .rgba16Unorm,
             width: padW,
             height: padH,
             mipmapped: false
@@ -271,10 +273,10 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         outDesc.usage = [.shaderWrite, .shaderRead]
         outDesc.storageMode = .shared
         guard let outputTileTex = device.makeTexture(descriptor: outDesc) else {
-            throw PanoramaError.renderFailed("Unable to allocate shared output tile texture.")
+            throw PanoramaError.renderFailed("Unable to allocate shared 16-bit output tile texture.")
         }
 
-        // Pre-fetch source textures for all frames intersecting this tile.
+        // Pre-fetch 16-bit source textures for all frames intersecting this tile.
         var frameTextures: [(PanoramaFrameGeometry, MTLTexture)] = []
         frameTextures.reserveCapacity(intersectingFrames.count)
         for frame in intersectingFrames {
@@ -297,44 +299,53 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             }
         }
 
-        // 2. Stream each intersecting frame: warp -> seam weight -> build pyramids -> accumulate into ping-pong buffers.
+        // 2. Stream each intersecting frame: Catmull-Rom warp -> smooth seam weight -> 6-level pyramid -> accumulate.
         let projCode = PanoramaProjectionCode(resolved: layout.resolvedProjection).rawValue
         let cosH = Float(cos(layout.horizonRadians))
         let sinH = Float(sin(layout.horizonRadians))
+        let vignette = layout.vignette
         var pingPong = false // false: read A, write B; true: read B, write A
 
         for (frame, srcTex) in frameTextures {
-            let invH = frame.inverseHomography
+            let invMatrix: simd_double3x3 = (layout.resolvedProjection == .planar || layout.resolvedProjection == .auto)
+                ? frame.inverseHomography
+                : frame.rotationMatrix.transpose
+
+            let halfW = Double(frame.sourceWidth) * 0.5
+            let halfH = Double(frame.sourceHeight) * 0.5
+            let invHalfDiagSq = Float(1.0 / max(1.0, halfW * halfW + halfH * halfH))
+
             var warpU = PanoramaWarpUniforms(
-                invHCol0: SIMD4<Float>(Float(invH.columns.0.x), Float(invH.columns.0.y), Float(invH.columns.0.z), 0),
-                invHCol1: SIMD4<Float>(Float(invH.columns.1.x), Float(invH.columns.1.y), Float(invH.columns.1.z), 0),
-                invHCol2: SIMD4<Float>(Float(invH.columns.2.x), Float(invH.columns.2.y), Float(invH.columns.2.z), 0),
+                invHCol0: SIMD4<Float>(Float(invMatrix.columns.0.x), Float(invMatrix.columns.0.y), Float(invMatrix.columns.0.z), 0),
+                invHCol1: SIMD4<Float>(Float(invMatrix.columns.1.x), Float(invMatrix.columns.1.y), Float(invMatrix.columns.1.z), 0),
+                invHCol2: SIMD4<Float>(Float(invMatrix.columns.2.x), Float(invMatrix.columns.2.y), Float(invMatrix.columns.2.z), 0),
                 gainAndScale: SIMD4<Float>(frame.linearGain.x, frame.linearGain.y, frame.linearGain.z, Float(frame.frameScale)),
                 projParams: SIMD4<Float>(
-                    Float(frame.projectedOffsetX),
-                    Float(frame.projectedOffsetY),
                     Float(layout.focalLengthPixels),
-                    Float(cos(frame.localRollRadians))
+                    Float(frame.sourceFocalLengthPixels),
+                    0,
+                    0
                 ),
-                rollAndHorizon: SIMD4<Float>(Float(sin(frame.localRollRadians)), cosH, sinH, 0),
+                rollAndHorizon: SIMD4<Float>(0, cosH, sinH, 0),
                 canvasCenters: SIMD4<Float>(
                     Float(layout.canvasCenterX),
                     Float(layout.canvasCenterY),
                     Float(layout.unrotatedCenterX),
                     Float(layout.unrotatedCenterY)
                 ),
+                vignetteParams: SIMD4<Float>(vignette.c1, vignette.c2, invHalfDiagSq, 0),
                 tileAndSrc: SIMD4<Int32>(Int32(padX0), Int32(padY0), Int32(frame.sourceWidth), Int32(frame.sourceHeight)),
                 modeAndFlags: SIMD4<Int32>(projCode, Int32(padW), Int32(padH), 0)
             )
 
-            // Warp source frame into level-0 linear RGBA16Float texture.
+            // Warp 16-bit source frame into level-0 linear RGBA16Float texture with Catmull-Rom + vignette + gain.
             encodeDispatch(encoder, pipeline: warpPipeline, width: padW, height: padH) { enc in
                 enc.setTexture(srcTex, index: 0)
                 enc.setTexture(frameGaussColor[0], index: 1)
                 enc.setBytes(&warpU, length: MemoryLayout<PanoramaWarpUniforms>.stride, index: 0)
             }
 
-            // Build level-0 seam weight from global seam ownership texture.
+            // Build smooth bilinear level-0 seam weight from global seam ownership texture.
             var seamU = PanoramaSeamMaskUniforms(
                 tileOriginAndSize: SIMD4<Int32>(Int32(padX0), Int32(padY0), Int32(padW), Int32(padH)),
                 seamSizeAndFrame: SIMD4<Int32>(Int32(seamMap.width), Int32(seamMap.height), Int32(frame.index), 0),
@@ -347,7 +358,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                 enc.setBytes(&seamU, length: MemoryLayout<PanoramaSeamMaskUniforms>.stride, index: 0)
             }
 
-            // Downsample color & seam weight Gaussian pyramids.
+            // Downsample color & seam weight Gaussian pyramids (5x5 REDUCE).
             for l in 1..<levels {
                 let (w, h) = levelSizes[l]
                 encodeDispatch(encoder, pipeline: downColorPipeline, width: w, height: h) { enc in
@@ -360,7 +371,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                 }
             }
 
-            // Compute Laplacian bands L[l] = G[l] - upsample(G[l+1]).
+            // Compute Laplacian bands L[l] = G[l] - EXPAND_5x5(G[l+1]).
             for l in 0..<(levels - 1) {
                 let (w, h) = levelSizes[l]
                 encodeDispatch(encoder, pipeline: lapSubPipeline, width: w, height: h) { enc in
@@ -391,7 +402,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             pingPong.toggle()
         }
 
-        // 3. Normalize accumulated pyramid bands into `frameLapBand` (reusing buffers cleanly).
+        // 3. Normalize accumulated pyramid bands into `frameLapBand`.
         let finalC = pingPong ? accumColorB : accumColorA
         let finalW = pingPong ? accumWeightB : accumWeightA
         for l in 0..<levels {
@@ -403,7 +414,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             }
         }
 
-        // 4. Collapse coarsest-to-finest pyramid into `frameGaussColor[0]`.
+        // 4. Collapse coarsest-to-finest pyramid using Burt-Adelson 5x5 EXPAND into `frameGaussColor[0]`.
         var reconstructedCoarse = frameLapBand[levels - 1]
         if levels == 1 {
             reconstructedCoarse = frameLapBand[0]
@@ -420,7 +431,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             }
         }
 
-        // 5. Convert final reconstructed linear tile to Display P3 RGBA8.
+        // 5. Convert final reconstructed linear tile to 16-bit Display P3 RGBA16Unorm.
         encodeDispatch(encoder, pipeline: linearToDisplayPipeline, width: padW, height: padH) { enc in
             enc.setTexture(reconstructedCoarse, index: 0)
             enc.setTexture(outputTileTex, index: 1)
@@ -439,17 +450,17 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             commandBuffer.commit()
         }
 
-        var bytes = [UInt8](repeating: 0, count: padW * padH * 4)
-        bytes.withUnsafeMutableBytes { rawBuf in
+        var pixels = [UInt16](repeating: 0, count: padW * padH * 4)
+        pixels.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress else { return }
             outputTileTex.getBytes(
                 base,
-                bytesPerRow: padW * 4,
+                bytesPerRow: padW * 8,
                 from: MTLRegionMake2D(0, 0, padW, padH),
                 mipmapLevel: 0
             )
         }
-        return bytes
+        return pixels
     }
 
     private func encodeDispatch(
@@ -510,33 +521,40 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         return tex
     }
 
-    private func uploadCGImageAsRGBA8Texture(_ cgImage: CGImage) throws -> MTLTexture {
+    /// Uploads a source `CGImage` (8-bit or 16-bit) into a `.rgba16Unorm` Display P3 Metal texture
+    /// inside an `autoreleasepool` so 16-bit RAW highlights and sky gradients preserve full precision.
+    private func uploadCGImageAsRGBA16Texture(_ cgImage: CGImage) throws -> MTLTexture {
         let w = cgImage.width
         let h = cgImage.height
         let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-        var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        let ok: Bool = rgba.withUnsafeMutableBytes { buf in
-            guard let base = buf.baseAddress,
-                  let ctx = CGContext(
-                      data: base,
-                      width: w,
-                      height: h,
-                      bitsPerComponent: 8,
-                      bytesPerRow: w * 4,
-                      space: colorSpace,
-                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-                  ) else {
-                return false
+        var rgba16 = [UInt16](repeating: 0, count: w * h * 4)
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
+        )
+        let ok: Bool = autoreleasepool {
+            rgba16.withUnsafeMutableBytes { buf in
+                guard let base = buf.baseAddress,
+                      let ctx = CGContext(
+                          data: base,
+                          width: w,
+                          height: h,
+                          bitsPerComponent: 16,
+                          bytesPerRow: w * 8,
+                          space: colorSpace,
+                          bitmapInfo: bitmapInfo.rawValue
+                      ) else {
+                    return false
+                }
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+                return true
             }
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
-            return true
         }
         guard ok else {
-            throw PanoramaError.renderFailed("Unable to rasterize source frame for Metal upload.")
+            throw PanoramaError.renderFailed("Unable to rasterize 16-bit source frame for Metal upload.")
         }
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm,
+            pixelFormat: .rgba16Unorm,
             width: w,
             height: h,
             mipmapped: false
@@ -544,38 +562,39 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         desc.usage = [.shaderRead]
         desc.storageMode = .shared
         guard let tex = device.makeTexture(descriptor: desc) else {
-            throw PanoramaError.renderFailed("Unable to allocate Metal source texture (\(w) × \(h)).")
+            throw PanoramaError.renderFailed("Unable to allocate 16-bit Metal source texture (\(w) × \(h)).")
         }
-        rgba.withUnsafeBytes { buf in
+        rgba16.withUnsafeBytes { buf in
             guard let base = buf.baseAddress else { return }
             tex.replace(
                 region: MTLRegionMake2D(0, 0, w, h),
                 mipmapLevel: 0,
                 withBytes: base,
-                bytesPerRow: w * 4
+                bytesPerRow: w * 8
             )
         }
         return tex
     }
 }
 
-/// Pure CPU (`Accelerate` / CoreGraphics) tiled panorama warper and multi-band Burt–Adelson
+/// Pure CPU (`Accelerate` / CoreGraphics) 16-bit tiled panorama warper and 6-level Burt–Adelson
 /// Laplacian pyramid blender used automatically when `MTLCreateSystemDefaultDevice() == nil`
 /// (e.g., headless CI environments).
 internal enum CPUPanoramaTileBlender {
     private static let innerTileSize: Int = 1024
-    private static let tilePadding: Int = 48
+    private static let tilePadding: Int = 96
 
-    /// Warps and multi-band blends all source frames on CPU with identical projection, seam, and gain math.
+    /// Warps and multi-band blends all source frames on CPU with identical 16-bit projection,
+    /// Catmull-Rom bicubic sampling, radial vignette, smooth seam-weight, and 6-level pyramid math.
     ///
     /// Args:
     ///   images: Full-resolution decoded source `CGImage` frames.
-    ///   layout: Resolved panorama canvas layout with gains populated.
-    ///   seamMap: Global minimum-energy seam ownership map.
+    ///   layout: Resolved panorama canvas layout with gains and vignette populated.
+    ///   seamMap: Global Graph-Cut optimal seam ownership map.
     ///   onTileProgress: Optional progress callback `[0, 1]` emitted after each completed tile.
     ///
     /// Returns:
-    ///   A `PanoramaRenderedOutput` containing Display P3 RGBA8 pixels and exact coverage mask.
+    ///   A `PanoramaRenderedOutput` containing 16-bit Display P3 RGBA pixels and exact coverage mask.
     ///
     /// Throws:
     ///   `CancellationError` or `PanoramaError.renderFailed`.
@@ -615,7 +634,7 @@ internal enum CPUPanoramaTileBlender {
             return img
         }
 
-        var outputRGBA = [UInt8](repeating: 0, count: outW * outH * 4)
+        var outputRGBA16 = [UInt16](repeating: 0, count: outW * outH * 4)
         var coverageMask = [UInt8](repeating: 0, count: outW * outH)
 
         let tilesX = max(1, (outW + innerTileSize - 1) / innerTileSize)
@@ -663,10 +682,10 @@ internal enum CPUPanoramaTileBlender {
                             let sBase = (srcRow + col) * 4
                             let dBase = (dstRow + col) * 4
                             if tileLinear.pixels[sBase + 3] > 0.5 {
-                                outputRGBA[dBase + 0] = PanoramaLinearImage.linearToSRGBByte(tileLinear.pixels[sBase + 0])
-                                outputRGBA[dBase + 1] = PanoramaLinearImage.linearToSRGBByte(tileLinear.pixels[sBase + 1])
-                                outputRGBA[dBase + 2] = PanoramaLinearImage.linearToSRGBByte(tileLinear.pixels[sBase + 2])
-                                outputRGBA[dBase + 3] = 255
+                                outputRGBA16[dBase + 0] = PanoramaLinearImage.linearToSRGBUInt16(tileLinear.pixels[sBase + 0])
+                                outputRGBA16[dBase + 1] = PanoramaLinearImage.linearToSRGBUInt16(tileLinear.pixels[sBase + 1])
+                                outputRGBA16[dBase + 2] = PanoramaLinearImage.linearToSRGBUInt16(tileLinear.pixels[sBase + 2])
+                                outputRGBA16[dBase + 3] = 65535
                                 coverageMask[dstRow + col] = 1
                             }
                         }
@@ -679,7 +698,7 @@ internal enum CPUPanoramaTileBlender {
         }
 
         return PanoramaRenderedOutput(
-            rgba8: outputRGBA,
+            rgba16: outputRGBA16,
             coverageMask: coverageMask,
             width: outW,
             height: outH
@@ -699,7 +718,7 @@ internal enum CPUPanoramaTileBlender {
         let minDim = min(padW, padH)
         var levels = 1
         var d = minDim
-        while levels < 5 && d >= 16 {
+        while levels < 6 && d >= 16 {
             d /= 2
             levels += 1
         }
@@ -715,55 +734,88 @@ internal enum CPUPanoramaTileBlender {
 
         var accumColor = levelSizes.map { PanoramaLinearImage(width: $0.0, height: $0.1) }
         var accumWeight = levelSizes.map { [Float](repeating: 0, count: $0.0 * $0.1) }
+        let vignette = layout.vignette
 
         for frame in activeFrames {
             try Task.checkCancellation()
             let src = try linearFrameProvider(frame.index)
             let gain = frame.linearGain
+            let halfW = Double(frame.sourceWidth) * 0.5
+            let halfH = Double(frame.sourceHeight) * 0.5
+            let invHalfDiagSq = 1.0 / max(1.0, halfW * halfW + halfH * halfH)
 
-            // 1. Warp frame into level-0 linear tile + seam weight mask.
+            // 1. Catmull-Rom warp frame into level-0 linear tile + smooth bilinear seam weight mask.
             var gColor = [PanoramaLinearImage(width: padW, height: padH)]
             var gWeight = [[Float](repeating: 0, count: padW * padH)]
 
+            let seamScaleX = Double(seamMap.canvasToSeamScaleX)
+            let seamScaleY = Double(seamMap.canvasToSeamScaleY)
+            let targetIdx = Int32(frame.index)
+
             for y in 0..<padH {
                 let canvasY = Double(padY0 + y) + 0.5
-                let sySeam = max(0, min(seamMap.height - 1, Int(floor(canvasY * Double(seamMap.canvasToSeamScaleY)))))
+                let fy = canvasY * seamScaleY - 0.5
+                let sy0 = max(0, min(seamMap.height - 1, Int(floor(fy))))
+                let sy1 = min(sy0 + 1, seamMap.height - 1)
+                let ty = Float(max(0.0, min(1.0, fy - Double(sy0))))
                 let rowOff = y * padW
+
                 for x in 0..<padW {
                     let canvasX = Double(padX0 + x) + 0.5
                     guard let srcPt = PanoramaProjectionSolver.inverseProjectToSource(
                         canvasX: canvasX, canvasY: canvasY, frame: frame, layout: layout
                     ) else { continue }
-                    let s = src.sampleBilinear(x: srcPt.x, y: srcPt.y)
+                    let s = src.sampleCatmullRom(x: srcPt.x - 0.5, y: srcPt.y - 0.5)
                     guard s.w > 0.5 else { continue }
 
+                    let rdx = srcPt.x - halfW
+                    let rdy = srcPt.y - halfH
+                    let r2 = Float(min(1.0, max(0.0, (rdx * rdx + rdy * rdy) * invHalfDiagSq)))
+                    let invV = vignette.inverseGain(rSquared: r2)
+
                     let pBase = (rowOff + x) * 4
-                    gColor[0].pixels[pBase + 0] = max(0, s.x * gain.x)
-                    gColor[0].pixels[pBase + 1] = max(0, s.y * gain.y)
-                    gColor[0].pixels[pBase + 2] = max(0, s.z * gain.z)
+                    gColor[0].pixels[pBase + 0] = max(0, s.x * gain.x * invV)
+                    gColor[0].pixels[pBase + 1] = max(0, s.y * gain.y * invV)
+                    gColor[0].pixels[pBase + 2] = max(0, s.z * gain.z * invV)
                     gColor[0].pixels[pBase + 3] = 1.0
 
-                    let sxSeam = max(0, min(seamMap.width - 1, Int(floor(canvasX * Double(seamMap.canvasToSeamScaleX)))))
-                    let owner = seamMap.owners[sySeam * seamMap.width + sxSeam]
-                    gWeight[0][rowOff + x] = (owner == Int32(frame.index)) ? 1.0 : (owner < 0 ? 0.05 : 0.0)
+                    // Smooth bilinear seam-weight lookup matching `panoBuildSeamWeight`.
+                    let fx = canvasX * seamScaleX - 0.5
+                    let sx0 = max(0, min(seamMap.width - 1, Int(floor(fx))))
+                    let sx1 = min(sx0 + 1, seamMap.width - 1)
+                    let tx = Float(max(0.0, min(1.0, fx - Double(sx0))))
+
+                    let o00 = seamMap.owners[sy0 * seamMap.width + sx0]
+                    let o10 = seamMap.owners[sy0 * seamMap.width + sx1]
+                    let o01 = seamMap.owners[sy1 * seamMap.width + sx0]
+                    let o11 = seamMap.owners[sy1 * seamMap.width + sx1]
+
+                    let w00: Float = (o00 == targetIdx) ? 1.0 : (o00 < 0 ? 0.05 : 0.0)
+                    let w10: Float = (o10 == targetIdx) ? 1.0 : (o10 < 0 ? 0.05 : 0.0)
+                    let w01: Float = (o01 == targetIdx) ? 1.0 : (o01 < 0 ? 0.05 : 0.0)
+                    let w11: Float = (o11 == targetIdx) ? 1.0 : (o11 < 0 ? 0.05 : 0.0)
+
+                    let topW = w00 + (w10 - w00) * tx
+                    let botW = w01 + (w11 - w01) * tx
+                    gWeight[0][rowOff + x] = topW + (botW - topW) * ty
                 }
             }
 
-            // 2. Build mask-normalized Gaussian pyramids for color and weight.
+            // 2. Build mask-normalized Gaussian pyramids for color and weight (5x5 REDUCE).
             for l in 1..<levels {
                 let (w, h) = levelSizes[l]
                 gColor.append(downsampleColorCPU(gColor[l - 1], dstW: w, dstH: h))
                 gWeight.append(downsampleWeightCPU(gWeight[l - 1], srcW: levelSizes[l - 1].0, srcH: levelSizes[l - 1].1, dstW: w, dstH: h))
             }
 
-            // 3. Compute Laplacian bands and accumulate.
+            // 3. Compute Laplacian bands using Burt-Adelson 5x5 EXPAND and accumulate.
             for l in 0..<levels {
                 let (w, h) = levelSizes[l]
                 let band: PanoramaLinearImage
                 if l == levels - 1 {
                     band = gColor[l]
                 } else {
-                    band = subtractUpsampledCPU(fine: gColor[l], coarse: gColor[l + 1])
+                    band = subtractExpandedCPU(fine: gColor[l], coarse: gColor[l + 1])
                 }
 
                 let weightArr = gWeight[l]
@@ -804,9 +856,9 @@ internal enum CPUPanoramaTileBlender {
             }
         }
 
-        // 5. Collapse coarsest-to-finest.
+        // 5. Collapse coarsest-to-finest using Burt-Adelson 5x5 EXPAND.
         for l in stride(from: levels - 2, through: 0, by: -1) {
-            accumColor[l] = addUpsampledCPU(fine: accumColor[l], coarse: accumColor[l + 1])
+            accumColor[l] = addExpandedCPU(fine: accumColor[l], coarse: accumColor[l + 1])
         }
         return accumColor[0]
     }
@@ -883,34 +935,74 @@ internal enum CPUPanoramaTileBlender {
         return dst
     }
 
-    private static func subtractUpsampledCPU(
+    /// Separable mask-normalized Burt-Adelson 5x5 EXPAND operator matching `expandBurtAdelson5x5` in MSL.
+    @inline(__always)
+    private static func expandBurtAdelson5x5CPU(
+        coarse: PanoramaLinearImage,
+        gx: Int,
+        gy: Int
+    ) -> SIMD4<Float> {
+        let cw = coarse.width
+        let ch = coarse.height
+        let evenX = (gx & 1) == 0
+        let evenY = (gy & 1) == 0
+        let cxBase = evenX ? ((gx >> 1) - 1) : (gx >> 1)
+        let cyBase = evenY ? ((gy >> 1) - 1) : (gy >> 1)
+        let countX = evenX ? 3 : 2
+        let countY = evenY ? 3 : 2
+
+        let wx0: Float = evenX ? 0.125 : 0.5
+        let wx1: Float = evenX ? 0.750 : 0.5
+        let wx2: Float = 0.125
+
+        let wy0: Float = evenY ? 0.125 : 0.5
+        let wy1: Float = evenY ? 0.750 : 0.5
+        let wy2: Float = 0.125
+
+        var sumR: Float = 0
+        var sumG: Float = 0
+        var sumB: Float = 0
+        var sumW: Float = 0
+
+        for j in 0..<countY {
+            let yy = max(0, min(ch - 1, cyBase + j))
+            let wyj = (j == 0) ? wy0 : ((j == 1) ? wy1 : wy2)
+            let row = yy * cw
+            for i in 0..<countX {
+                let xx = max(0, min(cw - 1, cxBase + i))
+                let idx = (row + xx) * 4
+                if coarse.pixels[idx + 3] > 0.5 {
+                    let wxi = (i == 0) ? wx0 : ((i == 1) ? wx1 : wx2)
+                    let w = wyj * wxi
+                    sumR += coarse.pixels[idx + 0] * w
+                    sumG += coarse.pixels[idx + 1] * w
+                    sumB += coarse.pixels[idx + 2] * w
+                    sumW += w
+                }
+            }
+        }
+
+        if sumW > 1e-4 {
+            let inv = 1.0 / sumW
+            return SIMD4<Float>(sumR * inv, sumG * inv, sumB * inv, 1.0)
+        }
+        return SIMD4<Float>(0, 0, 0, 0)
+    }
+
+    private static func subtractExpandedCPU(
         fine: PanoramaLinearImage,
         coarse: PanoramaLinearImage
     ) -> PanoramaLinearImage {
         var out = PanoramaLinearImage(width: fine.width, height: fine.height)
-        let scaleX = Double(coarse.width) / Double(max(fine.width, 1))
-        let scaleY = Double(coarse.height) / Double(max(fine.height, 1))
         for y in 0..<fine.height {
-            let cy = (Double(y) + 0.5) * scaleY - 0.5
             let row = y * fine.width
             for x in 0..<fine.width {
                 let idx = (row + x) * 4
                 guard fine.pixels[idx + 3] > 0.5 else { continue }
-                let cx = (Double(x) + 0.5) * scaleX - 0.5
-                let up = sampleBilinearClamped(coarse, x: cx, y: cy)
-                let baseR: Float
-                let baseG: Float
-                let baseB: Float
-                if up.w > 1e-3 {
-                    let invA = up.w >= 0.999 ? 1.0 : (1.0 / up.w)
-                    baseR = up.x * invA
-                    baseG = up.y * invA
-                    baseB = up.z * invA
-                } else {
-                    baseR = fine.pixels[idx + 0]
-                    baseG = fine.pixels[idx + 1]
-                    baseB = fine.pixels[idx + 2]
-                }
+                let up = expandBurtAdelson5x5CPU(coarse: coarse, gx: x, gy: y)
+                let baseR = (up.w > 0.5) ? up.x : fine.pixels[idx + 0]
+                let baseG = (up.w > 0.5) ? up.y : fine.pixels[idx + 1]
+                let baseB = (up.w > 0.5) ? up.z : fine.pixels[idx + 2]
                 out.pixels[idx + 0] = fine.pixels[idx + 0] - baseR
                 out.pixels[idx + 1] = fine.pixels[idx + 1] - baseG
                 out.pixels[idx + 2] = fine.pixels[idx + 2] - baseB
@@ -920,30 +1012,20 @@ internal enum CPUPanoramaTileBlender {
         return out
     }
 
-    private static func addUpsampledCPU(
+    private static func addExpandedCPU(
         fine: PanoramaLinearImage,
         coarse: PanoramaLinearImage
     ) -> PanoramaLinearImage {
         var out = PanoramaLinearImage(width: fine.width, height: fine.height)
-        let scaleX = Double(coarse.width) / Double(max(fine.width, 1))
-        let scaleY = Double(coarse.height) / Double(max(fine.height, 1))
         for y in 0..<fine.height {
-            let cy = (Double(y) + 0.5) * scaleY - 0.5
             let row = y * fine.width
             for x in 0..<fine.width {
                 let idx = (row + x) * 4
                 guard fine.pixels[idx + 3] > 0.5 else { continue }
-                let cx = (Double(x) + 0.5) * scaleX - 0.5
-                let up = sampleBilinearClamped(coarse, x: cx, y: cy)
-                var addR: Float = 0
-                var addG: Float = 0
-                var addB: Float = 0
-                if up.w > 1e-3 {
-                    let invA = up.w >= 0.999 ? 1.0 : (1.0 / up.w)
-                    addR = up.x * invA
-                    addG = up.y * invA
-                    addB = up.z * invA
-                }
+                let up = expandBurtAdelson5x5CPU(coarse: coarse, gx: x, gy: y)
+                let addR = (up.w > 0.5) ? up.x : 0.0
+                let addG = (up.w > 0.5) ? up.y : 0.0
+                let addB = (up.w > 0.5) ? up.z : 0.0
                 out.pixels[idx + 0] = fine.pixels[idx + 0] + addR
                 out.pixels[idx + 1] = fine.pixels[idx + 1] + addG
                 out.pixels[idx + 2] = fine.pixels[idx + 2] + addB
@@ -951,12 +1033,5 @@ internal enum CPUPanoramaTileBlender {
             }
         }
         return out
-    }
-
-    @inline(__always)
-    private static func sampleBilinearClamped(_ img: PanoramaLinearImage, x: Double, y: Double) -> SIMD4<Float> {
-        let cx = max(0.0, min(Double(img.width - 1), x))
-        let cy = max(0.0, min(Double(img.height - 1), y))
-        return img.sampleBilinear(x: cx, y: cy)
     }
 }

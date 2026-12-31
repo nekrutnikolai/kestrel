@@ -6,6 +6,11 @@ import UniformTypeIdentifiers
 ///
 /// Reads container headers without demosaicing full RAW pixel buffers.
 public enum EXIFExtractor {
+    /// Disables ImageIO's global decoded-bitmap cache during header-only EXIF inspection.
+    private static var uncachedSourceOptions: CFDictionary {
+        [kCGImageSourceShouldCache: false] as CFDictionary
+    }
+
     /// Known lowercase camera RAW filename extensions supported directly or via UTType conformance.
     public static let supportedRAWExtensions: Set<String> = [
         "arw", "cr2", "cr3", "crw", "nef", "nrw", "raf", "orf", "rw2",
@@ -84,7 +89,7 @@ public enum EXIFExtractor {
         let fallbackDate = (try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey]))
             .flatMap { $0.creationDate ?? $0.contentModificationDate }
         let urlIsRAW = isRAWURL(url)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, Self.uncachedSourceOptions) else {
             return EXIFMetadata(captureDate: fallbackDate, isRAW: urlIsRAW)
         }
         return extract(from: source, isRAWHint: urlIsRAW, fallbackDate: fallbackDate)
@@ -108,7 +113,7 @@ public enum EXIFExtractor {
         fallbackSize: (width: Int, height: Int)? = nil,
         fallbackLocation: (latitude: Double, longitude: Double)? = nil
     ) -> EXIFMetadata {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+        guard let source = CGImageSourceCreateWithData(data as CFData, Self.uncachedSourceOptions) else {
             return EXIFMetadata(
                 captureDate: fallbackDate,
                 pixelWidth: fallbackSize?.width,
@@ -155,7 +160,7 @@ public enum EXIFExtractor {
             isRAW: isRAWHint || isRAWIdentifier(utiString: sourceUTI)
         )
 
-        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, Self.uncachedSourceOptions) as? [CFString: Any] else {
             return meta
         }
 
@@ -186,6 +191,11 @@ public enum EXIFExtractor {
             meta.lensModel = (exif[kCGImagePropertyExifLensModel] as? String)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             meta.focalLengthMM = exif[kCGImagePropertyExifFocalLength] as? Double
+            if let eqDouble = exif[kCGImagePropertyExifFocalLenIn35mmFilm] as? Double, eqDouble > 0 {
+                meta.focalLength35mmEquivalent = eqDouble
+            } else if let eqInt = exif[kCGImagePropertyExifFocalLenIn35mmFilm] as? Int, eqInt > 0 {
+                meta.focalLength35mmEquivalent = Double(eqInt)
+            }
             meta.apertureFNumber = exif[kCGImagePropertyExifFNumber] as? Double
             meta.shutterSpeedSeconds = exif[kCGImagePropertyExifExposureTime] as? Double
             if let isos = exif[kCGImagePropertyExifISOSpeedRatings] as? [Int], let first = isos.first {

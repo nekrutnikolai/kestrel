@@ -43,15 +43,17 @@ public struct VisionAnalyzer: Sendable {
     /// Throws:
     ///   Vision framework execution errors.
     public func classifyScene(in cgImage: CGImage, minConfidence: Float = 0.25, limit: Int = 8) throws -> [SceneClassification] {
-        let request = VNClassifyImageRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        try handler.perform([request])
+        try autoreleasepool {
+            let request = VNClassifyImageRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            try handler.perform([request])
 
-        guard let observations = request.results else { return [] }
-        return observations
-            .filter { $0.confidence >= minConfidence }
-            .prefix(limit)
-            .map { SceneClassification(identifier: $0.identifier, confidence: $0.confidence) }
+            guard let observations = request.results else { return [] }
+            return observations
+                .filter { $0.confidence >= minConfidence }
+                .prefix(limit)
+                .map { SceneClassification(identifier: $0.identifier, confidence: $0.confidence) }
+        }
     }
 
     /// Generates an Apple Neural Engine feature print for burst and scene similarity grouping.
@@ -65,10 +67,12 @@ public struct VisionAnalyzer: Sendable {
     /// Throws:
     ///   Vision framework execution errors.
     public func featurePrint(for cgImage: CGImage) throws -> VNFeaturePrintObservation? {
-        let request = VNGenerateImageFeaturePrintRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        try handler.perform([request])
-        return request.results?.first
+        try autoreleasepool {
+            let request = VNGenerateImageFeaturePrintRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            try handler.perform([request])
+            return request.results?.first
+        }
     }
 
     /// Counts distinct foreground subject instances detected by the Apple Neural Engine.
@@ -82,10 +86,12 @@ public struct VisionAnalyzer: Sendable {
     /// Throws:
     ///   Vision framework execution errors.
     public func foregroundInstanceCount(in cgImage: CGImage) throws -> Int {
-        let request = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        try handler.perform([request])
-        return request.results?.first?.allInstances.count ?? 0
+        try autoreleasepool {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            try handler.perform([request])
+            return request.results?.first?.allInstances.count ?? 0
+        }
     }
 
     /// Computes a subject-masked, luminance-normalized sharpness score for burst "Best Shot" ranking.
@@ -184,55 +190,57 @@ public struct VisionAnalyzer: Sendable {
     }
 
     private func extractForegroundNormalizedBounds(from cgImage: CGImage) -> CGRect? {
-        let request = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let obs = request.results?.first,
-              !obs.allInstances.isEmpty,
-              let maskBuffer = try? obs.generateMaskedImage(
-                  ofInstances: obs.allInstances,
-                  from: handler,
-                  croppedToInstancesExtent: false
-              ) else {
-            return nil
-        }
+        autoreleasepool {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            guard (try? handler.perform([request])) != nil,
+                  let obs = request.results?.first,
+                  !obs.allInstances.isEmpty,
+                  let maskBuffer = try? obs.generateMaskedImage(
+                      ofInstances: obs.allInstances,
+                      from: handler,
+                      croppedToInstancesExtent: false
+                  ) else {
+                return nil
+            }
 
-        CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
+            CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
 
-        let w = CVPixelBufferGetWidth(maskBuffer)
-        let h = CVPixelBufferGetHeight(maskBuffer)
-        let bpr = CVPixelBufferGetBytesPerRow(maskBuffer)
-        guard w >= 8, h >= 8, let base = CVPixelBufferGetBaseAddress(maskBuffer)?.assumingMemoryBound(to: UInt8.self) else {
-            return nil
-        }
+            let w = CVPixelBufferGetWidth(maskBuffer)
+            let h = CVPixelBufferGetHeight(maskBuffer)
+            let bpr = CVPixelBufferGetBytesPerRow(maskBuffer)
+            guard w >= 8, h >= 8, let base = CVPixelBufferGetBaseAddress(maskBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+                return nil
+            }
 
-        var minX = w, minY = h, maxX = -1, maxY = -1
-        let step = max(1, min(w, h) / 128)
-        // Alpha channel in BGRA8 pixel buffer is offset +3.
-        for y in stride(from: 0, to: h, by: step) {
-            let row = base + y * bpr
-            for x in stride(from: 0, to: w, by: step) {
-                if row[x * 4 + 3] > 32 {
-                    if x < minX { minX = x }
-                    if x > maxX { maxX = x }
-                    if y < minY { minY = y }
-                    if y > maxY { maxY = y }
+            var minX = w, minY = h, maxX = -1, maxY = -1
+            let step = max(1, min(w, h) / 128)
+            // Alpha channel in BGRA8 pixel buffer is offset +3.
+            for y in stride(from: 0, to: h, by: step) {
+                let row = base + y * bpr
+                for x in stride(from: 0, to: w, by: step) {
+                    if row[x * 4 + 3] > 32 {
+                        if x < minX { minX = x }
+                        if x > maxX { maxX = x }
+                        if y < minY { minY = y }
+                        if y > maxY { maxY = y }
+                    }
                 }
             }
+
+            guard maxX > minX, maxY > minY else { return nil }
+            let boxW = Double(maxX - minX) / Double(w)
+            let boxH = Double(maxY - minY) / Double(h)
+            // Ignore tiny noise specks (<1.5% area) or full-frame masks (>95% area).
+            guard boxW * boxH >= 0.015, boxW * boxH <= 0.95 else { return nil }
+
+            return CGRect(
+                x: max(0.0, Double(minX) / Double(w) - 0.03),
+                y: max(0.0, Double(minY) / Double(h) - 0.03),
+                width: min(1.0, boxW + 0.06),
+                height: min(1.0, boxH + 0.06)
+            )
         }
-
-        guard maxX > minX, maxY > minY else { return nil }
-        let boxW = Double(maxX - minX) / Double(w)
-        let boxH = Double(maxY - minY) / Double(h)
-        // Ignore tiny noise specks (<1.5% area) or full-frame masks (>95% area).
-        guard boxW * boxH >= 0.015, boxW * boxH <= 0.95 else { return nil }
-
-        return CGRect(
-            x: max(0.0, Double(minX) / Double(w) - 0.03),
-            y: max(0.0, Double(minY) / Double(h) - 0.03),
-            width: min(1.0, boxW + 0.06),
-            height: min(1.0, boxH + 0.06)
-        )
     }
 }

@@ -1,11 +1,12 @@
 import Foundation
 
-/// Embedded Metal Shading Language (MSL) compute kernels for Kestrel's Phase 3 panorama engine.
+/// Embedded Metal Shading Language (MSL) compute kernels for Kestrel's Panorama Pro engine.
 ///
-/// Implements inverse geometric projection warping (planar, cylindrical, spherical) with horizon
-/// leveling and linear RGB gain compensation, seam-weight sampling, mask-normalized Burt–Adelson
-/// Gaussian/Laplacian pyramid construction, streaming pyramid accumulation, collapse, and
-/// linear-to-Display P3 output encoding.
+/// Implements exact 3D rotation (`R_i^T`) cylindrical/spherical and planar inverse projection
+/// warping with anti-ringing Catmull-Rom bicubic sampling, joint radial lens vignetting + RGB
+/// linear gain compensation, smooth bilinear sub-pixel seam-weight upsampling, mask-normalized
+/// Burt–Adelson 5×5 `REDUCE` and `EXPAND` Laplacian pyramid operators, streaming pyramid
+/// accumulation, collapse, and 16-bit Display P3 `.rgba16Unorm` output encoding.
 public enum PanoramaShaders {
     /// Complete MSL source compiled at runtime against the active Apple Silicon `MTLDevice`.
     public static let source: String = """
@@ -13,13 +14,14 @@ public enum PanoramaShaders {
     using namespace metal;
 
     struct PanoramaWarpUniforms {
-        float4 invHCol0;       // xyz = col 0 of inverse homography
-        float4 invHCol1;       // xyz = col 1 of inverse homography
-        float4 invHCol2;       // xyz = col 2 of inverse homography
+        float4 invHCol0;       // col 0 of inverse homography (planar) or R_i^T (cyl/sph)
+        float4 invHCol1;       // col 1 of inverse homography (planar) or R_i^T (cyl/sph)
+        float4 invHCol2;       // col 2 of inverse homography (planar) or R_i^T (cyl/sph)
         float4 gainAndScale;   // (gainR, gainG, gainB, frameScale)
-        float4 projParams;     // (offsetX, offsetY, focalLength, rollCos)
-        float4 rollAndHorizon; // (rollSin, horizonCos, horizonSin, 0)
+        float4 projParams;     // (canvasFocalLength, sourceFocalLength, 0, 0)
+        float4 rollAndHorizon; // (0, horizonCos, horizonSin, 0)
         float4 canvasCenters;  // (canvasCenterX, canvasCenterY, unrotatedCenterX, unrotatedCenterY)
+        float4 vignetteParams; // (vignetteC1, vignetteC2, invHalfDiagSq, 0)
         int4   tileAndSrc;     // (tileOriginX, tileOriginY, srcWidth, srcHeight)
         int4   modeAndFlags;   // (projectionMode: 0=planar,1=cyl,2=sph; tileW; tileH; srcIsLinear)
     };
@@ -48,9 +50,133 @@ public enum PanoramaShaders {
         return float3(linearToSRGB(rgb.r), linearToSRGB(rgb.g), linearToSRGB(rgb.b));
     }
 
-    // Warps a single source frame into a tile in linear light with projection, horizon leveling, and RGB gain.
+    static inline float4 catmullRomWeights(float t) {
+        float t2 = t * t;
+        float t3 = t2 * t;
+        return float4(
+            -0.5f * t + t2 - 0.5f * t3,
+             1.0f - 2.5f * t2 + 1.5f * t3,
+             0.5f * t + 2.0f * t2 - 1.5f * t3,
+            -0.5f * t2 + 0.5f * t3
+        );
+    }
+
+    // Anti-ringing 16-tap Catmull-Rom bicubic sampler clamped gently to local 2x2 neighborhood.
+    static inline float4 sampleCatmullRom(
+        texture2d<float, access::read> tex,
+        float sx,
+        float sy,
+        int srcW,
+        int srcH
+    ) {
+        float px = sx - 0.5f;
+        float py = sy - 0.5f;
+        int ix = int(floor(px));
+        int iy = int(floor(py));
+        float fx = px - float(ix);
+        float fy = py - float(iy);
+
+        float4 wx = catmullRomWeights(fx);
+        float4 wy = catmullRomWeights(fy);
+
+        float3 sumRGB = float3(0.0f);
+        float sumA = 0.0f;
+        float3 minRGB = float3(1e6f);
+        float3 maxRGB = float3(-1e6f);
+
+        for (int j = 0; j < 4; ++j) {
+            int yy = clamp(iy + j - 1, 0, srcH - 1);
+            float wyj = wy[j];
+            for (int i = 0; i < 4; ++i) {
+                int xx = clamp(ix + i - 1, 0, srcW - 1);
+                float4 tap = tex.read(uint2(uint(xx), uint(yy)));
+                float a = tap.a;
+                float3 unpremul = (a > 1e-4f) ? (tap.rgb / a) : float3(0.0f);
+                float w = wx[i] * wyj;
+                sumRGB += unpremul * w;
+                sumA += a * w;
+                if ((i == 1 || i == 2) && (j == 1 || j == 2)) {
+                    minRGB = min(minRGB, unpremul);
+                    maxRGB = max(maxRGB, unpremul);
+                }
+            }
+        }
+
+        float3 margin = (maxRGB - minRGB) * 0.02f;
+        float3 clampedRGB = clamp(sumRGB, max(float3(0.0f), minRGB - margin), maxRGB + margin);
+        return float4(clampedRGB, clamp(sumA, 0.0f, 1.0f));
+    }
+
+    // Separable mask-normalized Burt-Adelson 5x5 EXPAND operator aligned exactly with 5x5 REDUCE.
+    static inline float4 expandBurtAdelson5x5(
+        texture2d<float, access::read> coarseTex,
+        uint2 fineGid
+    ) {
+        int coarseW = int(coarseTex.get_width());
+        int coarseH = int(coarseTex.get_height());
+        int gx = int(fineGid.x);
+        int gy = int(fineGid.y);
+
+        int cxBase;
+        int countX;
+        float wx[3];
+        if ((gx & 1) == 0) {
+            cxBase = (gx >> 1) - 1;
+            countX = 3;
+            wx[0] = 0.125f;
+            wx[1] = 0.750f;
+            wx[2] = 0.125f;
+        } else {
+            cxBase = (gx >> 1);
+            countX = 2;
+            wx[0] = 0.500f;
+            wx[1] = 0.500f;
+            wx[2] = 0.0f;
+        }
+
+        int cyBase;
+        int countY;
+        float wy[3];
+        if ((gy & 1) == 0) {
+            cyBase = (gy >> 1) - 1;
+            countY = 3;
+            wy[0] = 0.125f;
+            wy[1] = 0.750f;
+            wy[2] = 0.125f;
+        } else {
+            cyBase = (gy >> 1);
+            countY = 2;
+            wy[0] = 0.500f;
+            wy[1] = 0.500f;
+            wy[2] = 0.0f;
+        }
+
+        float3 sumRGB = float3(0.0f);
+        float sumW = 0.0f;
+        for (int j = 0; j < countY; ++j) {
+            int yy = clamp(cyBase + j, 0, coarseH - 1);
+            float wyj = wy[j];
+            for (int i = 0; i < countX; ++i) {
+                int xx = clamp(cxBase + i, 0, coarseW - 1);
+                float4 s = coarseTex.read(uint2(uint(xx), uint(yy)));
+                if (s.a > 0.5f) {
+                    float w = wyj * wx[i];
+                    sumRGB += s.rgb * w;
+                    sumW += w;
+                }
+            }
+        }
+
+        if (sumW > 1e-4f) {
+            return float4(sumRGB / sumW, 1.0f);
+        }
+        return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    // Warps a single 16-bit source frame into a tile in linear light using exact 3D rotation
+    // projection, anti-ringing Catmull-Rom bicubic sampling, radial vignetting, and RGB gain.
     kernel void panoWarpFrame(
-        texture2d<float, access::sample> srcTex [[texture(0)]],
+        texture2d<float, access::read> srcTex [[texture(0)]],
         texture2d<float, access::write> dstColor [[texture(1)]],
         constant PanoramaWarpUniforms &u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
@@ -77,8 +203,10 @@ public enum PanoramaShaders {
         bool valid = false;
 
         int mode = u.modeAndFlags.x;
-        float srcW = float(u.tileAndSrc.z);
-        float srcH = float(u.tileAndSrc.w);
+        int srcWi = u.tileAndSrc.z;
+        int srcHi = u.tileAndSrc.w;
+        float srcW = float(srcWi);
+        float srcH = float(srcHi);
 
         if (mode == 0) {
             // Planar inverse homography
@@ -89,46 +217,39 @@ public enum PanoramaShaders {
                 valid = true;
             }
         } else {
-            float du = ux - u.projParams.x;
-            float dv = vy - u.projParams.y;
-            float f = max(1.0f, u.projParams.z);
-            float cosR = u.projParams.w;
-            float sinR = u.rollAndHorizon.x;
-
-            float rx =  du * cosR + dv * sinR;
-            float ry = -du * sinR + dv * cosR;
-            float frameScale = max(1e-5f, u.gainAndScale.w);
+            float invF = 1.0f / max(1.0f, u.projParams.x);
+            float fSrc = max(1.0f, u.projParams.y);
+            float theta = ux * invF;
 
             if (mode == 1) {
-                // Cylindrical inverse warp
-                float theta = rx / f;
-                if (fabs(theta) < 1.36f) {
-                    float cosT = cos(theta);
-                    if (cosT > 0.15f) {
-                        float px = f * tan(theta);
-                        float py = ry / cosT;
-                        sx = px / frameScale + srcW * 0.5f;
-                        sy = py / frameScale + srcH * 0.5f;
+                // True 3D spherical-rotation cylindrical inverse warp
+                if (fabs(theta) <= 3.14159265f) {
+                    float h = vy * invF;
+                    float3 worldRay = float3(sin(theta), h, cos(theta));
+                    float3 camRay = u.invHCol0.xyz * worldRay.x
+                                  + u.invHCol1.xyz * worldRay.y
+                                  + u.invHCol2.xyz * worldRay.z;
+                    float camLen = length(camRay);
+                    if (camLen > 1e-6f && camRay.z > 0.15f * camLen) {
+                        float invZ = fSrc / camRay.z;
+                        sx = camRay.x * invZ + srcW * 0.5f;
+                        sy = camRay.y * invZ + srcH * 0.5f;
                         valid = true;
                     }
                 }
             } else {
-                // Spherical inverse warp
-                float theta = rx / f;
-                float phi = ry / f;
-                if (fabs(theta) < 1.36f && fabs(phi) < 1.36f) {
+                // True 3D spherical-rotation equirectangular inverse warp
+                float phi = vy * invF;
+                if (fabs(theta) <= 3.14159265f && fabs(phi) < 1.555f) {
                     float cosPhi = cos(phi);
-                    float sinPhi = sin(phi);
-                    float cosTheta = cos(theta);
-                    float sinTheta = sin(theta);
-                    float rayX = cosPhi * sinTheta;
-                    float rayY = sinPhi;
-                    float rayZ = cosPhi * cosTheta;
-                    if (rayZ > 0.15f) {
-                        float px = f * (rayX / rayZ);
-                        float py = f * (rayY / rayZ);
-                        sx = px / frameScale + srcW * 0.5f;
-                        sy = py / frameScale + srcH * 0.5f;
+                    float3 worldRay = float3(cosPhi * sin(theta), sin(phi), cosPhi * cos(theta));
+                    float3 camRay = u.invHCol0.xyz * worldRay.x
+                                  + u.invHCol1.xyz * worldRay.y
+                                  + u.invHCol2.xyz * worldRay.z;
+                    if (camRay.z > 0.15f) {
+                        float invZ = fSrc / camRay.z;
+                        sx = camRay.x * invZ + srcW * 0.5f;
+                        sy = camRay.y * invZ + srcH * 0.5f;
                         valid = true;
                     }
                 }
@@ -140,30 +261,32 @@ public enum PanoramaShaders {
             return;
         }
 
-        constexpr sampler linearSampler(
-            coord::normalized,
-            address::clamp_to_edge,
-            filter::linear
-        );
-        float2 uv = float2(sx / srcW, sy / srcH);
-        float4 sampled = srcTex.sample(linearSampler, uv);
-        float alpha = sampled.a;
-        if (alpha < 0.01f) {
+        float4 sampled = sampleCatmullRom(srcTex, sx, sy, srcWi, srcHi);
+        if (sampled.a < 0.01f) {
             dstColor.write(float4(0.0f, 0.0f, 0.0f, 0.0f), gid);
             return;
         }
 
-        float3 rgb = sampled.rgb / max(alpha, 1e-4f);
+        float3 rgb = sampled.rgb;
         if (u.modeAndFlags.w == 0) {
             rgb = srgbToLinear3(rgb);
         }
-        rgb *= u.gainAndScale.xyz;
+
+        // Apply smooth shared radial lens vignetting compensation 1 / V(r) clamped to [0.80, 1.45].
+        float rdx = sx - srcW * 0.5f;
+        float rdy = sy - srcH * 0.5f;
+        float r2 = clamp((rdx * rdx + rdy * rdy) * u.vignetteParams.z, 0.0f, 1.0f);
+        float v = 1.0f + u.vignetteParams.x * r2 + u.vignetteParams.y * (r2 * r2);
+        float invV = clamp(1.0f / max(v, 0.25f), 0.80f, 1.45f);
+
+        rgb *= (u.gainAndScale.xyz * invV);
         rgb = max(rgb, float3(0.0f));
 
         dstColor.write(float4(rgb, 1.0f), gid);
     }
 
-    // Samples the global seam ownership map into a binary/soft frame weight texture for this tile.
+    // Smooth bilinear sub-pixel upsampling of the global seam ownership map into a tile weight mask,
+    // eliminating stair-step transitions at L0 across upscaled seam boundaries.
     kernel void panoBuildSeamWeight(
         texture2d<float, access::read> warpedColor [[texture(0)]],
         texture2d<int, access::read> seamOwnerTex [[texture(1)]],
@@ -189,19 +312,30 @@ public enum PanoramaShaders {
         int seamH = u.seamSizeAndFrame.y;
         int targetFrame = u.seamSizeAndFrame.z;
 
-        int sx = clamp(int(floor((float(canvasX) + 0.5f) * u.canvasToSeamScale.x)), 0, seamW - 1);
-        int sy = clamp(int(floor((float(canvasY) + 0.5f) * u.canvasToSeamScale.y)), 0, seamH - 1);
-        int owner = seamOwnerTex.read(uint2(uint(sx), uint(sy))).r;
+        float fx = (float(canvasX) + 0.5f) * u.canvasToSeamScale.x - 0.5f;
+        float fy = (float(canvasY) + 0.5f) * u.canvasToSeamScale.y - 0.5f;
+        int x0 = clamp(int(floor(fx)), 0, seamW - 1);
+        int y0 = clamp(int(floor(fy)), 0, seamH - 1);
+        int x1 = min(x0 + 1, seamW - 1);
+        int y1 = min(y0 + 1, seamH - 1);
+        float tx = clamp(fx - float(x0), 0.0f, 1.0f);
+        float ty = clamp(fy - float(y0), 0.0f, 1.0f);
 
-        float w = (owner == targetFrame) ? 1.0f : 0.0f;
-        // Fallback when a valid pixel lies at a coarse seam-grid edge labeled empty: give tiny fallback weight.
-        if (owner < 0) {
-            w = 0.05f;
-        }
+        int o00 = seamOwnerTex.read(uint2(uint(x0), uint(y0))).r;
+        int o10 = seamOwnerTex.read(uint2(uint(x1), uint(y0))).r;
+        int o01 = seamOwnerTex.read(uint2(uint(x0), uint(y1))).r;
+        int o11 = seamOwnerTex.read(uint2(uint(x1), uint(y1))).r;
+
+        float w00 = (o00 == targetFrame) ? 1.0f : ((o00 < 0) ? 0.05f : 0.0f);
+        float w10 = (o10 == targetFrame) ? 1.0f : ((o10 < 0) ? 0.05f : 0.0f);
+        float w01 = (o01 == targetFrame) ? 1.0f : ((o01 < 0) ? 0.05f : 0.0f);
+        float w11 = (o11 == targetFrame) ? 1.0f : ((o11 < 0) ? 0.05f : 0.0f);
+
+        float w = mix(mix(w00, w10, tx), mix(w01, w11, tx), ty);
         weightOut.write(float4(w, 0.0f, 0.0f, 0.0f), gid);
     }
 
-    // 5x5 Burt-Adelson mask-normalized Gaussian downsample for linear RGBA color textures.
+    // 5x5 Burt-Adelson mask-normalized Gaussian REDUCE for linear RGBA color textures.
     kernel void panoGaussianDownsampleColor(
         texture2d<float, access::read> src [[texture(0)]],
         texture2d<float, access::write> dst [[texture(1)]],
@@ -243,7 +377,7 @@ public enum PanoramaShaders {
         }
     }
 
-    // 5x5 Burt-Adelson Gaussian downsample for scalar blending weights.
+    // 5x5 Burt-Adelson Gaussian REDUCE for scalar blending weights.
     kernel void panoGaussianDownsampleWeight(
         texture2d<float, access::read> src [[texture(0)]],
         texture2d<float, access::write> dst [[texture(1)]],
@@ -278,10 +412,10 @@ public enum PanoramaShaders {
         dst.write(float4(sumV / max(sumK, 1e-4f), 0.0f, 0.0f, 0.0f), gid);
     }
 
-    // Computes Laplacian band L = fine - upsample(coarse) while preserving validity in alpha.
+    // Computes Laplacian band L = fine - EXPAND_5x5(coarse) while preserving validity in alpha.
     kernel void panoLaplacianSub(
         texture2d<float, access::read> fineTex [[texture(0)]],
-        texture2d<float, access::sample> coarseTex [[texture(1)]],
+        texture2d<float, access::read> coarseTex [[texture(1)]],
         texture2d<float, access::write> lapOut [[texture(2)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -297,18 +431,8 @@ public enum PanoramaShaders {
             return;
         }
 
-        constexpr sampler upSampler(
-            coord::normalized,
-            address::clamp_to_edge,
-            filter::linear
-        );
-        float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
-        float4 coarse = coarseTex.sample(upSampler, uv);
-        float3 base = (coarse.a > 1e-3f) ? (coarse.rgb / max(coarse.a, 1e-3f)) : fine.rgb;
-        // Note: coarseTex already stores unpremultiplied valid color when a==1; guard edge interpolation:
-        if (coarse.a >= 0.999f) {
-            base = coarse.rgb;
-        }
+        float4 coarse = expandBurtAdelson5x5(coarseTex, gid);
+        float3 base = (coarse.a > 0.5f) ? coarse.rgb : fine.rgb;
         lapOut.write(float4(fine.rgb - base, 1.0f), gid);
     }
 
@@ -348,7 +472,6 @@ public enum PanoramaShaders {
         }
 
         float w = max(0.0f, weightTex.read(gid).r);
-        // Ensure any valid pixel receives a tiny epsilon fallback weight so valid borders never turn black.
         float effW = max(w, 1e-4f);
         nextAccumColor.write(float4(prevC.rgb + band.rgb * effW, 1.0f), gid);
         nextAccumWeight.write(float4(prevW + effW, 0.0f, 0.0f, 0.0f), gid);
@@ -373,10 +496,10 @@ public enum PanoramaShaders {
         }
     }
 
-    // Collapses coarsest-to-finest normalized Laplacian pyramid: out = fine + upsample(coarse).
+    // Collapses coarsest-to-finest normalized Laplacian pyramid: out = fine + EXPAND_5x5(coarse).
     kernel void panoPyramidCollapse(
         texture2d<float, access::read> fineTex [[texture(0)]],
-        texture2d<float, access::sample> coarseTex [[texture(1)]],
+        texture2d<float, access::read> coarseTex [[texture(1)]],
         texture2d<float, access::write> outTex [[texture(2)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -392,19 +515,13 @@ public enum PanoramaShaders {
             return;
         }
 
-        constexpr sampler upSampler(
-            coord::normalized,
-            address::clamp_to_edge,
-            filter::linear
-        );
-        float2 uv = (float2(gid) + 0.5f) / float2(float(w), float(h));
-        float4 coarse = coarseTex.sample(upSampler, uv);
-        float3 upRGB = (coarse.a > 1e-3f) ? ((coarse.a >= 0.999f) ? coarse.rgb : (coarse.rgb / coarse.a)) : float3(0.0f);
+        float4 coarse = expandBurtAdelson5x5(coarseTex, gid);
+        float3 upRGB = (coarse.a > 0.5f) ? coarse.rgb : float3(0.0f);
         outTex.write(float4(fine.rgb + upRGB, 1.0f), gid);
     }
 
-    // Converts reconstructed linear Display P3 tile to gamma-encoded RGBA8 (alpha = 1 valid, 0 empty).
-    kernel void panoLinearToDisplayRGBA8(
+    // Converts reconstructed linear Display P3 tile to full 16-bit gamma-encoded Display P3 RGBA16Unorm.
+    kernel void panoLinearToDisplayRGBA16(
         texture2d<float, access::read> linearTex [[texture(0)]],
         texture2d<float, access::write> outTex [[texture(1)]],
         uint2 gid [[thread_position_in_grid]]

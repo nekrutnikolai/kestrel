@@ -53,13 +53,16 @@ public final class TextureCache: @unchecked Sendable {
         }
     }
 
-    /// Creates a bounded GPU texture cache sized to 25% of the Metal device's recommended working set (capped at 1 GB).
+    /// Creates a bounded GPU texture cache sized to 12.5% of the Metal device's recommended working set (capped at 512 MB).
+    ///
+    /// Keeps Unified Memory headroom responsive per Apple Human Interface Guidelines
+    /// (`https://developer.apple.com/design/human-interface-guidelines`).
     ///
     /// Args:
     ///   device: Active Apple Silicon `MTLDevice`.
     public convenience init(device: MTLDevice) {
-        let recommendedQuarter = Int(device.recommendedMaxWorkingSetSize / 4)
-        let clamped = min(1024 * 1024 * 1024, max(256 * 1024 * 1024, recommendedQuarter))
+        let recommendedEighth = Int(device.recommendedMaxWorkingSetSize / 8)
+        let clamped = min(512 * 1024 * 1024, max(192 * 1024 * 1024, recommendedEighth))
         self.init(maxBytes: clamped, observeMemoryPressure: true)
     }
 
@@ -121,6 +124,27 @@ public final class TextureCache: @unchecked Sendable {
         lock.withLock {
             if let existing = entries.removeValue(forKey: key) {
                 currentBytes -= existing.byteSize
+            }
+        }
+    }
+
+    /// Evicts least-recently-used textures until total retained bytes are at or below `targetBytes`.
+    ///
+    /// Supports staged Unified Memory pressure trimming so interactive canvas navigation stays responsive
+    /// per `https://developer.apple.com/design/human-interface-guidelines`.
+    ///
+    /// Args:
+    ///   targetBytes: Target maximum retained byte budget (`<= 0` purges all cached textures).
+    public func trim(toBytes targetBytes: Int) {
+        let clampedTarget = max(0, targetBytes)
+        if clampedTarget == 0 {
+            removeAll()
+            return
+        }
+        lock.withLock {
+            evictIfNeededLocked(targetBytes: clampedTarget, keeping: nil)
+            if entries.isEmpty {
+                currentBytes = 0
             }
         }
     }

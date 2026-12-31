@@ -83,32 +83,36 @@ public final class KestrelAppState {
     public var workspaceMode: WorkspaceMode = .loupe {
         didSet {
             guard workspaceMode != oldValue else { return }
-            if workspaceMode == .gallery {
-                if showInspector {
-                    showInspector = false
-                }
-                if isSubjectHighlightActive {
-                    isSubjectHighlightActive = false
-                }
-                if isCompareModeActive {
-                    isCompareModeActive = false
-                }
-                if let id = selectedAssetID {
-                    updateNeighborPrefetch(around: id, isRapidScrub: false)
-                }
-            } else if workspaceMode == .loupe {
-                releaseTextFocusForCanvasNavigation()
-                if let id = selectedAssetID {
-                    if activeFrameAssetID != id || (activeFrame?.tier ?? .thumbnail) < .working4K {
-                        loadFullResolution(
-                            for: id,
-                            fullSensorResolution: zoomScale > 1.5,
-                            isRapidScrub: false
-                        )
+            if workspaceMode != .loupe {
+                decodeTask?.cancel()
+                decodeTask = nil
+                decodeTaskAssetID = nil
+                fullSensorUpgradeTask?.cancel()
+                fullSensorUpgradeTask = nil
+                fullSensorUpgradeAssetID = nil
+                downloadProgress = nil
+                activeFrame = nil
+                activeFrameAssetID = nil
+                activeFallbackImage = nil
+                services.imageRenderer.trimCaches(targetBytes: 128 * 1_048_576)
+
+                if workspaceMode == .gallery {
+                    if showInspector {
+                        showInspector = false
                     }
-                    ensureSelectedGroupScoredIfNeeded()
-                    updateNeighborPrefetch(around: id, isRapidScrub: false)
+                    if isSubjectHighlightActive {
+                        isSubjectHighlightActive = false
+                    }
+                    if isCompareModeActive {
+                        isCompareModeActive = false
+                    }
+                    if let id = selectedAssetID {
+                        updateNeighborPrefetch(around: id, isRapidScrub: false)
+                    }
                 }
+            } else {
+                releaseTextFocusForCanvasNavigation()
+                loadSelectedAssetFrame()
             }
         }
     }
@@ -133,6 +137,9 @@ public final class KestrelAppState {
     }
     public var groups: [PhotoGroup] = [] {
         didSet {
+            if !isSystemGroupUpdate && !oldValue.isEmpty && !groups.isEmpty {
+                recordExternalGroupDiffIfNeeded(oldGroups: oldValue, newGroups: groups)
+            }
             rebuildGroupIndexes()
         }
     }
@@ -220,18 +227,14 @@ public final class KestrelAppState {
     public var focusStackResults: [String: FocusStackResult] = [:] {
         didSet {
             guard !isPruningBoundedResultCache else { return }
-            syncAndBoundMasterCache(keys: Array(focusStackResults.keys), order: &focusStackLRUOrder) { evicted in
-                focusStackResults.removeValue(forKey: evicted)
-            }
+            syncAndBoundCombinedMergedMasterCaches()
         }
     }
     public var excludedFocusSliceIDs: [String: Set<String>] = [:]
     public var panoramaResults: [String: PanoramaResult] = [:] {
         didSet {
             guard !isPruningBoundedResultCache else { return }
-            syncAndBoundMasterCache(keys: Array(panoramaResults.keys), order: &panoramaLRUOrder) { evicted in
-                panoramaResults.removeValue(forKey: evicted)
-            }
+            syncAndBoundCombinedMergedMasterCaches()
         }
     }
     public var speciesPredictions: [String: SpeciesPrediction] = [:] {
@@ -448,6 +451,8 @@ public final class KestrelAppState {
     @ObservationIgnored private var cachedAssetsByIDStorage: [String: PhotoAsset]?
     @ObservationIgnored private var groupIndexByID: [String: Int] = [:]
     @ObservationIgnored private var owningGroupIDByAssetID: [String: String] = [:]
+    @ObservationIgnored private var userLockedGroupAssetIDs: Set<String> = []
+    @ObservationIgnored private var isSystemGroupUpdate: Bool = false
     @ObservationIgnored private var isInPlaceAssetPropertyMutation: Bool = false
     @ObservationIgnored private var isPruningBoundedResultCache: Bool = false
     @ObservationIgnored private var isBatchMutatingSpeciesPredictions: Bool = false
@@ -463,11 +468,21 @@ public final class KestrelAppState {
     @ObservationIgnored private var cachedSummaryCounts: (picked: Int, rejected: Int, favorite: Int, hasMixedFormats: Bool)?
     @ObservationIgnored private var cachedUnscannedWildlifeGroupCount: Int?
     @ObservationIgnored private var cachedInsightsSnapshot: ShootInsightsSnapshot?
-    @ObservationIgnored private var focusStackLRUOrder: [String] = []
-    @ObservationIgnored private var panoramaLRUOrder: [String] = []
-    @ObservationIgnored private var speciesPredictionLRUOrder: [String] = []
+    private enum MergedMasterCacheKind: Equatable {
+        case focusStack
+        case panorama
+    }
 
-    private let maxCachedMergedMasters = 4
+    private struct MergedMasterCacheKey: Equatable {
+        let kind: MergedMasterCacheKind
+        let groupID: String
+    }
+
+    @ObservationIgnored private var mergedMasterLRUOrder: [MergedMasterCacheKey] = []
+    @ObservationIgnored private var speciesPredictionLRUOrder: [String] = []
+    private var memoryWatchdog: UnifiedMemoryWatchdog?
+
+    private let maxCachedMergedMasters = 2
     private let maxCachedSpeciesPredictions = 1_024
 
     private(set) var sourceGeneration: UInt64 = 0
@@ -568,57 +583,77 @@ public final class KestrelAppState {
         mutateAssetsInPlace(ids: [assets[index].id], invalidatesFilters: invalidatesFilters, mutate)
     }
 
-    private func syncAndBoundMasterCache(
-        keys: [String],
-        order: inout [String],
-        evict: (String) -> Void
-    ) {
-        if keys.isEmpty {
-            order.removeAll()
+    private func syncAndBoundCombinedMergedMasterCaches() {
+        if focusStackResults.isEmpty && panoramaResults.isEmpty {
+            mergedMasterLRUOrder.removeAll()
             return
         }
-        let keySet = Set(keys)
-        order.removeAll { !keySet.contains($0) }
-        for key in keys where !order.contains(key) {
-            order.append(key)
+        mergedMasterLRUOrder.removeAll { entry in
+            switch entry.kind {
+            case .focusStack: return focusStackResults[entry.groupID] == nil
+            case .panorama: return panoramaResults[entry.groupID] == nil
+            }
         }
-        guard order.count > maxCachedMergedMasters else { return }
+        for key in focusStackResults.keys {
+            let entry = MergedMasterCacheKey(kind: .focusStack, groupID: key)
+            if !mergedMasterLRUOrder.contains(entry) {
+                mergedMasterLRUOrder.append(entry)
+            }
+        }
+        for key in panoramaResults.keys {
+            let entry = MergedMasterCacheKey(kind: .panorama, groupID: key)
+            if !mergedMasterLRUOrder.contains(entry) {
+                mergedMasterLRUOrder.append(entry)
+            }
+        }
+        evictExcessMergedMastersIfNeeded()
+    }
+
+    private func evictExcessMergedMastersIfNeeded() {
+        guard (focusStackResults.count + panoramaResults.count) > maxCachedMergedMasters else { return }
+        let wasPruning = isPruningBoundedResultCache
         isPruningBoundedResultCache = true
-        defer { isPruningBoundedResultCache = false }
-        while order.count > maxCachedMergedMasters {
-            let oldest = order.removeFirst()
-            evict(oldest)
+        defer { isPruningBoundedResultCache = wasPruning }
+
+        while (focusStackResults.count + panoramaResults.count) > maxCachedMergedMasters,
+              !mergedMasterLRUOrder.isEmpty {
+            let evictIdx = mergedMasterLRUOrder.firstIndex(where: { $0.groupID != selectedGroupID }) ?? 0
+            let victim = mergedMasterLRUOrder.remove(at: evictIdx)
+            switch victim.kind {
+            case .focusStack:
+                focusStackResults.removeValue(forKey: victim.groupID)
+            case .panorama:
+                panoramaResults.removeValue(forKey: victim.groupID)
+            }
         }
     }
 
-    /// Stores a merged `FocusStackResult` under `groupID`, evicting the least-recently stored master beyond `4` entries.
+    /// Stores a merged `FocusStackResult` under `groupID`, enforcing a combined `2`-master cap across
+    /// `focusStackResults` and `panoramaResults` while protecting `selectedGroupID`.
     func storeFocusStackResult(_ result: FocusStackResult, for groupID: String) {
         isPruningBoundedResultCache = true
         defer { isPruningBoundedResultCache = false }
-        if let pos = focusStackLRUOrder.firstIndex(of: groupID) {
-            focusStackLRUOrder.remove(at: pos)
+        let entry = MergedMasterCacheKey(kind: .focusStack, groupID: groupID)
+        if let pos = mergedMasterLRUOrder.firstIndex(of: entry) {
+            mergedMasterLRUOrder.remove(at: pos)
         }
-        focusStackLRUOrder.append(groupID)
+        mergedMasterLRUOrder.append(entry)
         focusStackResults[groupID] = result
-        while focusStackLRUOrder.count > maxCachedMergedMasters {
-            let evicted = focusStackLRUOrder.removeFirst()
-            focusStackResults.removeValue(forKey: evicted)
-        }
+        syncAndBoundCombinedMergedMasterCaches()
     }
 
-    /// Stores a stitched `PanoramaResult` under `groupID`, evicting the least-recently stored master beyond `4` entries.
+    /// Stores a stitched `PanoramaResult` under `groupID`, enforcing a combined `2`-master cap across
+    /// `focusStackResults` and `panoramaResults` while protecting `selectedGroupID`.
     func storePanoramaResult(_ result: PanoramaResult, for groupID: String) {
         isPruningBoundedResultCache = true
         defer { isPruningBoundedResultCache = false }
-        if let pos = panoramaLRUOrder.firstIndex(of: groupID) {
-            panoramaLRUOrder.remove(at: pos)
+        let entry = MergedMasterCacheKey(kind: .panorama, groupID: groupID)
+        if let pos = mergedMasterLRUOrder.firstIndex(of: entry) {
+            mergedMasterLRUOrder.remove(at: pos)
         }
-        panoramaLRUOrder.append(groupID)
+        mergedMasterLRUOrder.append(entry)
         panoramaResults[groupID] = result
-        while panoramaLRUOrder.count > maxCachedMergedMasters {
-            let evicted = panoramaLRUOrder.removeFirst()
-            panoramaResults.removeValue(forKey: evicted)
-        }
+        syncAndBoundCombinedMergedMasterCaches()
     }
 
     /// Applies batch updates or removals to `speciesPredictions`, enforcing the `1,024`-entry LRU cap with a single cache invalidation.
@@ -684,6 +719,135 @@ public final class KestrelAppState {
         owningGroupIDByAssetID = ownerMap
     }
 
+    /// Marks the given asset IDs as belonging to user-mutated groups (culling, deletion,
+    /// split, merge, or reclassification) so background multi-signal group refinement never
+    /// overwrites live user edits or resurrects deleted frames.
+    ///
+    /// Args:
+    ///   assetIDs: Member `PhotoAsset.id` values of the user-mutated group(s).
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for preserving explicit user curation over background automatic categorization.
+    public func recordUserGroupMutation(forAssetIDs assetIDs: [String]) {
+        guard !assetIDs.isEmpty else { return }
+        userLockedGroupAssetIDs.formUnion(assetIDs)
+    }
+
+    private func setGroupsAsSystemUpdate(_ nextGroups: [PhotoGroup]) {
+        isSystemGroupUpdate = true
+        defer { isSystemGroupUpdate = false }
+        groups = nextGroups
+    }
+
+    private func recordExternalGroupDiffIfNeeded(oldGroups: [PhotoGroup], newGroups: [PhotoGroup]) {
+        let oldCount = oldGroups.count
+        let newCount = newGroups.count
+        let minCount = min(oldCount, newCount)
+        var prefix = 0
+        while prefix < minCount && oldGroups[prefix] == newGroups[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < (minCount - prefix)
+            && oldGroups[oldCount - 1 - suffix] == newGroups[newCount - 1 - suffix] {
+            suffix += 1
+        }
+        let oldEnd = oldCount - suffix
+        let newEnd = newCount - suffix
+        guard prefix < oldEnd || prefix < newEnd else { return }
+        var mutatedIDs: [String] = []
+        for idx in prefix..<oldEnd {
+            mutatedIDs.append(contentsOf: oldGroups[idx].assetIDs)
+        }
+        for idx in prefix..<newEnd {
+            mutatedIDs.append(contentsOf: newGroups[idx].assetIDs)
+        }
+        recordUserGroupMutation(forAssetIDs: mutatedIDs)
+    }
+
+    /// Enforces `O(N)` referential integrity between `candidateGroups` and currently live `assets`,
+    /// excluding any staged-for-deletion assets, dropping empty groups, normalizing 1-frame groups
+    /// to `.single` with `recommendedAssetID = nil`, and repairing stale `recommendedAssetID` links.
+    ///
+    /// Args:
+    ///   candidateGroups: Proposed `PhotoGroup` collection to validate against live session assets.
+    ///
+    /// Returns:
+    ///   Sanitized `PhotoGroup` array containing exclusively live, non-staged asset references.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for predictable state consistency across live culling and background indexing.
+    private func sanitizeGroupsAgainstLiveAssets(_ candidateGroups: [PhotoGroup]) -> [PhotoGroup] {
+        guard !candidateGroups.isEmpty else { return [] }
+        let stagedIDs: Set<String> = stagedPhotoDeletions.isEmpty
+            ? []
+            : Set(stagedPhotoDeletions.map(\.assetID))
+
+        var sanitized: [PhotoGroup] = []
+        sanitized.reserveCapacity(candidateGroups.count)
+
+        for grp in candidateGroups {
+            guard !grp.assetIDs.isEmpty else { continue }
+
+            var allLive = true
+            for id in grp.assetIDs {
+                if assetIndexByID[id] == nil || stagedIDs.contains(id) {
+                    allLive = false
+                    break
+                }
+            }
+
+            if allLive {
+                if grp.assetIDs.count == 1 {
+                    if grp.kind == .single && grp.recommendedAssetID == nil {
+                        sanitized.append(grp)
+                    } else {
+                        var normalized = grp
+                        normalized.kind = .single
+                        normalized.recommendedAssetID = nil
+                        sanitized.append(normalized)
+                    }
+                    continue
+                }
+                if let rec = grp.recommendedAssetID, !grp.assetIDs.contains(rec) {
+                    var repaired = grp
+                    let remainingMembers = repaired.assetIDs.compactMap { asset(forID: $0) }
+                    repaired.recommendedAssetID = remainingMembers
+                        .filter { $0.sharpnessScore != nil }
+                        .max(by: { ($0.sharpnessScore ?? 0) < ($1.sharpnessScore ?? 0) })?.id
+                    sanitized.append(repaired)
+                } else {
+                    sanitized.append(grp)
+                }
+                continue
+            }
+
+            var liveIDs: [String] = []
+            liveIDs.reserveCapacity(grp.assetIDs.count)
+            for id in grp.assetIDs where assetIndexByID[id] != nil && !stagedIDs.contains(id) {
+                liveIDs.append(id)
+            }
+            guard !liveIDs.isEmpty else { continue }
+
+            var updated = grp
+            updated.assetIDs = liveIDs
+            if liveIDs.count == 1 {
+                updated.kind = .single
+                updated.recommendedAssetID = nil
+            } else if let rec = updated.recommendedAssetID, !liveIDs.contains(rec) {
+                let remainingMembers = liveIDs.compactMap { asset(forID: $0) }
+                updated.recommendedAssetID = remainingMembers
+                    .filter { $0.sharpnessScore != nil }
+                    .max(by: { ($0.sharpnessScore ?? 0) < ($1.sharpnessScore ?? 0) })?.id
+            }
+            sanitized.append(updated)
+        }
+
+        return sanitized
+    }
+
     /// Cached `O(1)` `[assetID: PhotoAsset]` dictionary invalidated only when `assets` mutates.
     public var assetsByIDSnapshot: [String: PhotoAsset] {
         _ = assets.count
@@ -712,6 +876,7 @@ public final class KestrelAppState {
         self.services = services
         self.viewportProvider = viewportProvider
         self.bootstrapFactory = bootstrapFactory
+        self.undoManager.levelsOfUndo = 32
 
         let defaults = UserDefaults.standard
         if let rawFormat = defaults.string(forKey: PreferenceKey.preferredExportFormat),
@@ -739,6 +904,175 @@ public final class KestrelAppState {
         }
         if defaults.object(forKey: PreferenceKey.stageApplePhotosDeletions) != nil {
             self.stageApplePhotosDeletions = defaults.bool(forKey: PreferenceKey.stageApplePhotosDeletions)
+        }
+
+        startMemoryWatchdogIfNeeded()
+    }
+
+    private func startMemoryWatchdogIfNeeded() {
+        guard memoryWatchdog == nil else { return }
+        memoryWatchdog = UnifiedMemoryWatchdog(
+            softCeilingBytes: 1_600 * 1_048_576,
+            hardCeilingBytes: 2_200 * 1_048_576,
+            intervalSeconds: 2.0
+        ) { [weak self] level, bytes in
+            Task { @MainActor [weak self] in
+                await self?.handleMemoryWatchdogPressure(level, footprintBytes: bytes)
+            }
+        }
+    }
+
+    private func stopMemoryWatchdog() {
+        memoryWatchdog?.stop()
+        memoryWatchdog = nil
+    }
+
+    private func yieldForMemoryBackpressureIfNeeded() async {
+        if memoryWatchdog?.isBackpressureActive == true, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+    }
+
+    /// Proactively trims transient GPU textures, PhotoKit proxy caches, `@MainActor` thumbnail/species/merge
+    /// caches, and idle Core ML weights when Apple Silicon Unified Memory crosses soft or hard ceilings.
+    ///
+    /// Args:
+    ///   level: Observed `UnifiedMemoryWatchdog.PressureLevel` (`.normal`, `.elevated`, or `.critical`).
+    ///   footprintBytes: Optional measured `phys_footprint` in bytes (`0` when invoked manually in tests).
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for resource-respectful macOS responsiveness while preserving the user's active selection.
+    @MainActor
+    public func handleMemoryWatchdogPressure(
+        _ level: UnifiedMemoryWatchdog.PressureLevel,
+        footprintBytes: UInt64 = 0
+    ) async {
+        _ = footprintBytes
+        guard level >= .elevated else { return }
+
+        // 1. Trim GPU TextureCache & Core Image intermediates.
+        services.imageRenderer.trimCaches(targetBytes: level >= .critical ? 0 : 128 * 1_048_576)
+
+        // 2. Trim transient PhotoKit preheat/proxy/clone caches.
+        services.photoSource.trimTransientCaches(keepFocusedOnly: level < .critical)
+
+        // 3. Trim @MainActor caches while preserving the active group & selection.
+        if thumbnails.count > 96 {
+            var protectedThumbIDs = Set<String>()
+            if let selID = selectedAssetID {
+                protectedThumbIDs.insert(selID)
+            }
+            if let candID = compareCandidateAssetID {
+                protectedThumbIDs.insert(candID)
+            }
+            protectedThumbIDs.formUnion(selectedAssetIDs)
+            if let grp = selectedGroup {
+                protectedThumbIDs.formUnion(grp.assetIDs)
+            }
+            for gid in selectedGroupIDs {
+                if let primary = group(forID: gid)?.primaryAssetID {
+                    protectedThumbIDs.insert(primary)
+                }
+            }
+
+            thumbnailLRUOrder.removeAll { thumbnails[$0] == nil }
+            let tracked = Set(thumbnailLRUOrder)
+            for key in thumbnails.keys where !tracked.contains(key) {
+                thumbnailLRUOrder.append(key)
+            }
+            while thumbnails.count > 96 {
+                if let evictIdx = thumbnailLRUOrder.firstIndex(where: { !protectedThumbIDs.contains($0) }) {
+                    let evicted = thumbnailLRUOrder.remove(at: evictIdx)
+                    thumbnails.removeValue(forKey: evicted)
+                } else if let fallbackIdx = thumbnailLRUOrder.firstIndex(where: { $0 != selectedAssetID }) {
+                    let evicted = thumbnailLRUOrder.remove(at: fallbackIdx)
+                    thumbnails.removeValue(forKey: evicted)
+                } else {
+                    break
+                }
+            }
+        }
+
+        if speciesPredictions.count > 256 {
+            var protectedPredIDs = Set<String>()
+            if let selID = selectedAssetID {
+                protectedPredIDs.insert(selID)
+            }
+            if let grp = selectedGroup {
+                protectedPredIDs.formUnion(grp.assetIDs)
+            }
+            isBatchMutatingSpeciesPredictions = true
+            speciesPredictionLRUOrder.removeAll { speciesPredictions[$0] == nil }
+            let tracked = Set(speciesPredictionLRUOrder)
+            for key in speciesPredictions.keys where !tracked.contains(key) {
+                speciesPredictionLRUOrder.append(key)
+            }
+            var didRemoveAnyPrediction = false
+            while speciesPredictions.count > 256, !speciesPredictionLRUOrder.isEmpty {
+                let evictIdx = speciesPredictionLRUOrder.firstIndex(where: { !protectedPredIDs.contains($0) }) ?? 0
+                let evicted = speciesPredictionLRUOrder.remove(at: evictIdx)
+                if speciesPredictions.removeValue(forKey: evicted) != nil {
+                    didRemoveAnyPrediction = true
+                }
+            }
+            isBatchMutatingSpeciesPredictions = false
+            if didRemoveAnyPrediction {
+                invalidateFilterAndNavigationCaches()
+            }
+        }
+
+        // Evict any cached Focus Stack or Panorama masters whose groupID != selectedGroupID.
+        if !focusStackResults.isEmpty || !panoramaResults.isEmpty {
+            isPruningBoundedResultCache = true
+            for key in Array(focusStackResults.keys) where key != selectedGroupID {
+                focusStackResults.removeValue(forKey: key)
+            }
+            for key in Array(panoramaResults.keys) where key != selectedGroupID {
+                panoramaResults.removeValue(forKey: key)
+            }
+            mergedMasterLRUOrder.removeAll { entry in
+                switch entry.kind {
+                case .focusStack: return focusStackResults[entry.groupID] == nil
+                case .panorama: return panoramaResults[entry.groupID] == nil
+                }
+            }
+            isPruningBoundedResultCache = false
+        }
+
+        if level >= .critical {
+            if workspaceMode != .loupe {
+                decodeTask?.cancel()
+                decodeTask = nil
+                decodeTaskAssetID = nil
+                fullSensorUpgradeTask?.cancel()
+                fullSensorUpgradeTask = nil
+                fullSensorUpgradeAssetID = nil
+                activeFrame = nil
+                activeFrameAssetID = nil
+                activeFallbackImage = nil
+            } else if zoomScale <= 1.05,
+                      let currentFrame = activeFrame,
+                      (currentFrame.tier == .fullSensor || currentFrame.isFullSensor) {
+                fullSensorUpgradeTask?.cancel()
+                fullSensorUpgradeTask = nil
+                fullSensorUpgradeAssetID = nil
+                if let id = selectedAssetID {
+                    activeFallbackImage = currentFrame.previewCGImage ?? thumbnails[id]
+                    activeFrame = nil
+                    activeFrameAssetID = nil
+                    loadFullResolution(
+                        for: id,
+                        fullSensorResolution: false,
+                        isRapidScrub: false
+                    )
+                }
+            }
+        }
+
+        // 4. Unload idle ~240 MB Core ML / taxonomy runtime weights when no wildlife scan is running.
+        if !isScanningWildlife {
+            await services.speciesID.purgeIdleRuntime()
         }
     }
 
@@ -782,6 +1116,7 @@ public final class KestrelAppState {
 
     /// Asynchronously initializes live services, the WAL SQLite catalog, key monitor, and initial Photos albums.
     public func bootstrap() async {
+        startMemoryWatchdogIfNeeded()
         guard !isBootstrapped else { return }
         isBootstrapped = true
         installWindowKeyMonitorIfNeeded()
@@ -1145,17 +1480,21 @@ public final class KestrelAppState {
         activeSource?.displayTitle ?? "Kestrel"
     }
 
-    /// Calm human-readable window subtitle (`"18 Picked · 412 Photos · 68 Groups"`).
+    /// Calm Apple Photos-style window subtitle (`"412 Photos · 68 Groups"`),
+    /// omitting redundant Picked counts already shown in the Sidebar.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for concise macOS window subtitles.
     public var windowSubtitle: String {
         if isLoadingSource { return "Scanning photos…" }
         _ = (assets.count, groups.count)
         guard !assets.isEmpty else { return "" }
-        let pickedCount = resolvedSummaryCounts().picked
-        var parts: [String] = []
-        if pickedCount > 0 { parts.append("\(pickedCount) Picked") }
-        parts.append("\(assets.count) \(assets.count == 1 ? "Photo" : "Photos")")
-        if groups.count > 1 { parts.append("\(groups.count) Groups") }
-        return parts.joined(separator: " · ")
+        let photoText = "\(assets.count) \(assets.count == 1 ? "Photo" : "Photos")"
+        if groups.count > 1 {
+            return "\(photoText) · \(groups.count) Groups"
+        }
+        return photoText
     }
 
     /// Whether the active shoot mixes RAW and non-RAW images (`O(1)` memoized).
@@ -2183,17 +2522,23 @@ public final class KestrelAppState {
             resetViewportTransform()
         }
 
-        // Synchronous < 20 µs GPU cache lookup: display warm prefetched neighbor immediately,
+        // Synchronous < 20 µs GPU cache lookup in Loupe: display warm prefetched neighbor immediately,
         // or clear prior asset's rendered frame synchronously on cache miss so Photo A never lingers under Photo B.
-        if let targetAsset = asset(forID: id),
-           let cached = services.imageRenderer.cachedFrame(for: targetAsset, minimumTier: .fastScrub) {
-            activeFrame = cached
-            activeFrameAssetID = id
-            activeFallbackImage = nil
+        if workspaceMode == .loupe {
+            if let targetAsset = asset(forID: id),
+               let cached = services.imageRenderer.cachedFrame(for: targetAsset, minimumTier: .fastScrub) {
+                activeFrame = cached
+                activeFrameAssetID = id
+                activeFallbackImage = nil
+            } else {
+                activeFrame = nil
+                activeFrameAssetID = nil
+                activeFallbackImage = thumbnails[id]
+            }
         } else {
             activeFrame = nil
             activeFrameAssetID = nil
-            activeFallbackImage = thumbnails[id]
+            activeFallbackImage = nil
         }
         downloadProgress = nil
         errorMessage = nil
@@ -2206,8 +2551,8 @@ public final class KestrelAppState {
 
         updateNeighborPrefetch(around: id, isRapidScrub: isRapidScrub)
 
-        // Gallery Guard: do not run heavy 4K RAW decode or on-demand burst scoring while browsing the Grid.
-        guard workspaceMode != .gallery else {
+        // Gallery / Insights Guard: do not retain activeFrame or run heavy 4K RAW decode outside Loupe.
+        guard workspaceMode == .loupe else {
             decodeTask?.cancel()
             decodeTask = nil
             decodeTaskAssetID = nil
@@ -2223,6 +2568,31 @@ public final class KestrelAppState {
             isRapidScrub: isRapidScrub
         )
         ensureSelectedGroupScoredIfNeeded()
+    }
+
+    private func loadSelectedAssetFrame() {
+        guard let id = selectedAssetID else { return }
+        if activeFrame == nil || activeFrameAssetID != id {
+            if let targetAsset = asset(forID: id),
+               let cached = services.imageRenderer.cachedFrame(for: targetAsset, minimumTier: .fastScrub) {
+                activeFrame = cached
+                activeFrameAssetID = id
+                activeFallbackImage = nil
+            } else {
+                activeFrame = nil
+                activeFrameAssetID = nil
+                activeFallbackImage = thumbnails[id]
+            }
+        }
+        if activeFrame == nil || activeFrameAssetID != id || (activeFrame?.tier ?? .thumbnail) < .working4K {
+            loadFullResolution(
+                for: id,
+                fullSensorResolution: zoomScale > 1.5,
+                isRapidScrub: false
+            )
+        }
+        ensureSelectedGroupScoredIfNeeded()
+        updateNeighborPrefetch(around: id, isRapidScrub: false)
     }
 
     private func updateNeighborPrefetch(around centerID: String, isRapidScrub: Bool) {
@@ -2472,9 +2842,10 @@ public final class KestrelAppState {
         setFavorite(!asset.isFavorite, forAssetID: id)
     }
 
-    private struct StagedDeletionSnapshot {
-        let assets: [PhotoAsset]
-        let groups: [PhotoGroup]
+    private struct StagedDeletionDeltaUndo {
+        let removedAssets: [(index: Int, asset: PhotoAsset)]
+        let previousGroupsByID: [String: (index: Int, group: PhotoGroup)]
+        let orderedPreviousGroupIDs: [String] // Only for affected groups containing any deleted assetID
         let selectedGroupID: String?
         let selectedAssetID: String?
         let selectedGroupIDs: Set<String>
@@ -2485,10 +2856,53 @@ public final class KestrelAppState {
         let compareCandidateAssetID: String?
     }
 
-    private func captureStagedDeletionSnapshot() -> StagedDeletionSnapshot {
-        StagedDeletionSnapshot(
-            assets: assets,
-            groups: groups,
+    private func captureStagedDeletionDelta(for deletedSet: Set<String>) -> StagedDeletionDeltaUndo {
+        var removedAssets: [(index: Int, asset: PhotoAsset)] = []
+        removedAssets.reserveCapacity(deletedSet.count)
+        var capturedAssetIDs = Set<String>()
+        for id in deletedSet {
+            if let idx = assetIndexByID[id],
+               assets.indices.contains(idx),
+               assets[idx].id == id {
+                removedAssets.append((index: idx, asset: assets[idx]))
+                capturedAssetIDs.insert(id)
+            }
+        }
+        if capturedAssetIDs.count < deletedSet.count {
+            for (idx, item) in assets.enumerated()
+            where deletedSet.contains(item.id) && !capturedAssetIDs.contains(item.id) {
+                removedAssets.append((index: idx, asset: item))
+                capturedAssetIDs.insert(item.id)
+            }
+        }
+        removedAssets.sort { $0.index < $1.index }
+
+        var affectedGroupEntries: [(index: Int, group: PhotoGroup)] = []
+        var seenGroupIDs = Set<String>()
+        for (_, removedAsset) in removedAssets {
+            if let gid = owningGroupIDByAssetID[removedAsset.id],
+               seenGroupIDs.insert(gid).inserted,
+               let gIdx = groupIndexByID[gid],
+               groups.indices.contains(gIdx),
+               groups[gIdx].id == gid {
+                affectedGroupEntries.append((index: gIdx, group: groups[gIdx]))
+            }
+        }
+        affectedGroupEntries.sort { $0.index < $1.index }
+
+        var previousGroupsByID: [String: (index: Int, group: PhotoGroup)] = [:]
+        previousGroupsByID.reserveCapacity(affectedGroupEntries.count)
+        var orderedPreviousGroupIDs: [String] = []
+        orderedPreviousGroupIDs.reserveCapacity(affectedGroupEntries.count)
+        for entry in affectedGroupEntries {
+            previousGroupsByID[entry.group.id] = entry
+            orderedPreviousGroupIDs.append(entry.group.id)
+        }
+
+        return StagedDeletionDeltaUndo(
+            removedAssets: removedAssets,
+            previousGroupsByID: previousGroupsByID,
+            orderedPreviousGroupIDs: orderedPreviousGroupIDs,
             selectedGroupID: selectedGroupID,
             selectedAssetID: selectedAssetID,
             selectedGroupIDs: selectedGroupIDs,
@@ -2580,6 +2994,7 @@ public final class KestrelAppState {
 
         assets = assets.filter { !deletedSet.contains($0.id) }
 
+        var affectedLockedAssetIDs: [String] = deletedIDs
         var nextGroups: [PhotoGroup] = []
         nextGroups.reserveCapacity(groups.count)
         for var grp in groups {
@@ -2588,6 +3003,7 @@ public final class KestrelAppState {
                 if grp.assetIDs.isEmpty {
                     continue
                 }
+                affectedLockedAssetIDs.append(contentsOf: grp.assetIDs)
                 if grp.assetIDs.count == 1 {
                     grp.kind = .single
                     grp.recommendedAssetID = nil
@@ -2600,7 +3016,8 @@ public final class KestrelAppState {
             }
             nextGroups.append(grp)
         }
-        groups = nextGroups
+        recordUserGroupMutation(forAssetIDs: affectedLockedAssetIDs)
+        setGroupsAsSystemUpdate(sanitizeGroupsAgainstLiveAssets(nextGroups))
 
         selectedAssetIDs.subtract(deletedSet)
         let survivingGroupIDSet = Set(groups.map(\.id))
@@ -2657,8 +3074,8 @@ public final class KestrelAppState {
     ) -> [StagedPhotoDeletionRecord] {
         guard !photoTargets.isEmpty else { return [] }
 
-        let priorSnapshot = captureStagedDeletionSnapshot()
         let deletedSet = Set(photoTargets.map(\.id))
+        let priorDelta = captureStagedDeletionDelta(for: deletedSet)
         let neighbors = computeSurvivingNeighbors(excluding: deletedSet)
         let activeAlbumID: String?
         if case let .photosAlbum(album) = activeSource {
@@ -2719,7 +3136,7 @@ public final class KestrelAppState {
                 target.undoStagedPhotoDeletion(
                     records: records,
                     stagedTargets: photoTargets,
-                    priorSnapshot: priorSnapshot,
+                    priorDelta: priorDelta,
                     winnerPickRevert: winnerPickUpgrade
                 )
             }
@@ -2731,7 +3148,7 @@ public final class KestrelAppState {
     private func undoStagedPhotoDeletion(
         records: [StagedPhotoDeletionRecord],
         stagedTargets: [PhotoAsset],
-        priorSnapshot: StagedDeletionSnapshot,
+        priorDelta: StagedDeletionDeltaUndo,
         winnerPickRevert: (assetID: String, previousState: PickState)?
     ) {
         let stagedIDs = records.map(\.assetID)
@@ -2748,33 +3165,59 @@ public final class KestrelAppState {
             }
         }
 
-        // Preserve up-to-date metadata on surviving assets while restoring the staged photos in exact order.
-        let currentByID = assetsByIDSnapshot
-        let restoredAssets: [PhotoAsset] = priorSnapshot.assets.map { oldAsset in
-            if stagedIDSet.contains(oldAsset.id) {
-                return stagedAssetSnapshotsByID[oldAsset.id] ?? oldAsset
-            }
-            if var live = currentByID[oldAsset.id] {
-                if let revert = winnerPickRevert, live.id == revert.assetID {
-                    live.pickState = revert.previousState
-                }
-                return live
-            }
-            return oldAsset
+        // O(k) delta asset restoration: re-insert only the removed assets at their original ascending indices.
+        var nextAssets = assets
+        var presentAssetIDs = Set(assetIndexByID.keys)
+        for entry in priorDelta.removedAssets {
+            let restored = stagedAssetSnapshotsByID[entry.asset.id] ?? entry.asset
+            guard presentAssetIDs.insert(restored.id).inserted else { continue }
+            let clampedIndex = min(max(0, entry.index), nextAssets.count)
+            nextAssets.insert(restored, at: clampedIndex)
+        }
+        if let revert = winnerPickRevert,
+           let winnerIdx = nextAssets.firstIndex(where: { $0.id == revert.assetID }) {
+            nextAssets[winnerIdx].pickState = revert.previousState
+        }
+        assets = nextAssets
+
+        let remainingStagedIDs = Set(stagedPhotoDeletions.map(\.assetID))
+        for id in stagedIDs where !remainingStagedIDs.contains(id) {
+            stagedAssetSnapshotsByID.removeValue(forKey: id)
+            stagedAssetSourceAlbumIDByID.removeValue(forKey: id)
         }
 
-        assets = restoredAssets
-        let restoredIDSet = Set(restoredAssets.map(\.id))
-        groups = priorSnapshot.groups.compactMap { grp in
-            var copy = grp
-            copy.assetIDs.removeAll { !restoredIDSet.contains($0) }
-            guard !copy.assetIDs.isEmpty else { return nil }
-            if copy.assetIDs.count == 1 {
-                copy.kind = .single
-                copy.recommendedAssetID = nil
+        // O(k) delta group restoration: replace reduced survivor groups in place or re-insert deleted groups.
+        var nextGroups = groups
+        var restoredLockedAssetIDs: [String] = []
+        for gid in priorDelta.orderedPreviousGroupIDs {
+            guard let entry = priorDelta.previousGroupsByID[gid] else { continue }
+            var restoredGroup = entry.group
+            restoredGroup.assetIDs = restoredGroup.assetIDs.filter { id in
+                assetIndexByID[id] != nil && !remainingStagedIDs.contains(id)
             }
-            return copy
+            guard !restoredGroup.assetIDs.isEmpty else { continue }
+
+            let restoredMemberSet = Set(restoredGroup.assetIDs)
+            restoredLockedAssetIDs.append(contentsOf: restoredGroup.assetIDs)
+
+            // Ensure no other group concurrently claims any member restored to `restoredGroup`.
+            for idx in nextGroups.indices where nextGroups[idx].id != restoredGroup.id {
+                if nextGroups[idx].assetIDs.contains(where: { restoredMemberSet.contains($0) }) {
+                    nextGroups[idx].assetIDs.removeAll { restoredMemberSet.contains($0) }
+                }
+            }
+
+            if let existingIdx = nextGroups.firstIndex(where: { $0.id == restoredGroup.id }) {
+                nextGroups[existingIdx] = restoredGroup
+            } else {
+                let clampedGroupIdx = min(max(0, entry.index), nextGroups.count)
+                nextGroups.insert(restoredGroup, at: clampedGroupIdx)
+            }
         }
+        if !restoredLockedAssetIDs.isEmpty {
+            recordUserGroupMutation(forAssetIDs: restoredLockedAssetIDs)
+        }
+        setGroupsAsSystemUpdate(sanitizeGroupsAgainstLiveAssets(nextGroups))
 
         if let revert = winnerPickRevert, let revertedAsset = asset(forID: revert.assetID) {
             Task {
@@ -2790,17 +3233,17 @@ public final class KestrelAppState {
         }
 
         isUpdatingMultiSelectionInternally = true
-        selectedGroupID = priorSnapshot.selectedGroupID
-        selectedAssetID = priorSnapshot.selectedAssetID
-        selectedGroupIDs = priorSnapshot.selectedGroupIDs
-        selectedAssetIDs = priorSnapshot.selectedAssetIDs
-        groupSelectionAnchorID = priorSnapshot.groupSelectionAnchorID
-        assetSelectionAnchorID = priorSnapshot.assetSelectionAnchorID
+        selectedGroupID = priorDelta.selectedGroupID
+        selectedAssetID = priorDelta.selectedAssetID
+        selectedGroupIDs = priorDelta.selectedGroupIDs
+        selectedAssetIDs = priorDelta.selectedAssetIDs
+        groupSelectionAnchorID = priorDelta.groupSelectionAnchorID
+        assetSelectionAnchorID = priorDelta.assetSelectionAnchorID
         isUpdatingMultiSelectionInternally = false
-        isCompareModeActive = priorSnapshot.isCompareModeActive
-        compareCandidateAssetID = priorSnapshot.compareCandidateAssetID
+        isCompareModeActive = priorDelta.isCompareModeActive
+        compareCandidateAssetID = priorDelta.compareCandidateAssetID
 
-        if workspaceMode == .loupe, let restoredAssetID = priorSnapshot.selectedAssetID {
+        if workspaceMode == .loupe, let restoredAssetID = priorDelta.selectedAssetID {
             if let targetAsset = asset(forID: restoredAssetID),
                let cached = services.imageRenderer.cachedFrame(for: targetAsset, minimumTier: .fastScrub) {
                 activeFrame = cached
@@ -3141,7 +3584,13 @@ public final class KestrelAppState {
                     }
 
                 assets = mergedAssets
-                groups = regrouped
+                let sanitizedRegrouped = sanitizeGroupsAgainstLiveAssets(regrouped)
+                let restoredSet = Set(snapshotsToInsert.map(\.id))
+                let restoredGroupMemberIDs = sanitizedRegrouped
+                    .filter { $0.assetIDs.contains(where: { restoredSet.contains($0) }) }
+                    .flatMap(\.assetIDs)
+                recordUserGroupMutation(forAssetIDs: restoredGroupMemberIDs)
+                setGroupsAsSystemUpdate(sanitizedRegrouped)
 
                 if selectedAssetID == nil, let firstRestored = snapshotsToInsert.first {
                     selectAsset(id: firstRestored.id, forceReload: false)
@@ -3243,6 +3692,18 @@ public final class KestrelAppState {
         let otherIDs = targetGroup.assetIDs.filter { $0 != winnerID }
         guard !otherIDs.isEmpty else { return 0 }
 
+        // Capture the next visible group neighbor before pruning so filters where the downgraded
+        // 1-frame `.single` leaves `filteredGroups` (e.g. `.bursts`) advance smoothly instead of stranding.
+        let preCullVisibleGroups = filteredGroups
+        let preCullNextGroupID: String?
+        if let gIdx = preCullVisibleGroups.firstIndex(where: { $0.id == targetGroup.id }) {
+            let forward = preCullVisibleGroups[(gIdx + 1)...].first { $0.id != targetGroup.id }
+            let backward = preCullVisibleGroups[..<gIdx].last { $0.id != targetGroup.id }
+            preCullNextGroupID = (forward ?? backward)?.id
+        } else {
+            preCullNextGroupID = nil
+        }
+
         if selectedGroupID == targetGroup.id && selectedAssetID != winnerID {
             selectAsset(id: winnerID)
         }
@@ -3273,10 +3734,7 @@ public final class KestrelAppState {
 
             isCompareModeActive = false
             compareCandidateAssetID = nil
-
-            if asset(forID: winnerID) != nil, selectedAssetID != winnerID {
-                selectAsset(id: winnerID)
-            }
+            applyPostCullSelection(winnerID: winnerID, preCullNextGroupID: preCullNextGroupID)
 
             let frameNoun = records.count == 1 ? "Frame" : "Frames"
             showTransientHUD("Kept Winner · Staged \(records.count) \(frameNoun) for Trash")
@@ -3292,10 +3750,7 @@ public final class KestrelAppState {
 
         isCompareModeActive = false
         compareCandidateAssetID = nil
-
-        if asset(forID: winnerID) != nil, selectedAssetID != winnerID {
-            selectAsset(id: winnerID)
-        }
+        applyPostCullSelection(winnerID: winnerID, preCullNextGroupID: preCullNextGroupID)
 
         let isPhotoLibrary: Bool
         if case .photoLibrary = asset(forID: winnerID)?.origin {
@@ -3306,6 +3761,62 @@ public final class KestrelAppState {
         let frameNoun = deletedCount == 1 ? "Frame" : "Frames"
         showTransientHUD("Kept Winner · Moved \(deletedCount) \(frameNoun) to \(isPhotoLibrary ? "Recently Deleted" : "Trash")")
         return deletedCount
+    }
+
+    /// Reconciles selection after `keepOnlyAssetInGroup` culls non-winner frames:
+    /// stays focused on `winnerID` when its surviving 1-frame `.single` group remains visible
+    /// in `filteredGroups`, or advances smoothly to the next visible group when filtered out
+    /// (for example while working inside the `.bursts` filter).
+    ///
+    /// Args:
+    ///   winnerID: Surviving winning `PhotoAsset.id` that was marked `.picked`.
+    ///   preCullNextGroupID: Adjacent `PhotoGroup.id` computed from `filteredGroups` prior to culling.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for predictable post-action focus and filter-aware navigation.
+    private func applyPostCullSelection(winnerID: String, preCullNextGroupID: String?) {
+        let survivingWinnerGroupID = owningGroupIDByAssetID[winnerID]
+        let currentVisibleGroups = filteredGroups
+        let isWinnerVisible: Bool
+        if let survivingWinnerGroupID {
+            isWinnerVisible = currentVisibleGroups.contains { $0.id == survivingWinnerGroupID }
+        } else {
+            isWinnerVisible = false
+        }
+
+        if isWinnerVisible {
+            if let survivingGID = survivingWinnerGroupID,
+               let survivingGroup = group(forID: survivingGID) {
+                if workspaceMode == .gallery {
+                    selectGroup(survivingGroup)
+                } else {
+                    if selectedGroupID != survivingGID {
+                        isUpdatingMultiSelectionInternally = true
+                        selectedGroupID = survivingGID
+                        selectedGroupIDs = [survivingGID]
+                        groupSelectionAnchorID = survivingGID
+                        isUpdatingMultiSelectionInternally = false
+                    }
+                    if selectedAssetID != winnerID {
+                        selectAsset(id: winnerID)
+                    }
+                }
+            } else if asset(forID: winnerID) != nil, selectedAssetID != winnerID {
+                selectAsset(id: winnerID)
+            }
+            return
+        }
+
+        if let nextVisibleGroup = preCullNextGroupID
+            .flatMap({ nextID in currentVisibleGroups.first(where: { $0.id == nextID }) })
+            ?? currentVisibleGroups.first {
+            selectGroup(nextVisibleGroup)
+        } else if workspaceMode == .gallery {
+            selectGroup(nil)
+        } else if asset(forID: winnerID) != nil, selectedAssetID != winnerID {
+            selectAsset(id: winnerID)
+        }
     }
 
     /// Synchronously triggers `keepOnlyAssetInGroup` from toolbar/HUD buttons or keyboard shortcuts (`⌥⌫`).
@@ -3402,7 +3913,10 @@ public final class KestrelAppState {
             uniqueKeysWithValues: previousGroup.assetIDs.map { ($0, asset(forID: $0)?.groupKindOverride) }
         )
 
+        recordUserGroupMutation(forAssetIDs: targetGroup.assetIDs)
+        isSystemGroupUpdate = true
         groups[idx] = targetGroup
+        isSystemGroupUpdate = false
         focusStackResults.removeValue(forKey: groupID)
         panoramaResults.removeValue(forKey: groupID)
 
@@ -3543,7 +4057,8 @@ public final class KestrelAppState {
         }
         guard didChangeAnyGroup else { return }
 
-        groups = updatedGroups
+        recordUserGroupMutation(forAssetIDs: affectedAssetIDs)
+        setGroupsAsSystemUpdate(updatedGroups)
 
         var batchWrites: [CatalogBatchWrite] = []
         batchWrites.reserveCapacity(affectedAssetIDs.count)
@@ -4610,6 +5125,7 @@ public final class KestrelAppState {
 
                 if pendingGroupResults.count >= 8 || (CFAbsoluteTimeGetCurrent() - lastCommitTime) >= 0.25 {
                     await flushPendingGroupResults()
+                    await self.yieldForMemoryBackpressureIfNeeded()
                 }
                 await Task.yield()
             }
@@ -5057,6 +5573,16 @@ public final class KestrelAppState {
         var isMultiFrameCandidate: Bool { range.count > 1 }
     }
 
+    private struct RefinementEpisode: Sendable {
+        let initialAssetIDs: [String]
+        let isMultiFrameCandidate: Bool
+    }
+
+    private struct RefinementChunk: Sendable {
+        let episodes: [RefinementEpisode]
+        let hasMultiFrameEpisode: Bool
+    }
+
     /// Partitions chronologically ordered assets into self-contained episode slices separated by >12s gaps
     /// so chunked Vision multi-signal refinement never splits across a focus-bracket or panorama boundary.
     private nonisolated static func buildEpisodeSlices(
@@ -5123,7 +5649,7 @@ public final class KestrelAppState {
         self.speciesFamilyFilterLabel = nil
 
         guard !visibleLoaded.isEmpty else {
-            self.groups = []
+            self.setGroupsAsSystemUpdate([])
             self.isIndexingOpticalMetadata = false
             self.opticalMetadataIndexedCount = 0
             self.opticalMetadataTotalCount = 0
@@ -5140,7 +5666,8 @@ public final class KestrelAppState {
             loadPreview: nil
         )
         guard self.sourceGeneration == generation, !Task.isCancelled else { return }
-        self.groups = baselineGroups
+        let sanitizedBaseline = self.sanitizeGroupsAgainstLiveAssets(baselineGroups)
+        self.setGroupsAsSystemUpdate(sanitizedBaseline)
 
         // Immediately begin 8-way concurrent header-only optical EXIF indexing for Apple Photos assets
         // lacking cached camera/lens/focal-length metadata (zero ANE/GPU usage, so it runs concurrently
@@ -5155,7 +5682,7 @@ public final class KestrelAppState {
         } else {
             prefersNewestInitialSelection = false
         }
-        let initialGroup = prefersNewestInitialSelection ? baselineGroups.last : baselineGroups.first
+        let initialGroup = prefersNewestInitialSelection ? sanitizedBaseline.last : sanitizedBaseline.first
         if let initialGroup {
             selectedGroupID = initialGroup.id
             if let initialAsset = initialGroup.primaryAssetID {
@@ -5164,47 +5691,40 @@ public final class KestrelAppState {
         }
 
         // Stage 2 + 3: Stream Vision multi-signal refinement & burst ranking in newest-first local-only chunks
-        // of up to 12 multi-frame episodes so 20,000+ photo libraries stay responsive and never trigger mass iCloud pulls.
+        // of up to 12 multi-frame episodes using ID-keyed per-episode surgical patching so live user edits
+        // (Keep Only This, Delete, Split, Merge, Reclassify) are never overwritten and deleted frames never return.
         let episodeGap = max(12.0, gapSeconds)
         let slices = Self.buildEpisodeSlices(for: visibleLoaded, episodeGapSeconds: episodeGap)
 
-        struct RefinementChunk {
-            let sliceIndices: [Int]
-            let assetRange: Range<Int>
-            let hasMultiFrameEpisode: Bool
-        }
-
         var chunks: [RefinementChunk] = []
-        var currentIndices: [Int] = []
+        var currentEpisodes: [RefinementEpisode] = []
         var multiFrameCount = 0
         let maxMultiFrameEpisodesPerChunk = 12
 
-        for (sIdx, slice) in slices.enumerated() {
-            currentIndices.append(sIdx)
-            if slice.isMultiFrameCandidate {
+        for slice in slices {
+            let episode = RefinementEpisode(
+                initialAssetIDs: visibleLoaded[slice.range].map(\.id),
+                isMultiFrameCandidate: slice.isMultiFrameCandidate
+            )
+            currentEpisodes.append(episode)
+            if episode.isMultiFrameCandidate {
                 multiFrameCount += 1
             }
             if multiFrameCount >= maxMultiFrameEpisodesPerChunk {
-                let firstStart = slices[currentIndices[0]].range.lowerBound
-                let lastEnd = slices[currentIndices[currentIndices.count - 1]].range.upperBound
                 chunks.append(
                     RefinementChunk(
-                        sliceIndices: currentIndices,
-                        assetRange: firstStart..<lastEnd,
+                        episodes: currentEpisodes,
                         hasMultiFrameEpisode: true
                     )
                 )
-                currentIndices.removeAll(keepingCapacity: true)
+                currentEpisodes.removeAll(keepingCapacity: true)
                 multiFrameCount = 0
             }
         }
-        if !currentIndices.isEmpty {
-            let firstStart = slices[currentIndices[0]].range.lowerBound
-            let lastEnd = slices[currentIndices[currentIndices.count - 1]].range.upperBound
+        if !currentEpisodes.isEmpty {
             chunks.append(
                 RefinementChunk(
-                    sliceIndices: currentIndices,
-                    assetRange: firstStart..<lastEnd,
+                    episodes: currentEpisodes,
                     hasMultiFrameEpisode: multiFrameCount > 0
                 )
             )
@@ -5220,10 +5740,11 @@ public final class KestrelAppState {
         }
 
         // Order chunks newest-first, boosting whichever chunk contains the user's currently selected asset to #1.
-        let selectedIdx = selectedAssetID.flatMap { assetIndexByID[$0] }
         var executionOrder = Array(multiFrameChunkIndices.reversed())
-        if let selectedIdx,
-           let priorityPos = executionOrder.firstIndex(where: { chunks[$0].assetRange.contains(selectedIdx) }),
+        if let currentSelectedAssetID = selectedAssetID,
+           let priorityPos = executionOrder.firstIndex(where: { chunkIdx in
+               chunks[chunkIdx].episodes.contains { $0.initialAssetIDs.contains(currentSelectedAssetID) }
+           }),
            priorityPos > 0 {
             let boosted = executionOrder.remove(at: priorityPos)
             executionOrder.insert(boosted, at: 0)
@@ -5235,48 +5756,65 @@ public final class KestrelAppState {
         groupRefinementTask = Task { [weak self] in
             guard let self else { return }
 
-            // Single linear O(Groups) monotonic cursor pass (< 2 ms at 100k scale) mapping baseline groups into chunks.
-            var groupsByChunk = Array(repeating: [PhotoGroup](), count: chunks.count)
-            var chunkCursor = 0
-            for grp in baselineGroups {
-                guard let firstID = grp.assetIDs.first,
-                      let assetIdx = self.assetIndexByID[firstID] else { continue }
-                while chunkCursor + 1 < chunks.count && assetIdx >= chunks[chunkCursor].assetRange.upperBound {
-                    chunkCursor += 1
-                }
-                if chunkCursor < chunks.count && chunks[chunkCursor].assetRange.contains(assetIdx) {
-                    groupsByChunk[chunkCursor].append(grp)
-                }
-            }
-
+            var pendingBatches: [(episodes: [RefinementEpisode], refinedGroups: [PhotoGroup])] = []
             var lastPublishTime = CFAbsoluteTimeGetCurrent()
-            var hasUnpublishedGroupChanges = false
 
             for (orderPos, chunkIndex) in executionOrder.enumerated() {
+                await self.yieldForMemoryBackpressureIfNeeded()
                 while self.isScanningWildlife && self.activeWildlifeScanIsManual && !Task.isCancelled && self.sourceGeneration == generation {
                     try? await Task.sleep(for: .milliseconds(150))
                 }
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
                 let chunk = chunks[chunkIndex]
-                guard chunk.assetRange.lowerBound >= 0,
-                      chunk.assetRange.upperBound <= self.assets.count else {
-                    return
-                }
-                // Pull latest asset metadata/scores (in case catalog or on-demand scoring already populated scores).
-                let chunkAssets = Array(self.assets[chunk.assetRange])
 
-                let refinedChunkGroups = await Task.detached(priority: .utility) {
-                    await grouper.classifyGroups(
-                        assets: chunkAssets,
-                        maxBurstGapSeconds: gapSeconds
-                    ) { item in
-                        try await photoSource.loadThumbnail(
-                            for: item,
-                            maxPixelSize: 384,
-                            fastFormat: false,
-                            allowNetworkAccess: false
-                        )
+                let stagedIDs: Set<String> = self.stagedPhotoDeletions.isEmpty
+                    ? []
+                    : Set(self.stagedPhotoDeletions.map(\.assetID))
+                var activeEpisodes: [RefinementEpisode] = []
+                var builtChunkAssets: [PhotoAsset] = []
+
+                for ep in chunk.episodes {
+                    guard ep.isMultiFrameCandidate else { continue }
+                    guard ep.initialAssetIDs.allSatisfy({ !self.userLockedGroupAssetIDs.contains($0) }) else {
+                        continue
                     }
+                    let liveEpisodeAssets: [PhotoAsset] = ep.initialAssetIDs.compactMap { id in
+                        guard !stagedIDs.contains(id) else { return nil }
+                        return self.asset(forID: id)
+                    }
+                    guard liveEpisodeAssets.count > 1 else { continue }
+                    activeEpisodes.append(ep)
+                    builtChunkAssets.append(contentsOf: liveEpisodeAssets)
+                }
+
+                let chunkAssets = builtChunkAssets
+                guard !chunkAssets.isEmpty else { continue }
+
+                let chunkPreviewCache = OSAllocatedUnfairLock(initialState: [String: CGImage]())
+                defer {
+                    chunkPreviewCache.withLock { $0.removeAll(keepingCapacity: false) }
+                }
+                let loadChunkPreview: @Sendable (PhotoAsset) async throws -> CGImage = { [photoSource, chunkPreviewCache] item in
+                    if let cached = chunkPreviewCache.withLock({ $0[item.id] }) {
+                        return cached
+                    }
+                    let decoded = try await photoSource.loadThumbnail(
+                        for: item,
+                        maxPixelSize: 384,
+                        fastFormat: true,
+                        allowNetworkAccess: false
+                    )
+                    chunkPreviewCache.withLock { $0[item.id] = decoded }
+                    return decoded
+                }
+
+                let refinedChunkGroups = await Task.detached(priority: .utility) { @Sendable [grouper, photoSource, chunkAssets, chunkPreviewCache, gapSeconds, loadChunkPreview] in
+                    _ = (photoSource, chunkPreviewCache)
+                    return await grouper.classifyGroups(
+                        assets: chunkAssets,
+                        maxBurstGapSeconds: gapSeconds,
+                        loadPreview: loadChunkPreview
+                    )
                 }.value
 
                 while self.isScanningWildlife && self.activeWildlifeScanIsManual && !Task.isCancelled && self.sourceGeneration == generation {
@@ -5294,19 +5832,15 @@ public final class KestrelAppState {
                 var newChunkScores: [String: Double] = [:]
 
                 if !unrankedBursts.isEmpty {
-                    let rankedResult = await Task.detached(priority: .utility) {
-                        await grouper.rankBursts(
+                    let rankedResult = await Task.detached(priority: .utility) { @Sendable [grouper, photoSource, chunkAssets, unrankedBursts, chunkPreviewCache, loadChunkPreview] in
+                        _ = (photoSource, chunkPreviewCache)
+                        return await grouper.rankBursts(
                             assets: chunkAssets,
-                            groups: unrankedBursts
-                        ) { item in
-                            try await photoSource.loadThumbnail(
-                                for: item,
-                                maxPixelSize: 384,
-                                fastFormat: false,
-                                allowNetworkAccess: false
-                            )
-                        }
+                            groups: unrankedBursts,
+                            loadPreview: loadChunkPreview
+                        )
                     }.value
+                    chunkPreviewCache.withLock { $0.removeAll(keepingCapacity: false) }
 
                     if Task.isCancelled || self.sourceGeneration != generation { return }
                     newChunkScores = rankedResult.scores
@@ -5333,11 +5867,13 @@ public final class KestrelAppState {
                             )
                         }
                         if !writes.isEmpty {
-                            Task.detached(priority: .background) {
+                            Task.detached(priority: .background) { @Sendable [activeCatalog, writes] in
                                 try? await activeCatalog.saveStatesBatch(writes)
                             }
                         }
                     }
+                } else {
+                    chunkPreviewCache.withLock { $0.removeAll(keepingCapacity: false) }
                 }
 
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
@@ -5350,50 +5886,20 @@ public final class KestrelAppState {
                     }
                 }
 
-                groupsByChunk[chunkIndex] = finalChunkGroups
+                pendingBatches.append((episodes: activeEpisodes, refinedGroups: finalChunkGroups))
                 let now = CFAbsoluteTimeGetCurrent()
                 if orderPos == 0 || (now - lastPublishTime) >= 0.30 {
-                    let currentAssetID = self.selectedAssetID
-                    let previousGroupID = self.selectedGroupID
-                    self.groups = groupsByChunk.flatMap { $0 }
-                    if let currentAssetID,
-                       let ownerGroupID = self.owningGroupIDByAssetID[currentAssetID] {
-                        self.selectedGroupID = ownerGroupID
-                        if let previousGroupID, previousGroupID != ownerGroupID,
-                           self.selectedGroupIDs.contains(previousGroupID) {
-                            self.selectedGroupIDs.remove(previousGroupID)
-                            self.selectedGroupIDs.insert(ownerGroupID)
-                        }
-                        if self.groupSelectionAnchorID == previousGroupID {
-                            self.groupSelectionAnchorID = ownerGroupID
-                        }
-                    }
+                    self.applySurgicalRefinementPatch(pendingBatches)
+                    pendingBatches.removeAll(keepingCapacity: true)
                     lastPublishTime = now
-                    hasUnpublishedGroupChanges = false
-                } else {
-                    hasUnpublishedGroupChanges = true
                 }
 
                 await Task.yield()
             }
 
-            if hasUnpublishedGroupChanges, self.sourceGeneration == generation, !Task.isCancelled {
-                let currentAssetID = self.selectedAssetID
-                let previousGroupID = self.selectedGroupID
-                self.groups = groupsByChunk.flatMap { $0 }
-                if let currentAssetID,
-                   let ownerGroupID = self.owningGroupIDByAssetID[currentAssetID] {
-                    self.selectedGroupID = ownerGroupID
-                    if let previousGroupID, previousGroupID != ownerGroupID,
-                       self.selectedGroupIDs.contains(previousGroupID) {
-                        self.selectedGroupIDs.remove(previousGroupID)
-                        self.selectedGroupIDs.insert(ownerGroupID)
-                    }
-                    if self.groupSelectionAnchorID == previousGroupID {
-                        self.groupSelectionAnchorID = ownerGroupID
-                    }
-                }
-                hasUnpublishedGroupChanges = false
+            if !pendingBatches.isEmpty, self.sourceGeneration == generation, !Task.isCancelled {
+                self.applySurgicalRefinementPatch(pendingBatches)
+                pendingBatches.removeAll()
             }
 
             if self.sourceGeneration == generation, !Task.isCancelled {
@@ -5401,6 +5907,170 @@ public final class KestrelAppState {
                 if self.autoIdentifyWildlifeOnOpen {
                     self.scanUnscannedWildlife(automaticBackground: true)
                 }
+            }
+        }
+    }
+
+    /// Surgically splices Vision-refined episode groups into live `self.groups` in chronological order,
+    /// discarding any episode locked or modified by the user while background refinement ran and
+    /// preserving 100% of other live groups (culled singles, splits, merges, reclassifications).
+    ///
+    /// Args:
+    ///   pendingBatches: Completed background refinement episodes and their refined `PhotoGroup` outputs.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for non-destructive background state reconciliation without disrupting user selection.
+    private func applySurgicalRefinementPatch(
+        _ pendingBatches: [(episodes: [RefinementEpisode], refinedGroups: [PhotoGroup])]
+    ) {
+        guard !pendingBatches.isEmpty else { return }
+
+        let currentStagedIDs: Set<String> = stagedPhotoDeletions.isEmpty
+            ? []
+            : Set(stagedPhotoDeletions.map(\.assetID))
+
+        var unlockedLiveAssetIDs = Set<String>()
+        for batch in pendingBatches {
+            for ep in batch.episodes {
+                guard ep.initialAssetIDs.allSatisfy({ !userLockedGroupAssetIDs.contains($0) }) else {
+                    continue
+                }
+                for id in ep.initialAssetIDs where assetIndexByID[id] != nil && !currentStagedIDs.contains(id) {
+                    unlockedLiveAssetIDs.insert(id)
+                }
+            }
+        }
+        guard !unlockedLiveAssetIDs.isEmpty else { return }
+
+        var candidateRefinedGroups: [PhotoGroup] = []
+        for batch in pendingBatches {
+            for grp in batch.refinedGroups {
+                guard !grp.assetIDs.isEmpty,
+                      grp.assetIDs.allSatisfy({ unlockedLiveAssetIDs.contains($0) }) else {
+                    continue
+                }
+                candidateRefinedGroups.append(grp)
+            }
+        }
+
+        var sanitizedRefined = sanitizeGroupsAgainstLiveAssets(candidateRefinedGroups)
+        guard !sanitizedRefined.isEmpty else { return }
+
+        var replacedAssetIDSet = Set<String>()
+        for grp in sanitizedRefined {
+            replacedAssetIDSet.formUnion(grp.assetIDs)
+        }
+
+        // Guard against any live group straddling replaced and non-replaced assets (e.g., concurrent merge).
+        var conflictedAssetIDs = Set<String>()
+        for live in groups {
+            var hasReplaced = false
+            var hasUnreplaced = false
+            for id in live.assetIDs {
+                if replacedAssetIDSet.contains(id) {
+                    hasReplaced = true
+                } else {
+                    hasUnreplaced = true
+                }
+                if hasReplaced && hasUnreplaced {
+                    conflictedAssetIDs.formUnion(live.assetIDs)
+                    break
+                }
+            }
+        }
+        if !conflictedAssetIDs.isEmpty {
+            sanitizedRefined.removeAll { grp in
+                grp.assetIDs.contains { conflictedAssetIDs.contains($0) }
+            }
+            guard !sanitizedRefined.isEmpty else { return }
+            replacedAssetIDSet.removeAll(keepingCapacity: true)
+            for grp in sanitizedRefined {
+                replacedAssetIDSet.formUnion(grp.assetIDs)
+            }
+        }
+
+        func earliestAssetIndex(of grp: PhotoGroup) -> Int {
+            var minIdx = Int.max
+            for id in grp.assetIDs {
+                if let idx = assetIndexByID[id], idx < minIdx {
+                    minIdx = idx
+                }
+            }
+            return minIdx
+        }
+
+        sanitizedRefined.sort { earliestAssetIndex(of: $0) < earliestAssetIndex(of: $1) }
+
+        var survivingLiveGroups: [PhotoGroup] = []
+        survivingLiveGroups.reserveCapacity(groups.count)
+        for live in groups {
+            if live.assetIDs.contains(where: { replacedAssetIDSet.contains($0) }) {
+                continue
+            }
+            survivingLiveGroups.append(live)
+        }
+
+        var mergedGroups: [PhotoGroup] = []
+        mergedGroups.reserveCapacity(survivingLiveGroups.count + sanitizedRefined.count)
+
+        var liveIdx = 0
+        var refinedIdx = 0
+        while liveIdx < survivingLiveGroups.count && refinedIdx < sanitizedRefined.count {
+            if earliestAssetIndex(of: sanitizedRefined[refinedIdx]) < earliestAssetIndex(of: survivingLiveGroups[liveIdx]) {
+                mergedGroups.append(sanitizedRefined[refinedIdx])
+                refinedIdx += 1
+            } else {
+                mergedGroups.append(survivingLiveGroups[liveIdx])
+                liveIdx += 1
+            }
+        }
+        if liveIdx < survivingLiveGroups.count {
+            mergedGroups.append(contentsOf: survivingLiveGroups[liveIdx...])
+        }
+        if refinedIdx < sanitizedRefined.count {
+            mergedGroups.append(contentsOf: sanitizedRefined[refinedIdx...])
+        }
+
+        let finalGroups = sanitizeGroupsAgainstLiveAssets(mergedGroups)
+
+        let currentAssetID = selectedAssetID
+        let previousGroupID = selectedGroupID
+        let oldSelectedGroupPrimaryAssetByGroupID: [String: String] = Dictionary(
+            uniqueKeysWithValues: selectedGroupIDs.compactMap { gid in
+                guard let primary = group(forID: gid)?.primaryAssetID else { return nil }
+                return (gid, primary)
+            }
+        )
+
+        setGroupsAsSystemUpdate(finalGroups)
+
+        isUpdatingMultiSelectionInternally = true
+        defer { isUpdatingMultiSelectionInternally = false }
+
+        if let currentAssetID,
+           let ownerGroupID = owningGroupIDByAssetID[currentAssetID] {
+            selectedGroupID = ownerGroupID
+            if let previousGroupID, previousGroupID != ownerGroupID,
+               selectedGroupIDs.contains(previousGroupID) {
+                selectedGroupIDs.remove(previousGroupID)
+                selectedGroupIDs.insert(ownerGroupID)
+            }
+            if groupSelectionAnchorID == previousGroupID {
+                groupSelectionAnchorID = ownerGroupID
+            }
+        }
+
+        for (oldGID, primaryAssetID) in oldSelectedGroupPrimaryAssetByGroupID
+        where groupIndexByID[oldGID] == nil {
+            selectedGroupIDs.remove(oldGID)
+            if let remappedGID = owningGroupIDByAssetID[primaryAssetID] {
+                selectedGroupIDs.insert(remappedGID)
+                if groupSelectionAnchorID == oldGID {
+                    groupSelectionAnchorID = remappedGID
+                }
+            } else if groupSelectionAnchorID == oldGID {
+                groupSelectionAnchorID = selectedGroupID
             }
         }
     }
@@ -5466,6 +6136,7 @@ public final class KestrelAppState {
                         generation: generation,
                         catalog: activeCatalog
                     )
+                    await self.yieldForMemoryBackpressureIfNeeded()
                     await Task.yield()
                 }
             }
@@ -5647,6 +6318,7 @@ public final class KestrelAppState {
                     let now = CFAbsoluteTimeGetCurrent()
                     if pendingResults.count >= 32 || (now - lastFlushTime) >= 0.25 {
                         await flushOpticalBatch()
+                        await self.yieldForMemoryBackpressureIfNeeded()
                         await Task.yield()
                     }
                 }
@@ -5689,6 +6361,7 @@ public final class KestrelAppState {
                     let now = CFAbsoluteTimeGetCurrent()
                     if pendingResults.count >= 48 || (now - lastFlushTime) >= 0.30 {
                         await flushOpticalBatch()
+                        await self.yieldForMemoryBackpressureIfNeeded()
                         await Task.yield()
                     }
                 }
@@ -5782,8 +6455,12 @@ public final class KestrelAppState {
             }
             if let recommended = ranked.groups.first?.recommendedAssetID,
                let gIdx = self.groupIndexByID[targetGroupID],
-               self.groups.indices.contains(gIdx) {
+               self.groups.indices.contains(gIdx),
+               self.groups[gIdx].assetIDs.count > 1,
+               self.groups[gIdx].assetIDs.contains(recommended) {
+                self.isSystemGroupUpdate = true
                 self.groups[gIdx].recommendedAssetID = recommended
+                self.isSystemGroupUpdate = false
             }
 
             if let activeCatalog, !ranked.scores.isEmpty {
@@ -5866,6 +6543,7 @@ public final class KestrelAppState {
 
     /// Cancels all active background indexing, refinement, decode, wildlife scan, and local key-monitor tasks.
     public func cancelAllBackgroundTasks() {
+        stopMemoryWatchdog()
         sourceGeneration &+= 1
         sourceLoadTask?.cancel()
         sourceLoadTask = nil
@@ -5948,11 +6626,12 @@ public final class KestrelAppState {
         thumbnailLRUOrder.removeAll()
         services.photoSource.clearSourceCaches()
         services.imageRenderer.clearCaches()
+        undoManager.removeAllActions()
         assets = []
-        groups = []
+        userLockedGroupAssetIDs.removeAll()
+        setGroupsAsSystemUpdate([])
         if !hasInFlightMerges {
-            focusStackLRUOrder.removeAll()
-            panoramaLRUOrder.removeAll()
+            mergedMasterLRUOrder.removeAll()
             focusStackResults.removeAll()
             panoramaResults.removeAll()
         }

@@ -42,15 +42,6 @@ public struct KestrelRootView: View {
             }
         }
         .toolbar {
-            ToolbarItemGroup(placement: .navigation) {
-                Button {
-                    state.promptOpenFolder()
-                } label: {
-                    Label("Open Folder", systemImage: "folder.badge.plus")
-                }
-                .help("Open a local RAW shoot folder (⌘O)")
-            }
-
             if !state.assets.isEmpty {
                 ToolbarItem(id: "kestrel.workspaceMode", placement: .principal) {
                     Picker("Workspace View", selection: $state.workspaceMode) {
@@ -68,42 +59,15 @@ public struct KestrelRootView: View {
             // conditional Loupe items, morphing progress text, and `NSSearchField` inside a single shared
             // Liquid Glass `ToolbarItemGroup`, which causes macOS SwiftUI `glassEffect()` multi-update faults
             // when switching workspace tabs during an active wildlife scan).
-            if state.workspaceMode == .loupe && !state.assets.isEmpty {
-                ToolbarItem(id: "kestrel.loupeControls", placement: .secondaryAction) {
-                    LoupeToolbarItemsView(state: state)
-                }
-            }
-
-            if state.stagedPhotoDeletionCount > 0 {
-                ToolbarItem(id: "kestrel.stagedTrash", placement: .primaryAction) {
-                    StagedTrashToolbarStatusView(state: state)
-                }
-            }
-
             if !state.assets.isEmpty {
-                if ContextualWorkflowController.shared(for: state).hasVisibleToolbarPill {
-                    ToolbarItem(id: "kestrel.backgroundMerges", placement: .primaryAction) {
-                        BackgroundMergeToolbarStatusView(state: state)
-                    }
+                ToolbarItem(id: "kestrel.activity", placement: .primaryAction) {
+                    UnifiedActivityToolbarView(state: state)
                 }
 
-                ToolbarItem(id: "kestrel.wildlifeIdentify", placement: .primaryAction) {
-                    WildlifeToolbarStatusView(state: state)
-                }
-
-                ToolbarItem(id: "kestrel.search", placement: .primaryAction) {
-                    ToolbarSearchField(
-                        text: $state.searchQuery,
-                        isFocused: $state.isSearchFieldFocused,
-                        focusTrigger: state.searchFocusTrigger,
-                        placeholder: "Search birds, plants, species, lens…"
-                    ) {
-                        if state.workspaceMode == .loupe {
-                            state.isCompareModeActive = false
-                            state.workspaceMode = .gallery
-                        }
+                if state.workspaceMode == .loupe {
+                    ToolbarItem(id: "kestrel.favorite", placement: .primaryAction) {
+                        LoupeFavoriteToolbarButton(state: state)
                     }
-                    .frame(width: 215)
                 }
 
                 ToolbarItem(id: "kestrel.export", placement: .primaryAction) {
@@ -128,6 +92,25 @@ public struct KestrelRootView: View {
                     Label("Info", systemImage: "info.circle")
                 }
                 .help("Toggle Info Inspector (I or ⌥⌘I)")
+            }
+
+            if !state.assets.isEmpty {
+                ToolbarItem(id: "kestrel.search", placement: .primaryAction) {
+                    ToolbarSearchField(
+                        text: $state.searchQuery,
+                        isFocused: $state.isSearchFieldFocused,
+                        focusTrigger: state.searchFocusTrigger,
+                        placeholder: "Search…",
+                        tooltip: "Search birds, plants, species, camera, lens, or focal length (⌘F)"
+                    ) {
+                        if state.workspaceMode == .loupe {
+                            state.isCompareModeActive = false
+                            state.workspaceMode = .gallery
+                        }
+                    }
+                    .frame(width: 175)
+                    .help("Search birds, plants, species, camera, lens, or focal length (⌘F)")
+                }
             }
         }
         .onDrop(of: [.fileURL], isTargeted: $state.isDropTargeted) { providers in
@@ -234,257 +217,182 @@ public struct KestrelRootView: View {
     }
 }
 
-// MARK: - Isolated Loupe Toolbar Controls (Prevents Root & Sidebar Re-Evaluation on Arrow Scrub)
+// MARK: - Isolated Loupe Favorite Control (Prevents Root & Sidebar Re-Evaluation on Arrow Scrub)
 
-private struct LoupeToolbarItemsView: View {
+/// Icon-only Loupe favorite toggle isolated from `KestrelRootView.body` so arrow-key scrubbing
+/// does not trigger full root or sidebar re-evaluation.
+///
+/// Designed per Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines).
+private struct LoupeFavoriteToolbarButton: View {
     @Bindable var state: KestrelAppState
 
     var body: some View {
-        if let selected = state.selectedAsset {
-            HStack(spacing: 4) {
-                Button {
-                    state.toggleFavorite()
-                } label: {
-                    Label(
-                        selected.isFavorite ? "Unfavorite" : "Favorite",
-                        systemImage: selected.isFavorite ? "heart.fill" : "heart"
-                    )
-                    .foregroundStyle(selected.isFavorite ? Color.pink : Color.primary)
-                }
-                .labelStyle(.iconOnly)
-                .help(selected.isFavorite ? "Unfavorite Photo (.)" : "Favorite Photo (.)")
-
-                Toggle(isOn: $state.showFocusPeaking) {
-                    Label("Focus Peaking", systemImage: "camera.metering.spot")
-                }
-                .labelStyle(.iconOnly)
-                .help("Toggle Focus Peaking (F)")
-
-                Button {
-                    state.toggleZoom100()
-                } label: {
-                    Label(
-                        state.zoomScale > 1.05 ? "Fit View" : "Actual Size 1:1",
-                        systemImage: state.zoomScale > 1.05
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "plus.magnifyingglass"
-                    )
-                }
-                .labelStyle(.iconOnly)
-                .help("Toggle Fit / Actual Size 1:1 (Space or Z)")
-            }
+        let isFavorite = state.selectedAsset?.isFavorite ?? false
+        Button {
+            state.toggleFavorite()
+        } label: {
+            Label(
+                isFavorite ? "Unfavorite" : "Favorite",
+                systemImage: isFavorite ? "heart.fill" : "heart"
+            )
+            .foregroundStyle(isFavorite ? Color.pink : Color.primary)
         }
+        .labelStyle(.iconOnly)
+        .disabled(state.selectedAsset == nil)
+        .help(isFavorite ? "Unfavorite Photo (.)" : "Favorite Photo (.)")
     }
 }
 
-// MARK: - Top-Toolbar Staged Apple Photos Trash Pill & Popover
+// MARK: - Unified Top-Toolbar Background Activity Control (Wildlife Scan + Background Merges)
 
-/// Zero-idle-clutter top-toolbar pill surfacing staged Apple Photos deletions with a disclosure
-/// popover for restoring individual items and a one-click batch commit control.
+/// Single unified top-toolbar activity slot consolidating Wildlife Identification and
+/// Background Merges (Focus Stack / Panorama) into one calm macOS toolbar control.
 ///
-/// Mirrors `WildlifeToolbarStatusView` and `BackgroundMergeToolbarStatusView`'s native macOS
-/// Liquid Glass capsule geometry per Apple's Human Interface Guidelines
+/// Displays an icon-only sparkles button when completely idle and morphs into a compact circular
+/// progress ring with concise count/percentage plus a sibling stop/dismiss control when work is
+/// active, queued, or awaiting review, aligned with Apple's Human Interface Guidelines
 /// (https://developer.apple.com/design/human-interface-guidelines).
-private struct StagedTrashToolbarStatusView: View {
+private struct UnifiedActivityToolbarView: View {
     @Bindable var state: KestrelAppState
 
-    var body: some View {
-        let count = state.stagedPhotoDeletionCount
-        let photoNoun = count == 1 ? "photo" : "photos"
-
-        // Single-root `HStack` with two standard toolbar `Button`s (no `.buttonStyle(.plain)`
-        // on the trailing button) so macOS Liquid Glass renders one clean shared capsule with
-        // zero border overlap.
-        HStack(spacing: 6) {
-            Button {
-                state.showStagedTrashPopover.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    if state.isCommittingStagedDeletions {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .frame(width: 14, height: 14)
-                    } else {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.red)
-                    }
-
-                    Text("Trash · \(count)")
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 4)
+    private var activityPopoverBinding: Binding<Bool> {
+        Binding(
+            get: { state.showWildlifeProgressPopover || state.showBackgroundMergesPopover },
+            set: { newValue in
+                state.showWildlifeProgressPopover = newValue
+                state.showBackgroundMergesPopover = newValue
             }
-            .help("Inspect or restore \(count) staged Apple Photos \(count == 1 ? "deletion" : "deletions")")
-            .accessibilityLabel("Staged Trash: \(count) \(photoNoun)")
-
-            Button {
-                state.triggerCommitStagedPhotoDeletions()
-            } label: {
-                Text("Empty…")
-                    .font(.caption.weight(.semibold))
-                    .lineLimit(1)
-            }
-            .disabled(state.isCommittingStagedDeletions)
-            .help("Delete all \(count) staged photos from Apple Photos in a single prompt (⇧⌘⌫)")
-            .accessibilityLabel("Empty Staged Trash")
-        }
-        .popover(isPresented: $state.showStagedTrashPopover, arrowEdge: .bottom) {
-            stagedTrashPopoverContent(count: count)
-        }
+        )
     }
-
-    /// Builds the staged trash review and single-batch commit popover content.
-    ///
-    /// Args:
-    ///   count: Current number of staged Apple Photos deletion records.
-    ///
-    /// Returns:
-    ///   Popover content listing staged filenames with per-item restore, Restore All, and destructive batch commit.
-    private func stagedTrashPopoverContent(count: Int) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Staged Trash (\(count))", systemImage: "trash")
-                    .font(.headline)
-                Spacer()
-                Button("Restore All") {
-                    state.restoreStagedPhotoDeletions()
-                }
-                .buttonStyle(.borderless)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .disabled(state.isCommittingStagedDeletions)
-            }
-
-            Text("Removed instantly from Kestrel so you can cull without interruptions. Commit once to move all staged photos to Apple Photos Recently Deleted.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Divider()
-
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    ForEach(state.stagedPhotoDeletions) { record in
-                        HStack(spacing: 8) {
-                            Text(record.filename)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            Button("Restore") {
-                                state.restoreStagedPhotoDeletions(assetIDs: [record.assetID])
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .disabled(state.isCommittingStagedDeletions)
-                        }
-                    }
-                }
-            }
-            .frame(maxHeight: 190)
-
-            Divider()
-
-            Button(role: .destructive) {
-                state.triggerCommitStagedPhotoDeletions()
-            } label: {
-                Label(
-                    "Delete \(count) \(count == 1 ? "Photo" : "Photos") from Library…",
-                    systemImage: "trash.fill"
-                )
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .disabled(state.isCommittingStagedDeletions)
-        }
-        .padding(14)
-        .frame(width: 320)
-    }
-}
-
-// MARK: - Top-Toolbar Background Merge Activity Ring, Queue & Popover
-
-/// Non-blocking top-toolbar activity pill surfacing active, queued, and recently finished
-/// Focus Stack and Panorama background merges with zero idle clutter.
-///
-/// Matches `WildlifeToolbarStatusView`'s native macOS Liquid Glass capsule geometry and popover
-/// disclosure pattern per Apple's Human Interface Guidelines
-/// (https://developer.apple.com/design/human-interface-guidelines).
-private struct BackgroundMergeToolbarStatusView: View {
-    @Bindable var state: KestrelAppState
 
     var body: some View {
         let workflow = ContextualWorkflowController.shared(for: state)
-        let statusText = workflow.toolbarStatusText
-        let hasActiveOrQueued = workflow.hasActiveOrQueuedJobs
-        let hasFinished = !workflow.finishedJobs.isEmpty
-        let allFinishedFailed = hasFinished && workflow.finishedJobs.allSatisfy { job in
+        let isScanning = state.isScanningWildlife
+        let hasMergePill = workflow.hasVisibleToolbarPill
+        let isActiveOrVisible = isScanning || hasMergePill
+        let hasActiveOrQueuedMerge = workflow.hasActiveOrQueuedJobs
+        let hasFinishedMerge = !workflow.finishedJobs.isEmpty
+        let allFinishedFailed = hasFinishedMerge && workflow.finishedJobs.allSatisfy { job in
             if case .failed = job.state {
                 return true
             }
             return false
         }
 
-        // Match `WildlifeToolbarStatusView`'s single-root `HStack` without `.buttonStyle(.plain)`
-        // on the trailing dismiss/cancel control so macOS Liquid Glass renders both buttons cleanly
-        // inside one shared capsule without border overlap.
+        // Stable single-root `HStack` + unconditional `.popover` without `.buttonStyle(.plain)` on
+        // the sibling stop/dismiss button prevents macOS SwiftUI `glassEffect()` multi-update faults
+        // and renders both active buttons cleanly inside one shared Liquid Glass capsule.
         HStack(spacing: 6) {
-            Button {
-                state.showBackgroundMergesPopover.toggle()
-            } label: {
-                HStack(spacing: 6) {
-                    if let active = workflow.activeJob {
-                        activeProgressRing(fraction: active.progressFraction)
-                    } else if hasActiveOrQueued {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .frame(width: 16, height: 16)
+            if isActiveOrVisible {
+                Button {
+                    if state.showWildlifeProgressPopover || state.showBackgroundMergesPopover {
+                        state.showWildlifeProgressPopover = false
+                        state.showBackgroundMergesPopover = false
+                    } else if hasMergePill && !isScanning {
+                        state.showBackgroundMergesPopover = true
                     } else {
-                        Image(systemName: allFinishedFailed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(allFinishedFailed ? Color.orange : Color.green)
+                        state.showWildlifeProgressPopover = true
                     }
-
-                    Text(statusText)
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 4)
-            }
-            .help("Click to inspect active, queued, and completed background merges")
-            .accessibilityLabel("Background merges: \(statusText)")
-
-            if hasActiveOrQueued {
-                Button {
-                    workflow.cancelAllActiveAndQueuedJobs(state: state)
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        activeLeadingIndicator(
+                            workflow: workflow,
+                            isScanning: isScanning,
+                            allFinishedFailed: allFinishedFailed
+                        )
+                        Text(compactToolbarStatusText(workflow: workflow, isScanning: isScanning, allFinishedFailed: allFinishedFailed))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 4)
                 }
-                .help("Cancel all active and queued background merges")
-                .accessibilityLabel("Cancel background merges")
-            } else if hasFinished {
+                .help("Inspect background wildlife identification and merge activity")
+                .accessibilityLabel(
+                    "Background activity: \(compactToolbarStatusText(workflow: workflow, isScanning: isScanning, allFinishedFailed: allFinishedFailed))"
+                )
+
+                if isScanning || hasActiveOrQueuedMerge {
+                    Button {
+                        if isScanning {
+                            state.cancelWildlifeScan()
+                        }
+                        if hasActiveOrQueuedMerge {
+                            workflow.cancelAllActiveAndQueuedJobs(state: state)
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .help(
+                        isScanning && hasActiveOrQueuedMerge
+                            ? "Stop wildlife identification and cancel background merges"
+                            : (isScanning
+                                ? "Stop wildlife identification"
+                                : "Cancel all active and queued background merges")
+                    )
+                    .accessibilityLabel(
+                        isScanning && !hasActiveOrQueuedMerge
+                            ? "Stop wildlife identification"
+                            : "Cancel background activity"
+                    )
+                } else if hasFinishedMerge {
+                    Button {
+                        workflow.clearFinishedJobs()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .help("Dismiss completed merge status")
+                    .accessibilityLabel("Dismiss completed merge status")
+                }
+            } else {
                 Button {
-                    workflow.clearFinishedJobs()
+                    state.scanUnscannedWildlife(automaticBackground: false)
                 } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                    Label("Identify Wildlife", systemImage: "sparkles")
                 }
-                .help("Dismiss completed merge status")
-                .accessibilityLabel("Dismiss completed merge status")
+                .labelStyle(.iconOnly)
+                .disabled(state.groups.isEmpty)
+                .help("Identify wildlife species & families in current view (⌥⇧⌘I)")
+                .accessibilityLabel("Identify Wildlife")
             }
         }
-        .popover(isPresented: $state.showBackgroundMergesPopover, arrowEdge: .bottom) {
-            backgroundMergesPopoverContent(workflow: workflow)
+        .popover(isPresented: activityPopoverBinding, arrowEdge: .bottom) {
+            unifiedActivityPopoverContent(workflow: workflow)
         }
     }
 
-    private func activeProgressRing(fraction: Double) -> some View {
+    @ViewBuilder
+    private func activeLeadingIndicator(
+        workflow: ContextualWorkflowController,
+        isScanning: Bool,
+        allFinishedFailed: Bool
+    ) -> some View {
+        if let activeMerge = workflow.activeJob {
+            progressRing(fraction: activeMerge.progressFraction)
+        } else if isScanning {
+            if state.wildlifeScanCompletedCount == 0 {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 16, height: 16)
+            } else {
+                progressRing(fraction: state.wildlifeScanProgressFraction)
+            }
+        } else if workflow.hasActiveOrQueuedJobs {
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 16, height: 16)
+        } else {
+            Image(systemName: allFinishedFailed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(allFinishedFailed ? Color.orange : Color.green)
+        }
+    }
+
+    private func progressRing(fraction: Double) -> some View {
         ZStack {
             Circle()
                 .stroke(Color.primary.opacity(0.18), lineWidth: 2.2)
@@ -499,14 +407,53 @@ private struct BackgroundMergeToolbarStatusView: View {
         .frame(width: 16, height: 16)
     }
 
-    private func backgroundMergesPopoverContent(workflow: ContextualWorkflowController) -> some View {
+    private func compactToolbarStatusText(
+        workflow: ContextualWorkflowController,
+        isScanning: Bool,
+        allFinishedFailed: Bool
+    ) -> String {
+        if let activeMerge = workflow.activeJob {
+            let percent = Int((activeMerge.progressFraction * 100.0).rounded())
+            return "\(percent)%"
+        }
+        if isScanning {
+            if state.wildlifeScanTotalCount > 0 {
+                return "\(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
+            }
+            return "…"
+        }
+        if workflow.hasActiveOrQueuedJobs {
+            return "\(workflow.queuedJobCount) queued"
+        }
+        if allFinishedFailed {
+            return "Failed"
+        }
+        let completedCount = workflow.finishedJobs.reduce(into: 0) { count, job in
+            if case .completed = job.state {
+                count += 1
+            }
+        }
+        return completedCount > 1 ? "\(completedCount) Done" : "Done"
+    }
+
+    /// Builds the unified Background Activity popover containing Wildlife Identification and
+    /// active/queued/completed Focus Stack and Panorama merges.
+    ///
+    /// Args:
+    ///   workflow: Shared `ContextualWorkflowController` for the current `KestrelAppState`.
+    ///
+    /// Returns:
+    ///   A 330 pt popover view displaying both wildlife scan progress and merge queue status.
+    private func unifiedActivityPopoverContent(workflow: ContextualWorkflowController) -> some View {
         let activeJob = workflow.activeJob
         let queuedJobs = workflow.queuedJobs
         let finishedJobs = workflow.finishedJobs
+        let sightings = state.wildlifeScanSightingsFoundCount
+        let sightingNoun = sightings == 1 ? "sighting" : "sightings"
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Background Merges", systemImage: "square.stack.3d.up")
+                Label("Background Activity", systemImage: "sparkles")
                     .font(.headline)
                 Spacer()
                 if !finishedJobs.isEmpty {
@@ -519,44 +466,90 @@ private struct BackgroundMergeToolbarStatusView: View {
                 }
             }
 
-            if let active = activeJob {
-                activeJobCard(active, workflow: workflow)
-            }
-
-            if !queuedJobs.isEmpty {
-                if activeJob != nil {
-                    Divider()
-                }
+            if state.isScanningWildlife {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Queued (\(queuedJobs.count))")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                    HStack {
+                        Label("Wildlife Identification", systemImage: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(Int((state.wildlifeScanProgressFraction * 100).rounded()))%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
 
-                    ForEach(queuedJobs, id: \.id) { job in
-                        queuedJobRow(job, workflow: workflow)
+                    ProgressView(value: state.wildlifeScanProgressFraction)
+                        .progressViewStyle(.linear)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(state.wildlifeScanCompletedCount) of \(state.wildlifeScanTotalCount) groups · \(sightings) \(sightingNoun)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.primary)
+
+                        Text("Estimated time remaining: \(state.formattedWildlifeScanETA ?? "Calculating…")")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        Spacer()
+                        Button("Stop") {
+                            state.cancelWildlifeScan()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
-            }
-
-            if !finishedJobs.isEmpty {
-                if activeJob != nil || !queuedJobs.isEmpty {
-                    Divider()
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Completed")
+            } else {
+                HStack(spacing: 8) {
+                    Label("Wildlife Identification", systemImage: "sparkles")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-
-                    ForEach(finishedJobs, id: \.id) { job in
-                        finishedJobRow(job)
+                    Spacer()
+                    Button("Run Wildlife Scan") {
+                        state.scanUnscannedWildlife(automaticBackground: false)
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(state.groups.isEmpty)
                 }
             }
 
-            if activeJob == nil && queuedJobs.isEmpty && finishedJobs.isEmpty {
-                Text("No active or recent background merges.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if workflow.hasVisibleToolbarPill {
+                Divider()
+
+                if let active = activeJob {
+                    activeJobCard(active, workflow: workflow)
+                }
+
+                if !queuedJobs.isEmpty {
+                    if activeJob != nil {
+                        Divider()
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Queued (\(queuedJobs.count))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(queuedJobs, id: \.id) { job in
+                            queuedJobRow(job, workflow: workflow)
+                        }
+                    }
+                }
+
+                if !finishedJobs.isEmpty {
+                    if activeJob != nil || !queuedJobs.isEmpty {
+                        Divider()
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Completed")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(finishedJobs, id: \.id) { job in
+                            finishedJobRow(job)
+                        }
+                    }
+                }
             }
         }
         .padding(14)
@@ -716,145 +709,129 @@ private struct BackgroundMergeToolbarStatusView: View {
     }
 }
 
-// MARK: - Top-Toolbar Wildlife Identification Control (Circular Ring + Rolling ETA + Popover)
+// MARK: - Sidebar Staged Apple Photos Trash Row & Popover
 
-private struct WildlifeToolbarStatusView: View {
+/// Apple Photos–style sidebar row surfacing staged Apple Photos deletions right inside
+/// `Media Groups` with a trailing popover for restoring individual items and an inline
+/// one-click `Empty…` batch commit control.
+///
+/// Designed per Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines).
+private struct StagedTrashSidebarRow: View {
     @Bindable var state: KestrelAppState
 
     var body: some View {
-        let isScanning = state.isScanningWildlife
-        let unscanned = isScanning ? 0 : state.unscannedWildlifeGroupCount
+        let count = state.stagedPhotoDeletionCount
+        let photoNoun = count == 1 ? "photo" : "photos"
 
-        // Stable single-root `HStack` + unconditional `.popover` without nested custom glass capsules
-        // prevents macOS SwiftUI `glassEffect()` multi-update faults when `workspaceMode` switches mid-scan.
         HStack(spacing: 6) {
             Button {
-                if isScanning {
-                    state.showWildlifeProgressPopover.toggle()
-                } else if unscanned > 0 {
-                    state.scanUnscannedWildlife(automaticBackground: false)
-                } else {
-                    state.rescanAllWildlife()
-                }
+                state.showStagedTrashPopover.toggle()
             } label: {
-                HStack(spacing: 6) {
-                    if isScanning {
-                        progressRing
-                        Text(statusLabelText)
-                            .font(.caption.monospacedDigit().weight(.medium))
-                            .lineLimit(1)
-                    } else {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12, weight: .medium))
-                        Text("Identify")
-                            .font(.subheadline.weight(.medium))
+                HStack {
+                    Label {
+                        Text("Staged Trash")
+                    } icon: {
+                        if state.isCommittingStagedDeletions {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "trash")
+                                .foregroundStyle(.red)
+                        }
                     }
-                }
-                .padding(.horizontal, 4)
-            }
-            .help(
-                isScanning
-                    ? "Click to view wildlife identification progress details"
-                    : (unscanned > 0
-                        ? "Identify wildlife across \(unscanned) unscanned \(unscanned == 1 ? "group" : "groups") (⌥⇧⌘I)"
-                        : "Re-identify wildlife across groups in view")
-            )
-            .accessibilityLabel(
-                isScanning
-                    ? "Wildlife identification progress: \(statusLabelText)"
-                    : "Identify Wildlife"
-            )
-
-            if isScanning {
-                Button {
-                    state.cancelWildlifeScan()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
+                    Spacer()
+                    Text("\(count)")
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                .help("Stop wildlife identification")
-                .accessibilityLabel("Stop wildlife identification")
+                .contentShape(Rectangle())
             }
-        }
-        .popover(isPresented: $state.showWildlifeProgressPopover, arrowEdge: .bottom) {
-            wildlifeProgressPopoverContent
-        }
-    }
+            .buttonStyle(.plain)
+            .help("Inspect or restore \(count) staged Apple Photos \(count == 1 ? "deletion" : "deletions")")
+            .accessibilityLabel("Staged Trash: \(count) \(photoNoun)")
 
-    @ViewBuilder
-    private var progressRing: some View {
-        if state.wildlifeScanCompletedCount == 0 {
-            ProgressView()
-                .controlSize(.mini)
-                .frame(width: 16, height: 16)
-        } else {
-            ZStack {
-                Circle()
-                    .stroke(Color.primary.opacity(0.18), lineWidth: 2.2)
-                Circle()
-                    .trim(from: 0, to: max(0.04, state.wildlifeScanProgressFraction))
-                    .stroke(
-                        Color.accentColor,
-                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
+            Button("Empty…") {
+                state.triggerCommitStagedPhotoDeletions()
             }
-            .frame(width: 16, height: 16)
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .disabled(state.isCommittingStagedDeletions)
+            .help("Delete all \(count) staged photos from Apple Photos in 1 prompt (⇧⌘⌫)")
+            .accessibilityLabel("Empty Staged Trash")
+        }
+        .popover(isPresented: $state.showStagedTrashPopover, arrowEdge: .trailing) {
+            stagedTrashPopoverContent(count: count)
         }
     }
 
-    private var statusLabelText: String {
-        if state.wildlifeScanCompletedCount == 0 {
-            return "Starting ANE…"
-        }
-        let counts = "\(state.wildlifeScanCompletedCount)/\(state.wildlifeScanTotalCount)"
-        if let eta = state.formattedWildlifeScanETA {
-            return "\(counts) · \(eta)"
-        }
-        return counts
-    }
-
-    private var wildlifeProgressPopoverContent: some View {
-        let sightings = state.wildlifeScanSightingsFoundCount
-        let sightingNoun = sightings == 1 ? "sighting" : "sightings"
-
-        return VStack(alignment: .leading, spacing: 12) {
+    /// Builds the staged trash review and single-batch commit popover content.
+    ///
+    /// Args:
+    ///   count: Current number of staged Apple Photos deletion records.
+    ///
+    /// Returns:
+    ///   A 320 pt popover listing staged filenames with per-item restore, Restore All, and destructive batch commit.
+    private func stagedTrashPopoverContent(count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Wildlife Identification", systemImage: "sparkles")
+                Label("Staged Trash (\(count))", systemImage: "trash")
                     .font(.headline)
                 Spacer()
-                Text("\(Int((state.wildlifeScanProgressFraction * 100).rounded()))%")
-                    .font(.caption.monospacedDigit().weight(.semibold))
-                    .foregroundStyle(.secondary)
+                Button("Restore All") {
+                    state.restoreStagedPhotoDeletions()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .disabled(state.isCommittingStagedDeletions)
             }
 
-            ProgressView(value: state.wildlifeScanProgressFraction)
-                .progressViewStyle(.linear)
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("\(state.wildlifeScanCompletedCount) of \(state.wildlifeScanTotalCount) groups analyzed · \(sightings) \(sightingNoun) found")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.primary)
-
-                Text("Estimated time remaining: \(state.formattedWildlifeScanETA ?? "Calculating…")")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+            Text("Removed instantly from Kestrel so you can cull without interruptions. Commit once to move all staged photos to Apple Photos Recently Deleted.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             Divider()
 
-            HStack {
-                Spacer()
-                Button("Stop") {
-                    state.cancelWildlifeScan()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(state.stagedPhotoDeletions) { record in
+                        HStack(spacing: 8) {
+                            Text(record.filename)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Button("Restore") {
+                                state.restoreStagedPhotoDeletions(assetIDs: [record.assetID])
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(state.isCommittingStagedDeletions)
+                        }
+                    }
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
+            .frame(maxHeight: 190)
+
+            Divider()
+
+            Button(role: .destructive) {
+                state.triggerCommitStagedPhotoDeletions()
+            } label: {
+                Label(
+                    "Delete \(count) \(count == 1 ? "Photo" : "Photos") from Library…",
+                    systemImage: "trash.fill"
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(state.isCommittingStagedDeletions)
         }
         .padding(14)
-        .frame(width: 310)
+        .frame(width: 320)
     }
 }
 
@@ -865,6 +842,7 @@ private struct ToolbarSearchField: NSViewRepresentable {
     @Binding var isFocused: Bool
     var focusTrigger: UInt64
     var placeholder: String
+    var tooltip: String? = nil
     var onActiveQueryTyped: (() -> Void)?
 
     @MainActor
@@ -937,6 +915,7 @@ private struct ToolbarSearchField: NSViewRepresentable {
     func makeNSView(context: Context) -> NSSearchField {
         let field = NSSearchField(frame: .zero)
         field.placeholderString = placeholder
+        field.toolTip = tooltip
         field.stringValue = text
         field.delegate = context.coordinator
         field.target = context.coordinator
@@ -952,6 +931,9 @@ private struct ToolbarSearchField: NSViewRepresentable {
         context.coordinator.parent = self
         if nsView.placeholderString != placeholder {
             nsView.placeholderString = placeholder
+        }
+        if nsView.toolTip != tooltip {
+            nsView.toolTip = tooltip
         }
         if nsView.stringValue != text {
             context.coordinator.isUpdatingFromSwiftUI = true
@@ -1052,8 +1034,19 @@ private struct KestrelSidebarView: View {
                 }
             }
 
-            if !state.recentFolders.isEmpty {
-                Section("Recent Folders", isExpanded: $state.isFoldersSectionExpanded) {
+            Section(isExpanded: $state.isFoldersSectionExpanded) {
+                if state.recentFolders.isEmpty {
+                    Button {
+                        state.promptOpenFolder()
+                    } label: {
+                        Label("Open Shoot Folder…", systemImage: "folder.badge.plus")
+                            .foregroundStyle(.secondary)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open a local RAW shoot folder (⌘O)")
+                    .accessibilityLabel("Open Shoot Folder")
+                } else {
                     ForEach(state.recentFolders, id: \.self) { folder in
                         let isActive = state.activeSource == .localFolder(folder)
                         Button {
@@ -1072,63 +1065,84 @@ private struct KestrelSidebarView: View {
                         .listRowBackground(isActive ? Color.accentColor.opacity(0.16) : Color.clear)
                     }
                 }
+            } header: {
+                HStack {
+                    Text("Folders")
+                    Spacer()
+                    Button {
+                        state.promptOpenFolder()
+                    } label: {
+                        Image(systemName: "plus.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open a local RAW shoot folder (⌘O)")
+                    .accessibilityLabel("Open Shoot Folder")
+                }
             }
 
-            if !state.groups.isEmpty {
+            if !state.groups.isEmpty || state.stagedPhotoDeletionCount > 0 {
                 Section("Media Groups") {
-                    let rejectedPhotosCount = state.rejectedAssetCount
-                    ForEach(Self.sidebarSmartFilters) { filter in
-                        let count = state.groupCount(for: filter)
-                        if shouldShowSidebarMediaGroupRow(filter, count: count) {
-                            let isSelected = state.groupFilter == filter
-                            HStack(spacing: 6) {
-                                Button {
-                                    if filter == .all {
-                                        if state.groupFilter == .all {
-                                            state.clearAllFilters()
-                                        } else {
-                                            state.groupFilter = .all
-                                        }
-                                    } else {
-                                        state.groupFilter = isSelected ? .all : filter
-                                    }
-                                } label: {
-                                    HStack {
-                                        Label(filter.rawValue, systemImage: filter.systemImage)
-                                            .fontWeight(isSelected ? .semibold : .regular)
-                                        Spacer()
-                                        Text("\(count)")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-
-                                if filter == .rejected && rejectedPhotosCount > 0 {
+                    if !state.groups.isEmpty {
+                        let rejectedPhotosCount = state.rejectedAssetCount
+                        ForEach(Self.sidebarSmartFilters) { filter in
+                            let count = state.groupCount(for: filter)
+                            if shouldShowSidebarMediaGroupRow(filter, count: count) {
+                                let isSelected = state.groupFilter == filter
+                                HStack(spacing: 6) {
                                     Button {
-                                        state.deleteAllRejectedAssets(confirmLocalTrash: state.confirmLocalTrashWithDialog)
+                                        if filter == .all {
+                                            if state.groupFilter == .all {
+                                                state.clearAllFilters()
+                                            } else {
+                                                state.groupFilter = .all
+                                            }
+                                        } else {
+                                            state.groupFilter = isSelected ? .all : filter
+                                        }
                                     } label: {
-                                        Image(systemName: "trash")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                        HStack {
+                                            Label(filter.rawValue, systemImage: filter.systemImage)
+                                                .fontWeight(isSelected ? .semibold : .regular)
+                                            Spacer()
+                                            Text("\(count)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
-                                    .help("Delete \(rejectedPhotosCount) Rejected… (⇧⌫)")
-                                    .accessibilityLabel("Delete \(rejectedPhotosCount) Rejected")
+
+                                    if filter == .rejected && rejectedPhotosCount > 0 {
+                                        Button {
+                                            state.deleteAllRejectedAssets(confirmLocalTrash: state.confirmLocalTrashWithDialog)
+                                        } label: {
+                                            Image(systemName: "trash")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Delete \(rejectedPhotosCount) Rejected… (⇧⌫)")
+                                        .accessibilityLabel("Delete \(rejectedPhotosCount) Rejected")
+                                    }
                                 }
-                            }
-                            .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
-                            .contextMenu {
-                                if filter == .rejected && rejectedPhotosCount > 0 {
-                                    Button(role: .destructive) {
-                                        state.deleteAllRejectedAssets(confirmLocalTrash: state.confirmLocalTrashWithDialog)
-                                    } label: {
-                                        Label("Delete \(rejectedPhotosCount) Rejected…", systemImage: "trash")
+                                .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
+                                .contextMenu {
+                                    if filter == .rejected && rejectedPhotosCount > 0 {
+                                        Button(role: .destructive) {
+                                            state.deleteAllRejectedAssets(confirmLocalTrash: state.confirmLocalTrashWithDialog)
+                                        } label: {
+                                            Label("Delete \(rejectedPhotosCount) Rejected…", systemImage: "trash")
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+
+                    if state.stagedPhotoDeletionCount > 0 {
+                        StagedTrashSidebarRow(state: state)
                     }
                 }
             }

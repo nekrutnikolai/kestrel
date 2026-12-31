@@ -175,8 +175,8 @@ private actor DemosaicConcurrencyGate {
     /// Creates a bounded concurrency gate.
     ///
     /// Args:
-    ///   maxConcurrent: Maximum simultaneous Tier 2 GPU demosaics permitted (default `2`).
-    init(maxConcurrent: Int = 2) {
+    ///   maxConcurrent: Maximum simultaneous Tier 2 GPU demosaics permitted (default `1`).
+    init(maxConcurrent: Int = 1) {
         self.maxConcurrent = max(1, maxConcurrent)
     }
 
@@ -274,9 +274,10 @@ private final class RenderCancellationToken: @unchecked Sendable {
 }
 
 /// Native Apple Silicon Multi-Tier RAW decoder:
-/// - Tier 1: P-core embedded RAW JPEG previews via `CGImageSource` (`.userInitiated`).
+/// - Tier 1: Uncached P-core embedded RAW JPEG previews via `CGImageSource` (`.userInitiated`).
 /// - Tier 1.5: Sub-millisecond Unified-Memory zero-copy Display P3 `.bgra8Unorm` scrub textures (`< 0.8 ms` upload).
-/// - Tier 2: Bounded max-2 cancellable 16-bit GPU RAW demosaic via `CIRAWFilter` on `MetalContext.decodeCommandQueue`.
+/// - Tier 2: Serialized max-1 cancellable 16-bit GPU RAW demosaic via `CIRAWFilter` on `MetalContext.decodeCommandQueue`,
+///   preserving smooth responsiveness per `https://developer.apple.com/design/human-interface-guidelines`.
 public struct AppleRAWDecoder: RAWDecoder {
     private static let renderQueue = DispatchQueue(
         label: "com.nekrutnikolai.kestrel.raw-render",
@@ -284,7 +285,12 @@ public struct AppleRAWDecoder: RAWDecoder {
         attributes: .concurrent
     )
 
-    private static let demosaicGate = DemosaicConcurrencyGate(maxConcurrent: 2)
+    private static let demosaicGate = DemosaicConcurrencyGate(maxConcurrent: 1)
+
+    /// Uncached `ImageIO` source dictionary computed dynamically for Swift 6 strict concurrency safety.
+    private static var uncachedSourceOptions: CFDictionary {
+        [kCGImageSourceShouldCache: false] as CFDictionary
+    }
 
     /// Creates a native Apple Silicon RAW decoder.
     public init() {}
@@ -302,12 +308,14 @@ public struct AppleRAWDecoder: RAWDecoder {
     ///   `RAWDecodeError.unreadableSource` if ImageIO cannot decode the file, or `CancellationError` if cancelled.
     public func decodePreview(from url: URL, maxPixelSize: Int = 512) async throws -> CGImage {
         try await Self.runUserInitiatedDetached {
-            try Task.checkCancellation()
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-                throw RAWDecodeError.unreadableSource
+            try autoreleasepool {
+                try Task.checkCancellation()
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, Self.uncachedSourceOptions) else {
+                    throw RAWDecodeError.unreadableSource
+                }
+                try Task.checkCancellation()
+                return try Self.makeThumbnail(from: source, maxPixelSize: maxPixelSize)
             }
-            try Task.checkCancellation()
-            return try Self.makeThumbnail(from: source, maxPixelSize: maxPixelSize)
         }
     }
 
@@ -324,12 +332,14 @@ public struct AppleRAWDecoder: RAWDecoder {
     ///   `RAWDecodeError.unreadableSource` if ImageIO cannot decode the payload, or `CancellationError` if cancelled.
     public func decodePreview(from data: Data, maxPixelSize: Int = 512) async throws -> CGImage {
         try await Self.runUserInitiatedDetached {
-            try Task.checkCancellation()
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-                throw RAWDecodeError.unreadableSource
+            try autoreleasepool {
+                try Task.checkCancellation()
+                guard let source = CGImageSourceCreateWithData(data as CFData, Self.uncachedSourceOptions) else {
+                    throw RAWDecodeError.unreadableSource
+                }
+                try Task.checkCancellation()
+                return try Self.makeThumbnail(from: source, maxPixelSize: maxPixelSize)
             }
-            try Task.checkCancellation()
-            return try Self.makeThumbnail(from: source, maxPixelSize: maxPixelSize)
         }
     }
 
@@ -477,14 +487,16 @@ public struct AppleRAWDecoder: RAWDecoder {
         metalContext: MetalContext
     ) async throws -> SendableTexture {
         try await Self.runUserInitiatedDetached {
-            try Task.checkCancellation()
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-                throw RAWDecodeError.unreadableSource
+            try autoreleasepool {
+                try Task.checkCancellation()
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, Self.uncachedSourceOptions) else {
+                    throw RAWDecodeError.unreadableSource
+                }
+                try Task.checkCancellation()
+                let cgImage = try Self.makeThumbnail(from: source, maxPixelSize: maxPixelSize)
+                try Task.checkCancellation()
+                return try self.uploadFastPreview(cgImage: cgImage, metalContext: metalContext)
             }
-            try Task.checkCancellation()
-            let cgImage = try Self.makeThumbnail(from: source, maxPixelSize: maxPixelSize)
-            try Task.checkCancellation()
-            return try self.uploadFastPreview(cgImage: cgImage, metalContext: metalContext)
         }
     }
 
@@ -507,22 +519,24 @@ public struct AppleRAWDecoder: RAWDecoder {
         metalContext: MetalContext
     ) async throws -> SendableTexture {
         try await Self.runUserInitiatedDetached {
-            try Task.checkCancellation()
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-                throw RAWDecodeError.unreadableSource
+            try autoreleasepool {
+                try Task.checkCancellation()
+                guard let source = CGImageSourceCreateWithData(data as CFData, Self.uncachedSourceOptions) else {
+                    throw RAWDecodeError.unreadableSource
+                }
+                try Task.checkCancellation()
+                let cgImage = try Self.makeThumbnail(from: source, maxPixelSize: maxPixelSize)
+                try Task.checkCancellation()
+                return try self.uploadFastPreview(cgImage: cgImage, metalContext: metalContext)
             }
-            try Task.checkCancellation()
-            let cgImage = try Self.makeThumbnail(from: source, maxPixelSize: maxPixelSize)
-            try Task.checkCancellation()
-            return try self.uploadFastPreview(cgImage: cgImage, metalContext: metalContext)
         }
     }
 
     /// Performs Tier 2 16-bit GPU RAW demosaic (or direct image decode) from a file URL into a mipmapped `MTLTexture`.
     ///
-    /// Note: Gated to at most 2 concurrent renders via `DemosaicConcurrencyGate` and executed on
-    /// `MetalContext.decodeCommandQueue` with granular cancellation checkpoints so rapid scrubbing
-    /// aborts stale requests before allocating `.rgba16Float` GPU textures.
+    /// Note: Serialized via `DemosaicConcurrencyGate(maxConcurrent: 1)` on `MetalContext.decodeCommandQueue`,
+    /// releasing `CIImage` and `CIRAWFilter` sensor buffers and flushing `CIContext` caches before mipmap blits
+    /// so peak Unified Memory stays bounded (`https://developer.apple.com/design/human-interface-guidelines`).
     ///
     /// Args:
     ///   url: Local file URL of the RAW or standard image.
@@ -538,35 +552,43 @@ public struct AppleRAWDecoder: RAWDecoder {
         try Task.checkCancellation()
         return try await Self.demosaicGate.withPermit {
             try Task.checkCancellation()
-            let isRAW = EXIFExtractor.isRAWURL(url)
-            let ciImage: CIImage
-            if isRAW {
-                try Task.checkCancellation()
-                if let rawFilter = CIRAWFilter(imageURL: url) {
-                    Self.configureScaleFactor(on: rawFilter, maxDimension: maxDimension)
-                    guard let output = rawFilter.outputImage else {
-                        throw RAWDecodeError.demosaicFailed
+            let (box, shouldMipmap) = try await self.renderSourceToTextureAsync(
+                maxDimension: maxDimension,
+                metalContext: metalContext
+            ) {
+                let isRAW = EXIFExtractor.isRAWURL(url)
+                if isRAW {
+                    try Task.checkCancellation()
+                    if let rawFilter = CIRAWFilter(imageURL: url) {
+                        Self.configureScaleFactor(on: rawFilter, maxDimension: maxDimension)
+                        guard let output = rawFilter.outputImage else {
+                            throw RAWDecodeError.demosaicFailed
+                        }
+                        return output
+                    } else if let direct = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
+                        return direct
+                    } else {
+                        throw RAWDecodeError.unreadableSource
                     }
-                    ciImage = output
                 } else if let direct = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
-                    ciImage = direct
+                    return direct
                 } else {
                     throw RAWDecodeError.unreadableSource
                 }
-            } else if let direct = CIImage(contentsOf: url, options: [.applyOrientationProperty: true]) {
-                ciImage = direct
-            } else {
-                throw RAWDecodeError.unreadableSource
             }
-            return try await self.renderAsync(ciImage: ciImage, maxDimension: maxDimension, metalContext: metalContext)
+            if shouldMipmap {
+                try Task.checkCancellation()
+                try await self.generateMipmapsAsync(for: box, metalContext: metalContext)
+            }
+            return box
         }
     }
 
     /// Performs Tier 2 16-bit GPU RAW demosaic from raw bytes into a mipmapped Display P3 `MTLTexture`.
     ///
-    /// Note: Gated to at most 2 concurrent renders via `DemosaicConcurrencyGate` and executed on
-    /// `MetalContext.decodeCommandQueue` with granular cancellation checkpoints so rapid scrubbing
-    /// aborts stale requests before allocating `.rgba16Float` GPU textures.
+    /// Note: Serialized via `DemosaicConcurrencyGate(maxConcurrent: 1)` on `MetalContext.decodeCommandQueue`,
+    /// releasing `CIImage` and `CIRAWFilter` sensor buffers and flushing `CIContext` caches before mipmap blits
+    /// so peak Unified Memory stays bounded (`https://developer.apple.com/design/human-interface-guidelines`).
     ///
     /// Args:
     ///   data: Original RAW or standard image bytes.
@@ -592,17 +614,31 @@ public struct AppleRAWDecoder: RAWDecoder {
         try Task.checkCancellation()
         return try await Self.demosaicGate.withPermit {
             try Task.checkCancellation()
-            var ciImage: CIImage
-            if isRAW {
-                try Task.checkCancellation()
-                if let rawFilter = CIRAWFilter(imageData: data, identifierHint: identifierHint) {
-                    Self.configureScaleFactor(on: rawFilter, maxDimension: maxDimension)
-                    guard let output = rawFilter.outputImage else {
-                        throw RAWDecodeError.demosaicFailed
-                    }
-                    ciImage = output
-                    if let orientation, orientation != .up {
-                        ciImage = ciImage.oriented(orientation)
+            let (box, shouldMipmap) = try await self.renderSourceToTextureAsync(
+                maxDimension: maxDimension,
+                metalContext: metalContext
+            ) {
+                if isRAW {
+                    try Task.checkCancellation()
+                    if let rawFilter = CIRAWFilter(imageData: data, identifierHint: identifierHint) {
+                        Self.configureScaleFactor(on: rawFilter, maxDimension: maxDimension)
+                        guard let output = rawFilter.outputImage else {
+                            throw RAWDecodeError.demosaicFailed
+                        }
+                        if let orientation, orientation != .up {
+                            return output.oriented(orientation)
+                        }
+                        return output
+                    } else if var direct = CIImage(
+                        data: data,
+                        options: [.applyOrientationProperty: orientation == nil]
+                    ) {
+                        if let orientation, orientation != .up {
+                            direct = direct.oriented(orientation)
+                        }
+                        return direct
+                    } else {
+                        throw RAWDecodeError.unreadableSource
                     }
                 } else if var direct = CIImage(
                     data: data,
@@ -611,22 +647,16 @@ public struct AppleRAWDecoder: RAWDecoder {
                     if let orientation, orientation != .up {
                         direct = direct.oriented(orientation)
                     }
-                    ciImage = direct
+                    return direct
                 } else {
                     throw RAWDecodeError.unreadableSource
                 }
-            } else if var direct = CIImage(
-                data: data,
-                options: [.applyOrientationProperty: orientation == nil]
-            ) {
-                if let orientation, orientation != .up {
-                    direct = direct.oriented(orientation)
-                }
-                ciImage = direct
-            } else {
-                throw RAWDecodeError.unreadableSource
             }
-            return try await self.renderAsync(ciImage: ciImage, maxDimension: maxDimension, metalContext: metalContext)
+            if shouldMipmap {
+                try Task.checkCancellation()
+                try await self.generateMipmapsAsync(for: box, metalContext: metalContext)
+            }
+            return box
         }
     }
 
@@ -647,8 +677,17 @@ public struct AppleRAWDecoder: RAWDecoder {
     /// Throws:
     ///   `RAWDecodeError` if GPU upload fails, or `CancellationError` if cancelled.
     public func upload(cgImage: CGImage, metalContext: MetalContext) async throws -> SendableTexture {
-        let ciImage = CIImage(cgImage: cgImage)
-        return try await renderAsync(ciImage: ciImage, maxDimension: nil, metalContext: metalContext)
+        let (box, shouldMipmap) = try await renderSourceToTextureAsync(
+            maxDimension: nil,
+            metalContext: metalContext
+        ) {
+            CIImage(cgImage: cgImage)
+        }
+        if shouldMipmap {
+            try Task.checkCancellation()
+            try await generateMipmapsAsync(for: box, metalContext: metalContext)
+        }
+        return box
     }
 
     /// Executes a synchronous throwing closure on a `.userInitiated` detached task while propagating
@@ -687,37 +726,57 @@ public struct AppleRAWDecoder: RAWDecoder {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCache: false,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
         ]
         if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
             return thumb
         }
-        if let full = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+        if let full = CGImageSourceCreateImageAtIndex(source, 0, Self.uncachedSourceOptions) {
             return full
         }
         throw RAWDecodeError.unreadableSource
     }
 
-    private func renderAsync(ciImage: CIImage, maxDimension: Int?, metalContext: MetalContext) async throws -> SendableTexture {
+    /// Builds, renders, and immediately releases `CIImage` / `CIRAWFilter` graphs inside an isolated
+    /// coroutine frame and `autoreleasepool` before returning `(box, shouldMipmap)` for mipmap generation.
+    private func renderSourceToTextureAsync(
+        maxDimension: Int?,
+        metalContext: MetalContext,
+        makeCIImage: () throws -> CIImage
+    ) async throws -> (box: SendableTexture, shouldMipmap: Bool) {
         try Task.checkCancellation()
 
-        var image = ciImage
-        let origin = image.extent.origin
-        if origin != .zero {
-            image = image.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
-        }
-
-        if let maxDim = maxDimension, maxDim > 0 {
-            let maxSide = max(image.extent.width, image.extent.height)
-            if maxSide > CGFloat(maxDim) {
-                let scale = CGFloat(maxDim) / maxSide
-                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        var preparedImage: CIImage?
+        let width: Int
+        let height: Int
+        (preparedImage, width, height) = try autoreleasepool {
+            var ciImage: CIImage? = try makeCIImage()
+            guard var image = ciImage else {
+                throw RAWDecodeError.unreadableSource
             }
-        }
+            ciImage = nil
 
-        let width = max(1, Int(image.extent.width.rounded()))
-        let height = max(1, Int(image.extent.height.rounded()))
+            let origin = image.extent.origin
+            if origin != .zero {
+                image = image.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
+            }
+
+            if let maxDim = maxDimension, maxDim > 0 {
+                let maxSide = max(image.extent.width, image.extent.height)
+                if maxSide > CGFloat(maxDim) {
+                    let scale = CGFloat(maxDim) / maxSide
+                    image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+                }
+            }
+
+            let w = max(1, Int(image.extent.width.rounded()))
+            let h = max(1, Int(image.extent.height.rounded()))
+            return (image, w, h)
+        }
+        defer { preparedImage = nil }
+
         let shouldMipmap = width >= 4 && height >= 4
 
         let desc = MTLTextureDescriptor.texture2DDescriptor(
@@ -737,7 +796,11 @@ public struct AppleRAWDecoder: RAWDecoder {
 
         let bounds = CGRect(x: 0, y: 0, width: width, height: height)
         let box = SendableTexture(texture)
-        let preparedImage = image
+        guard let transferredImage = preparedImage else {
+            throw RAWDecodeError.unreadableSource
+        }
+        // Clear coroutine-frame reference immediately so `renderQueue`'s `autoreleasepool` holds the last reference.
+        preparedImage = nil
 
         try Task.checkCancellation()
         let cancelToken = RenderCancellationToken()
@@ -748,47 +811,68 @@ public struct AppleRAWDecoder: RAWDecoder {
         // Pass `commandBuffer: nil` per Apple's CIRenderDestination guidance so multi-pass RAW
         // pipelines recycle transient Metal heap allocations on `MetalContext.decodeCommandQueue`,
         // and wait on a dedicated GCD queue so Swift Concurrency cooperative threads are never blocked.
+        try await Self.enqueueCIRender(
+            image: transferredImage,
+            bounds: bounds,
+            width: width,
+            height: height,
+            box: box,
+            metalContext: metalContext,
+            cancelToken: cancelToken
+        )
+
+        return (box, shouldMipmap)
+    }
+
+    private static func enqueueCIRender(
+        image: CIImage,
+        bounds: CGRect,
+        width: Int,
+        height: Int,
+        box: SendableTexture,
+        metalContext: MetalContext,
+        cancelToken: RenderCancellationToken
+    ) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 Self.renderQueue.async {
-                    do {
-                        try cancelToken.checkCancellation()
-                        let destination = CIRenderDestination(
-                            width: width,
-                            height: height,
-                            pixelFormat: .rgba16Float,
-                            commandBuffer: nil,
-                            mtlTextureProvider: { box.texture }
-                        )
-                        destination.colorSpace = metalContext.displayP3ColorSpace
-                        destination.isFlipped = true
+                    let result: Result<Void, Error> = autoreleasepool {
+                        defer {
+                            metalContext.ciContext.clearCaches()
+                        }
+                        do {
+                            try cancelToken.checkCancellation()
+                            let destination = CIRenderDestination(
+                                width: width,
+                                height: height,
+                                pixelFormat: .rgba16Float,
+                                commandBuffer: nil,
+                                mtlTextureProvider: { box.texture }
+                            )
+                            destination.colorSpace = metalContext.displayP3ColorSpace
+                            destination.isFlipped = true
 
-                        try cancelToken.checkCancellation()
-                        let task = try metalContext.ciContext.startTask(
-                            toRender: preparedImage,
-                            from: bounds,
-                            to: destination,
-                            at: .zero
-                        )
-                        _ = try task.waitUntilCompleted()
-                        continuation.resume()
-                    } catch is CancellationError {
-                        continuation.resume(throwing: CancellationError())
-                    } catch {
-                        continuation.resume(throwing: RAWDecodeError.gpuRenderFailed(error.localizedDescription))
+                            try cancelToken.checkCancellation()
+                            let task = try metalContext.ciContext.startTask(
+                                toRender: image,
+                                from: bounds,
+                                to: destination,
+                                at: .zero
+                            )
+                            _ = try task.waitUntilCompleted()
+                            return .success(())
+                        } catch is CancellationError {
+                            return .failure(CancellationError())
+                        } catch {
+                            return .failure(RAWDecodeError.gpuRenderFailed(error.localizedDescription))
+                        }
                     }
+                    continuation.resume(with: result)
                 }
             }
         } onCancel: {
             cancelToken.cancel()
         }
-
-        if shouldMipmap {
-            try Task.checkCancellation()
-            try await generateMipmapsAsync(for: box, metalContext: metalContext)
-        }
-
-        return box
     }
 
     private func generateMipmapsAsync(for box: SendableTexture, metalContext: MetalContext) async throws {

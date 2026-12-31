@@ -206,28 +206,32 @@ public struct SpeciesCropExtractor: Sendable {
     /// Returns:
     ///   `CombinedVisionSignalsAndCrops` containing `VisionWildlifeSignals`, foreground/saliency boxes, and multi-crops.
     public func extractAllSignalsAndBoxes(in cgImage: CGImage) -> CombinedVisionSignalsAndCrops {
-        let classifyRequest = VNClassifyImageRequest()
-        let foregroundRequest = VNGenerateForegroundInstanceMaskRequest()
-        let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let (signals, foregroundBoxes, saliencyBoxes) = autoreleasepool {
+            let classifyRequest = VNClassifyImageRequest()
+            let foregroundRequest = VNGenerateForegroundInstanceMaskRequest()
+            let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
 
-        do {
-            try handler.perform([classifyRequest, foregroundRequest, saliencyRequest])
-        } catch {
-            if classifyRequest.results == nil {
-                try? handler.perform([classifyRequest])
+            do {
+                try handler.perform([classifyRequest, foregroundRequest, saliencyRequest])
+            } catch {
+                if classifyRequest.results == nil {
+                    try? handler.perform([classifyRequest])
+                }
+                if foregroundRequest.results == nil {
+                    try? handler.perform([foregroundRequest])
+                }
+                if saliencyRequest.results == nil {
+                    try? handler.perform([saliencyRequest])
+                }
             }
-            if foregroundRequest.results == nil {
-                try? handler.perform([foregroundRequest])
-            }
-            if saliencyRequest.results == nil {
-                try? handler.perform([saliencyRequest])
-            }
+
+            let parsedSignals = Self.parseClassifyObservations(classifyRequest.results)
+            let parsedForeground = Self.parseForegroundBoxes(from: foregroundRequest.results?.first, handler: handler)
+            let parsedSaliency = Self.parseSaliencyBoxes(from: saliencyRequest.results?.first)
+            return (parsedSignals, parsedForeground, parsedSaliency)
         }
 
-        let signals = Self.parseClassifyObservations(classifyRequest.results)
-        let foregroundBoxes = Self.parseForegroundBoxes(from: foregroundRequest.results?.first, handler: handler)
-        let saliencyBoxes = Self.parseSaliencyBoxes(from: saliencyRequest.results?.first)
         let crops = Self.assembleMultiCrops(
             from: cgImage,
             foregroundBoxes: foregroundBoxes,
@@ -271,33 +275,35 @@ public struct SpeciesCropExtractor: Sendable {
     /// Returns:
     ///   Top-left normalized `[0, 1]` bounding box for the primary detected subject.
     public func detectPrimarySubjectBoundingBox(in cgImage: CGImage) -> NormalizedBoundingBox? {
-        let animalRequest = VNRecognizeAnimalsRequest()
-        let foregroundRequest = VNGenerateForegroundInstanceMaskRequest()
-        let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        autoreleasepool {
+            let animalRequest = VNRecognizeAnimalsRequest()
+            let foregroundRequest = VNGenerateForegroundInstanceMaskRequest()
+            let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
 
-        do {
-            try handler.perform([animalRequest, foregroundRequest, saliencyRequest])
-        } catch {
-            if animalRequest.results == nil {
-                try? handler.perform([animalRequest])
+            do {
+                try handler.perform([animalRequest, foregroundRequest, saliencyRequest])
+            } catch {
+                if animalRequest.results == nil {
+                    try? handler.perform([animalRequest])
+                }
+                if foregroundRequest.results == nil {
+                    try? handler.perform([foregroundRequest])
+                }
+                if saliencyRequest.results == nil {
+                    try? handler.perform([saliencyRequest])
+                }
             }
-            if foregroundRequest.results == nil {
-                try? handler.perform([foregroundRequest])
-            }
-            if saliencyRequest.results == nil {
-                try? handler.perform([saliencyRequest])
-            }
+
+            let animalBoxes = Self.parseAnimalBoxes(from: animalRequest.results)
+            let foregroundBoxes = Self.parseForegroundBoxes(from: foregroundRequest.results?.first, handler: handler)
+            let saliencyBoxes = Self.parseSaliencyBoxes(from: saliencyRequest.results?.first)
+            return Self.selectPrimarySubjectBoundingBox(
+                animalBoxes: animalBoxes,
+                foregroundBoxes: foregroundBoxes,
+                saliencyBoxes: saliencyBoxes
+            )
         }
-
-        let animalBoxes = Self.parseAnimalBoxes(from: animalRequest.results)
-        let foregroundBoxes = Self.parseForegroundBoxes(from: foregroundRequest.results?.first, handler: handler)
-        let saliencyBoxes = Self.parseSaliencyBoxes(from: saliencyRequest.results?.first)
-        return Self.selectPrimarySubjectBoundingBox(
-            animalBoxes: animalBoxes,
-            foregroundBoxes: foregroundBoxes,
-            saliencyBoxes: saliencyBoxes
-        )
     }
 
     /// Evaluates Apple Vision `VNClassifyImageRequest` to derive the domestic-dog gate
@@ -309,12 +315,14 @@ public struct SpeciesCropExtractor: Sendable {
     /// Returns:
     ///   `VisionWildlifeSignals` containing top labels, domestic-dog gate status, and non-wildlife flag.
     public func analyzeVisionSignals(in cgImage: CGImage) -> VisionWildlifeSignals {
-        let request = VNClassifyImageRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        guard (try? handler.perform([request])) != nil else {
-            return Self.parseClassifyObservations(nil)
+        autoreleasepool {
+            let request = VNClassifyImageRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            guard (try? handler.perform([request])) != nil else {
+                return Self.parseClassifyObservations(nil)
+            }
+            return Self.parseClassifyObservations(request.results)
         }
-        return Self.parseClassifyObservations(request.results)
     }
 
     /// Pure evaluator transforming `VNClassifyImageRequest` labels into domestic-dog and non-wildlife gates.
@@ -751,12 +759,14 @@ public struct SpeciesCropExtractor: Sendable {
     }
 
     private func extractForegroundInstanceBoxes(from cgImage: CGImage) -> [CGRect] {
-        let request = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        guard (try? handler.perform([request])) != nil else {
-            return []
+        autoreleasepool {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            guard (try? handler.perform([request])) != nil else {
+                return []
+            }
+            return Self.parseForegroundBoxes(from: request.results?.first, handler: handler)
         }
-        return Self.parseForegroundBoxes(from: request.results?.first, handler: handler)
     }
 
     private static func parseForegroundBoxes(
@@ -780,14 +790,16 @@ public struct SpeciesCropExtractor: Sendable {
         }
 
         for set in candidateSets {
-            guard let maskBuffer = try? obs.generateMaskedImage(
-                ofInstances: set,
-                from: handler,
-                croppedToInstancesExtent: false
-            ) else {
-                continue
-            }
-            if let rect = alphaBoundingRect(in: maskBuffer) {
+            if let rect: CGRect = autoreleasepool(invoking: {
+                guard let maskBuffer = try? obs.generateMaskedImage(
+                    ofInstances: set,
+                    from: handler,
+                    croppedToInstancesExtent: false
+                ) else {
+                    return nil
+                }
+                return alphaBoundingRect(in: maskBuffer)
+            }) {
                 boxes.append(rect)
             }
         }
@@ -796,12 +808,14 @@ public struct SpeciesCropExtractor: Sendable {
     }
 
     private func extractObjectnessSaliencyBoxes(from cgImage: CGImage) -> [CGRect] {
-        let request = VNGenerateObjectnessBasedSaliencyImageRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        guard (try? handler.perform([request])) != nil else {
-            return []
+        autoreleasepool {
+            let request = VNGenerateObjectnessBasedSaliencyImageRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            guard (try? handler.perform([request])) != nil else {
+                return []
+            }
+            return Self.parseSaliencyBoxes(from: request.results?.first)
         }
-        return Self.parseSaliencyBoxes(from: request.results?.first)
     }
 
     private static func parseSaliencyBoxes(from obs: VNSaliencyImageObservation?) -> [CGRect] {

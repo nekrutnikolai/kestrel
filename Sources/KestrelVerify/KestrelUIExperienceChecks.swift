@@ -349,9 +349,11 @@ enum KestrelUIExperienceChecks {
     // MARK: - Check 3: Contextual Merge Workflows + Burst Species Apply & Undo/Redo
 
     /// Exercises sequential background Focus Stack fusion & Panorama stitching (toolbar activity ring,
-    /// queued Gallery badge, off-focus completion `"View"` jump banner), two-finger trackpad panning on
-    /// zoomed merged masters, and Inspector burst-wide species propagation with full `UndoManager`
-    /// undo/redo and `SidecarCatalog` SQLite persistence.
+    /// queued Gallery badge, off-focus completion `"View"` jump banner), two-finger trackpad panning &
+    /// cursor-anchored zoom on merged masters, Inspector burst-wide species propagation with `UndoManager`
+    /// undo/redo & `SidecarCatalog` persistence, 16-bit Display P3 `.natural` vs `.detailed` Focus Stacking,
+    /// APS-C/portrait 35mm-equivalent EXIF resolution, and 3-frame `MetalPanoramaService` stitching with
+    /// `boundaryWarp`, `alignmentMapImage`, `matchedFeatureCount`, and `.alignmentMap` preview toggle.
     ///
     /// Returns:
     ///   Concise diagnostic summary of the background merge queue, trackpad pan, and undoable burst species round-trip.
@@ -767,12 +769,16 @@ enum KestrelUIExperienceChecks {
             groupID: "grp-fs36-dark-plant",
             assets: deepStackAssets,
             excludedAssetIDs: [],
-            referenceAssetID: "fs36-17"
+            referenceAssetID: "fs36-17",
+            mode: .detailed
         )
         let deepStackResult = try await deepStacker.mergeFocusStack(deepStackRequest) { _, _ in }
         try KestrelVerifyRunner.expect(
-            deepStackResult.fusedSliceCount == 36,
-            "Expected 36-slice dark-plant focus stack to fuse all 36 slices, got \(deepStackResult.fusedSliceCount)"
+            deepStackResult.fusedSliceCount == 36
+                && deepStackResult.fusedImage.width == 160
+                && deepStackResult.fusedImage.height == 160
+                && deepStackResult.fusedImage.bitsPerComponent == 16,
+            "Expected 36-slice .detailed focus stack to produce 16-bit 160x160 master (slices=\(deepStackResult.fusedSliceCount), bpc=\(deepStackResult.fusedImage.bitsPerComponent))"
         )
 
         let anchorStats = Self.sampleCenterPatchStats(image: sharpPlantSlice, colorSpace: p3Space)
@@ -801,8 +807,168 @@ enum KestrelUIExperienceChecks {
             )
         )
 
+        // 7. Focus Stack `.natural` (Guided-Filter Depth Map) + APS-C/Portrait Focal Math + Panorama Alignment Map & Boundary Warp:
+        // 7a. APS-C & Portrait 35mm-equivalent focal length resolution.
+        let fujiXT5Meta = EXIFMetadata(
+            cameraMake: "FUJIFILM",
+            cameraModel: "X-T5",
+            focalLengthMM: 16.0,
+            pixelWidth: 5152,
+            pixelHeight: 7728,
+            isRAW: true
+        )
+        let fuji35mm = try unwrap(
+            fujiXT5Meta.resolved35mmFocalLengthMM,
+            "Expected FUJIFILM X-T5 16mm to resolve 35mm-equivalent focal length"
+        )
+        try KestrelVerifyRunner.expect(
+            fuji35mm > 23.0 && fuji35mm < 26.0,
+            String(format: "Expected FUJIFILM X-T5 16mm resolved35mmFocalLengthMM in (23, 26), got %.2f mm", fuji35mm)
+        )
+
+        let canon7D2Meta = EXIFMetadata(
+            cameraMake: "Canon",
+            cameraModel: "Canon EOS 7D Mark II",
+            focalLengthMM: 50.0,
+            pixelWidth: 5472,
+            pixelHeight: 3648,
+            isRAW: true
+        )
+        let canon35mm = try unwrap(
+            canon7D2Meta.resolved35mmFocalLengthMM,
+            "Expected Canon EOS 7D Mark II 50mm to resolve 35mm-equivalent focal length"
+        )
+        try KestrelVerifyRunner.expect(
+            abs(canon35mm - 80.0) < 0.1,
+            String(format: "Expected Canon EOS 7D Mark II 50mm resolved35mmFocalLengthMM == 80.0 mm, got %.2f mm", canon35mm)
+        )
+
+        // 7b. Focus Stack `.natural` (Guided-Filter Depth Map) produces a valid 16-bit Display P3 master.
+        let naturalSubsetAssets = Array(deepStackAssets[14...19])
+        let naturalStackResult = try await deepStacker.mergeFocusStack(
+            FocusStackRequest(
+                groupID: "grp-fs-natural",
+                assets: naturalSubsetAssets,
+                excludedAssetIDs: [],
+                referenceAssetID: "fs36-17",
+                mode: .natural
+            )
+        ) { _, _ in }
+        try KestrelVerifyRunner.expect(
+            naturalStackResult.fusedSliceCount == 6
+                && naturalStackResult.fusedImage.width == 160
+                && naturalStackResult.fusedImage.height == 160
+                && naturalStackResult.fusedImage.bitsPerComponent == 16,
+            "Expected .natural focus stack to produce 16-bit 160x160 master (slices=\(naturalStackResult.fusedSliceCount), size=\(naturalStackResult.fusedImage.width)x\(naturalStackResult.fusedImage.height), bpc=\(naturalStackResult.fusedImage.bitsPerComponent))"
+        )
+        workflow.focusStackMode = .natural
+        try KestrelVerifyRunner.expect(
+            workflow.focusStackMode == .natural,
+            "Expected ContextualWorkflowController.focusStackMode to adopt .natural"
+        )
+        workflow.focusStackMode = .detailed
+
+        // 7c. Native MetalPanoramaService 3-frame overlapping textured sweep (`boundaryWarp: 0.35`),
+        //     alignment map generation, matched inlier features, and hosted `.alignmentMap` toggle.
+        let panoSceneW = 420
+        let panoFrameW = 200
+        let panoFrameH = 150
+        let panoScenePixels = KestrelVerifyRunner.makeNonPeriodicLandscape(sceneWidth: panoSceneW, height: panoFrameH)
+        func makePanoSweepFrame(offsetX: Int, gain: Double) -> CGImage {
+            var buf = [UInt8](repeating: 0, count: panoFrameW * panoFrameH * 4)
+            for y in 0..<panoFrameH {
+                for x in 0..<panoFrameW {
+                    let s = (y * panoSceneW + x + offsetX) * 4
+                    let d = (y * panoFrameW + x) * 4
+                    buf[d] = UInt8(min(255, Double(panoScenePixels[s]) * gain))
+                    buf[d + 1] = UInt8(min(255, Double(panoScenePixels[s + 1]) * gain))
+                    buf[d + 2] = UInt8(min(255, Double(panoScenePixels[s + 2]) * gain))
+                    buf[d + 3] = 255
+                }
+            }
+            let ctx = CGContext(
+                data: &buf,
+                width: panoFrameW,
+                height: panoFrameH,
+                bitsPerComponent: 8,
+                bytesPerRow: panoFrameW * 4,
+                space: p3Space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+
+        let syntheticPanoFrames: [String: CGImage] = [
+            "syn-p0": makePanoSweepFrame(offsetX: 0, gain: 0.92),
+            "syn-p1": makePanoSweepFrame(offsetX: 64, gain: 1.00),
+            "syn-p2": makePanoSweepFrame(offsetX: 128, gain: 1.08)
+        ]
+        let syntheticPanoAssets: [PhotoAsset] = ["syn-p0", "syn-p1", "syn-p2"].enumerated().map { idx, id in
+            PhotoAsset(
+                id: id,
+                filename: "SYN_PANO_\(idx).RAF",
+                origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).RAF")),
+                metadata: EXIFMetadata(
+                    captureDate: t0.addingTimeInterval(Double(idx) * 1.2),
+                    cameraMake: "FUJIFILM",
+                    cameraModel: "X-T5",
+                    focalLengthMM: 16.0,
+                    pixelWidth: panoFrameW,
+                    pixelHeight: panoFrameH,
+                    isRAW: true
+                )
+            )
+        }
+        let nativePanoService = MetalPanoramaService(imageLoader: { asset, _ in
+            guard let frame = syntheticPanoFrames[asset.id] else {
+                throw NSError(
+                    domain: "KestrelVerify",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Missing synthetic panorama frame \(asset.id)"]
+                )
+            }
+            return frame
+        })
+        let nativePanoResult = try await nativePanoService.stitchPanorama(
+            PanoramaRequest(
+                groupID: "grp-pano",
+                assets: syntheticPanoAssets,
+                projection: .cylindrical,
+                horizonAngleDegrees: 0.0,
+                autoCrop: true,
+                boundaryWarp: 0.35
+            )
+        ) { _, _ in }
+
+        try KestrelVerifyRunner.expect(
+            nativePanoResult.pixelWidth >= panoFrameW + 40 && nativePanoResult.pixelHeight >= 80,
+            "Synthetic 3-frame panorama produced unexpected dimensions: \(nativePanoResult.pixelWidth)x\(nativePanoResult.pixelHeight)"
+        )
+        let alignmentMap = try unwrap(
+            nativePanoResult.alignmentMapImage,
+            "Expected MetalPanoramaService to populate non-nil alignmentMapImage"
+        )
+        try KestrelVerifyRunner.expect(
+            alignmentMap.width > 0 && alignmentMap.height > 0 && nativePanoResult.matchedFeatureCount > 0,
+            "Expected non-empty alignmentMapImage and matchedFeatureCount > 0 (map=\(alignmentMap.width)x\(alignmentMap.height), features=\(nativePanoResult.matchedFeatureCount))"
+        )
+
+        harness.state.panoramaResults["grp-pano"] = nativePanoResult
+        harness.state.selectGroup(panoGroup)
+        harness.state.workspaceMode = .loupe
+        workflow.panoramaBoundaryWarp = 0.35
+        workflow.panoramaPreviewMode = .alignmentMap
+        await harness.pumpLayout(milliseconds: 35)
+        try KestrelVerifyRunner.expect(
+            workflow.panoramaPreviewMode == .alignmentMap
+                && abs(workflow.panoramaBoundaryWarp - 0.35) < 0.001,
+            "Failed to toggle ContextualWorkflowController.panoramaPreviewMode = .alignmentMap in hosted Loupe window"
+        )
+        workflow.panoramaPreviewMode = .result
+        await harness.pumpLayout(milliseconds: 20)
+
         return String(
-            format: "BgQueue(FocusStack 3 slices + Pano 960x320) + CompletionJump + TrackpadPan(%.2f, %.2f) + CursorZoom(%.2fx @ %.2f,%.2f) + Burst Species Undo/Redo + 36-slice stack(luma=%.2f, G-R=+%.2f, contrast=%.0f%%) verified",
+            format: "BgQueue(FocusStack 3 slices + Pano 960x320) + CompletionJump + TrackpadPan(%.2f, %.2f) + CursorZoom(%.2fx @ %.2f,%.2f) + Burst Species Undo/Redo + 16-bit Stack(.detailed luma=%.2f, G-R=+%.2f, contrast=%.0f%%; .natural OK) + EXIF(X-T5=%.1fmm/7D2=%.0fmm) + Pano(warp=0.35, alignMap=%dx%d, feat=%d) verified",
             pannedOffset.x,
             pannedOffset.y,
             anchoredZoomScale,
@@ -810,7 +976,12 @@ enum KestrelUIExperienceChecks {
             anchoredPanOffset.y,
             fusedStats.meanLuma,
             fusedStats.meanG - fusedStats.meanR,
-            contrastRatio * 100.0
+            contrastRatio * 100.0,
+            fuji35mm,
+            canon35mm,
+            alignmentMap.width,
+            alignmentMap.height,
+            nativePanoResult.matchedFeatureCount
         )
     }
 
@@ -1923,6 +2094,13 @@ enum KestrelUIExperienceChecks {
             "Expected 2 staged Apple Photos deletions with 0 PhotoKit exporter calls (calls=\(recordingExporter.deleteCallCount), staged=\(stagedHarness.state.stagedPhotoDeletionCount), remaining=\(stagedHarness.state.assets.map(\.id)))"
         )
 
+        // Decluttered HIG sidebar check: Staged Trash lives in Sidebar Media Groups (not cluttering the top toolbar).
+        let stagedSidebarTexts = stagedHarness.collectSidebarTexts()
+        try KestrelVerifyRunner.expect(
+            stagedSidebarTexts.contains(where: { $0.contains("Staged Trash") }),
+            "Expected 'Staged Trash' in Sidebar Media Groups when stagedPhotoDeletionCount == 2 (saw: \(stagedSidebarTexts))"
+        )
+
         // Dispatch synthetic Ctrl+Z (⌃Z, keyCode 6, .control) -> undoes the last staged delete (ph-s2):
         await stagedHarness.sendKey(characters: "z", keyCode: 6, modifiers: [.control])
         await stagedHarness.pumpLayout(milliseconds: 25)
@@ -2111,12 +2289,14 @@ enum KestrelUIExperienceChecks {
         }
     }
 
-    /// Validates the decluttered Apple Photos–style sidebar, top-toolbar wildlife scan progress ring / rolling ETA /
-    /// popover modal guard / stop cancellation, interactive `⌘F` search focus guard + multi-layer biological/scene search,
-    /// `MultiSignalGroupingService`'s burst-by-default vs locked-frame focus-bracket classification, Gallery Info Inspector
-    /// auto-collapse, bare `Delete` (`⌫`) Trash removal with `⌘F` search focus guard, Info Inspector species click
-    /// mounting the Loupe animal bounding-box & species callout overlay, whole-gallery optical EXIF indexing, and
-    /// in-app misidentification feedback with persistent `SidecarCatalog` `groupKindOverride` & feedback logging.
+    /// Validates the decluttered Apple Photos–style sidebar & simplified `windowSubtitle`, unified top-toolbar
+    /// wildlife scan progress ring / rolling ETA / popover modal guard / stop cancellation, interactive `⌘F`
+    /// search focus guard + multi-layer biological/scene search, `MultiSignalGroupingService`'s burst-by-default
+    /// vs locked-frame focus-bracket classification, Gallery Info Inspector auto-collapse, bare `Delete` (`⌫`)
+    /// Trash removal with `⌘F` search focus guard, Info Inspector species click mounting the Loupe animal
+    /// bounding-box & species callout overlay, whole-gallery optical EXIF indexing, in-app misidentification
+    /// feedback with persistent `SidecarCatalog` overrides, and concurrent `groupRefinementTask` vs `Keep Only This`
+    /// ghost-resurrection safety.
     ///
     /// Returns:
     ///   Concise diagnostic summary of all interactive macOS user-motion sub-journeys.
@@ -2251,7 +2431,12 @@ enum KestrelUIExperienceChecks {
         harness.state.selectGroup(groups[0])
         await harness.pumpLayout(milliseconds: 50)
 
-        // --- A. Decluttered Sidebar ---
+        // --- A. Decluttered Sidebar & Simplified Window Subtitle ---
+        try KestrelVerifyRunner.expect(
+            harness.state.windowSubtitle == "\(harness.state.assets.count) Photos · \(harness.state.groups.count) Groups"
+                && !harness.state.windowSubtitle.contains("Picked ·"),
+            "Expected simplified windowSubtitle '\(harness.state.assets.count) Photos · \(harness.state.groups.count) Groups', got '\(harness.state.windowSubtitle)'"
+        )
         try KestrelVerifyRunner.expect(
             Set(harness.state.discoveredFamilyLabels) == Set(latinFamilies),
             "Expected all 5 Latin families in discoveredFamilyLabels, got \(harness.state.discoveredFamilyLabels)"
@@ -3140,7 +3325,470 @@ enum KestrelUIExperienceChecks {
                 && opticsHarness.state.savedFeedbackCount >= 2
         }
 
-        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights & SQLite feedback/overrides verified"
+        // --- J. Concurrent `groupRefinementTask` vs `Keep Only This` Ghost-Resurrection Regression ---
+        final class DelayedRefinementGrouper: GroupingService, @unchecked Sendable {
+            let base: any GroupingService
+            let refinementDelayMilliseconds: Int
+            private let lock = NSLock()
+            private var _refinementStartedCount: Int = 0
+            private var _refinementFinishedCount: Int = 0
+
+            init(base: any GroupingService, refinementDelayMilliseconds: Int) {
+                self.base = base
+                self.refinementDelayMilliseconds = refinementDelayMilliseconds
+            }
+
+            var refinementStartedCount: Int {
+                lock.withLock { _refinementStartedCount }
+            }
+
+            var refinementFinishedCount: Int {
+                lock.withLock { _refinementFinishedCount }
+            }
+
+            func classifyGroups(
+                assets: [PhotoAsset],
+                maxBurstGapSeconds: TimeInterval,
+                loadPreview: (@Sendable (PhotoAsset) async throws -> CGImage)?
+            ) async -> [PhotoGroup] {
+                if loadPreview != nil {
+                    lock.withLock { _refinementStartedCount += 1 }
+                    try? await Task.sleep(for: .milliseconds(refinementDelayMilliseconds))
+                }
+                let result = await base.classifyGroups(
+                    assets: assets,
+                    maxBurstGapSeconds: maxBurstGapSeconds,
+                    loadPreview: loadPreview
+                )
+                if loadPreview != nil {
+                    lock.withLock { _refinementFinishedCount += 1 }
+                }
+                return result
+            }
+
+            func rankBursts(
+                assets: [PhotoAsset],
+                groups: [PhotoGroup],
+                loadPreview: @Sendable (PhotoAsset) async throws -> CGImage
+            ) async -> (groups: [PhotoGroup], scores: [String: Double]) {
+                await base.rankBursts(assets: assets, groups: groups, loadPreview: loadPreview)
+            }
+
+            func splitGroup(_ group: PhotoGroup, beforeAssetID: String) -> [PhotoGroup] {
+                base.splitGroup(group, beforeAssetID: beforeAssetID)
+            }
+
+            func mergeGroups(_ selectedGroups: [PhotoGroup], as kind: GroupKind?) -> PhotoGroup? {
+                base.mergeGroups(selectedGroups, as: kind)
+            }
+
+            func reclassifyGroup(_ group: PhotoGroup, to kind: GroupKind) -> PhotoGroup {
+                base.reclassifyGroup(group, to: kind)
+            }
+        }
+
+        struct TwoBurstRaceMockPhotoSource: PhotoSourceService {
+            let base: any PhotoSourceService
+            let album: LibraryAlbum
+            let albumAssets: [PhotoAsset]
+
+            func currentAccessState() -> LibraryAccessState { .notDetermined }
+            func requestAccess() async -> LibraryAccessState { .authorized }
+            func fetchAlbums() async throws -> [LibraryAlbum] { [album] }
+            func fetchAlbumAssets(albumID: String, limit: Int) async throws -> [PhotoAsset] {
+                _ = (albumID, limit)
+                return albumAssets
+            }
+            func scanFolder(url: URL) async throws -> [PhotoAsset] {
+                try await base.scanFolder(url: url)
+            }
+            func loadThumbnail(
+                for asset: PhotoAsset,
+                maxPixelSize: Int,
+                fastFormat: Bool,
+                allowNetworkAccess: Bool
+            ) async throws -> CGImage {
+                try await base.loadThumbnail(
+                    for: asset,
+                    maxPixelSize: maxPixelSize,
+                    fastFormat: fastFormat,
+                    allowNetworkAccess: allowNetworkAccess
+                )
+            }
+        }
+
+        let raceCatalogURL = tempDir.appendingPathComponent("race-keep-only.sqlite")
+        let raceB1IDs = ["race-b1", "race-b2", "race-b3", "race-b4", "race-b5"]
+        let raceB2IDs = ["race-c1", "race-c2", "race-c3"]
+        let raceAlbumAssets: [PhotoAsset] =
+            raceB1IDs.enumerated().map { idx, id in
+                PhotoAsset(
+                    id: id,
+                    filename: "RACE_B1_\(idx + 1).ARW",
+                    origin: .photoLibrary(localIdentifier: id),
+                    metadata: EXIFMetadata(
+                        captureDate: t0.addingTimeInterval(Double(idx) * 0.15),
+                        cameraMake: "SONY",
+                        cameraModel: "ILCE-1",
+                        focalLengthMM: 600,
+                        pixelWidth: 6000,
+                        pixelHeight: 4000,
+                        isRAW: true
+                    )
+                )
+            } + raceB2IDs.enumerated().map { idx, id in
+                PhotoAsset(
+                    id: id,
+                    filename: "RACE_B2_\(idx + 1).ARW",
+                    origin: .photoLibrary(localIdentifier: id),
+                    metadata: EXIFMetadata(
+                        captureDate: t0.addingTimeInterval(60.0 + Double(idx) * 0.15),
+                        cameraMake: "SONY",
+                        cameraModel: "ILCE-1",
+                        focalLengthMM: 600,
+                        pixelWidth: 6000,
+                        pixelHeight: 4000,
+                        isRAW: true
+                    )
+                )
+            }
+        let raceAlbum = LibraryAlbum(
+            id: "mock-race-bursts",
+            title: "Concurrent Refinement Race",
+            estimatedCount: raceAlbumAssets.count,
+            isSmartAlbum: false,
+            systemImage: "square.stack.3d.down.right"
+        )
+
+        var raceServices = MockKestrelServices.make()
+        let delayedGrouper = DelayedRefinementGrouper(
+            base: raceServices.grouper,
+            refinementDelayMilliseconds: 120
+        )
+        raceServices.grouper = delayedGrouper
+        raceServices.photoSource = TwoBurstRaceMockPhotoSource(
+            base: raceServices.photoSource,
+            album: raceAlbum,
+            albumAssets: raceAlbumAssets
+        )
+        raceServices.catalogProvider = { try SidecarCatalog(databaseURL: raceCatalogURL) }
+
+        let raceState = KestrelAppState(services: raceServices)
+        defer { raceState.cancelAllBackgroundTasks() }
+        await raceState.bootstrap()
+        raceState.autoIdentifyWildlifeOnOpen = false
+        raceState.stageApplePhotosDeletions = true
+        raceState.openPhotosAlbum(raceAlbum)
+
+        // Wait until Stage 1 baseline mounted both episodes AND Stage 2 groupRefinementTask entered its 120ms sleep.
+        let raceStartDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+        while CFAbsoluteTimeGetCurrent() < raceStartDeadline {
+            if raceState.groups.count == 2 && delayedGrouper.refinementStartedCount >= 1 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try KestrelVerifyRunner.expect(
+            raceState.groups.count == 2 && delayedGrouper.refinementStartedCount >= 1,
+            "Expected groupRefinementTask to be actively mid-flight over 2 baseline bursts (groups=\(raceState.groups.count), started=\(delayedGrouper.refinementStartedCount))"
+        )
+
+        let b1Group = try unwrap(
+            raceState.groups.first(where: { $0.assetIDs.contains("race-b1") }),
+            "Missing 5-frame burst B1 before concurrent Keep Only This"
+        )
+        let b1WinnerID = "race-b3"
+        try KestrelVerifyRunner.expect(
+            b1Group.count == 5 && b1Group.kind == .burst,
+            "Expected B1 to start as 5-frame .burst, got \(b1Group.kind) (\(b1Group.count))"
+        )
+
+        // Execute Keep Only This while groupRefinementTask is actively in flight!
+        let raceCulled = await raceState.keepOnlyAssetInGroup(
+            winnerAssetID: b1WinnerID,
+            inGroupID: b1Group.id,
+            confirmLocalTrash: false
+        )
+        try KestrelVerifyRunner.expect(
+            raceCulled == 4,
+            "Expected concurrent Keep Only This on 5-frame B1 to cull 4 frames, got \(raceCulled)"
+        )
+
+        // Wait 220 ms (plus headroom if under load) for delayed groupRefinementTask to publish all background chunks.
+        try await Task.sleep(for: .milliseconds(220))
+        let raceFinishDeadline = CFAbsoluteTimeGetCurrent() + 1.0
+        while CFAbsoluteTimeGetCurrent() < raceFinishDeadline {
+            if delayedGrouper.refinementFinishedCount >= 1 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(35))
+        try KestrelVerifyRunner.expect(
+            delayedGrouper.refinementFinishedCount >= 1,
+            "Delayed groupRefinementTask did not finish within timeout"
+        )
+
+        let survivingB1 = try unwrap(
+            raceState.groups.first(where: { $0.assetIDs.contains(b1WinnerID) }),
+            "Surviving B1 winner group missing after concurrent groupRefinementTask finished"
+        )
+        try KestrelVerifyRunner.expect(
+            survivingB1.count == 1
+                && survivingB1.kind == .single
+                && survivingB1.assetIDs == [b1WinnerID],
+            "Delayed groupRefinementTask corrupted or resurrected B1 after Keep Only This (kind=\(survivingB1.kind), assetIDs=\(survivingB1.assetIDs))"
+        )
+
+        let culledGhostIDs: Set<String> = ["race-b1", "race-b2", "race-b4", "race-b5"]
+        let allGroupAssetIDsAfterRace = Set(raceState.groups.flatMap(\.assetIDs))
+        let resurrectedInGroups = culledGhostIDs.intersection(allGroupAssetIDsAfterRace)
+        let resurrectedInAssets = culledGhostIDs.intersection(Set(raceState.assets.map(\.id)))
+        try KestrelVerifyRunner.expect(
+            resurrectedInGroups.isEmpty && resurrectedInAssets.isEmpty,
+            "Delayed groupRefinementTask resurrected culled ghost IDs (groups=\(resurrectedInGroups), assets=\(resurrectedInAssets))"
+        )
+
+        let survivingB2 = try unwrap(
+            raceState.groups.first(where: { $0.assetIDs.contains("race-c1") }),
+            "Unrelated 3-frame burst B2 missing after concurrent refinement"
+        )
+        try KestrelVerifyRunner.expect(
+            survivingB2.count == 3 && survivingB2.kind == .burst && survivingB2.assetIDs == raceB2IDs,
+            "Expected unrelated B2 to remain a 3-frame .burst, got \(survivingB2.kind) (\(survivingB2.assetIDs))"
+        )
+
+        // --- K. Check #20K: Unified Memory Watchdog, O(k) Delta Undo & Loupe->Gallery GPU Release ---
+        // 1. Verify TASK_VM_INFO returns real positive physical footprint (> 1 MiB) on Apple Silicon.
+        let liveFootprintBytes = UnifiedMemoryWatchdog.currentPhysicalFootprintBytes()
+        try KestrelVerifyRunner.expect(
+            liveFootprintBytes > 1_048_576,
+            "Expected UnifiedMemoryWatchdog.currentPhysicalFootprintBytes() > 1 MiB, got \(liveFootprintBytes)"
+        )
+        let probeWatchdog = UnifiedMemoryWatchdog(
+            softCeilingBytes: 1_048_576,
+            hardCeilingBytes: UInt64.max,
+            intervalSeconds: 0
+        ) { _, _ in }
+        try KestrelVerifyRunner.expect(
+            probeWatchdog.checkNow() == .elevated,
+            "Expected deterministic manual UnifiedMemoryWatchdog.checkNow() to report .elevated above 1 MiB soft ceiling"
+        )
+
+        // 2. Verify bounded UndoManager cap (`levelsOfUndo == 32`).
+        let memCatalogURL = tempDir.appendingPathComponent("mem-watchdog-delta-undo.sqlite")
+        var memServices = MockKestrelServices.make()
+        memServices.catalogProvider = { try SidecarCatalog(databaseURL: memCatalogURL) }
+        let memState = KestrelAppState(services: memServices)
+        defer { memState.cancelAllBackgroundTasks() }
+        try KestrelVerifyRunner.expect(
+            memState.undoManager.levelsOfUndo == 32,
+            "Expected KestrelAppState.undoManager.levelsOfUndo == 32, got \(memState.undoManager.levelsOfUndo)"
+        )
+        await memState.bootstrap()
+        memState.autoIdentifyWildlifeOnOpen = false
+        memState.stageApplePhotosDeletions = true
+
+        // 3. Verify Keep Only This / multi-delete + Ctrl+Z (undo) + Ctrl+Y (redo) via StagedDeletionDeltaUndo
+        //    restores exact group count, exact burst frame count & order, and exact selection without drift.
+        let kA12IDs = ["k-a1", "k-a2"]
+        let kBurstIDs = ["k-b1", "k-b2", "k-b3", "k-b4", "k-b5"]
+        let kSingleIDs = ["k-c1"]
+        let kAllIDs = kA12IDs + kBurstIDs + kSingleIDs
+        let kInitialAssets: [PhotoAsset] = kAllIDs.enumerated().map { idx, id in
+            PhotoAsset(
+                id: id,
+                filename: "MEM_\(id.uppercased()).ARW",
+                origin: .photoLibrary(localIdentifier: id),
+                metadata: EXIFMetadata(
+                    captureDate: t0.addingTimeInterval(1_200.0 + Double(idx) * 0.2),
+                    cameraMake: "SONY",
+                    cameraModel: "ILCE-1",
+                    focalLengthMM: 600,
+                    pixelWidth: 6000,
+                    pixelHeight: 4000,
+                    isRAW: true
+                ),
+                sharpnessScore: id == "k-b3" ? 96.0 : 80.0
+            )
+        }
+        let kGroup1 = PhotoGroup(id: "g-k-1", kind: .burst, assetIDs: kA12IDs, recommendedAssetID: "k-a1")
+        let kGroup2 = PhotoGroup(id: "g-k-2", kind: .burst, assetIDs: kBurstIDs, recommendedAssetID: "k-b3")
+        let kGroup3 = PhotoGroup(id: "g-k-3", kind: .single, assetIDs: kSingleIDs)
+        memState.workspaceMode = .loupe
+        memState.assets = kInitialAssets
+        memState.groups = [kGroup1, kGroup2, kGroup3]
+        memState.selectGroup(kGroup2)
+        memState.selectAsset(id: "k-b3")
+
+        // 3a. Keep Only This on 5-frame g-k-2 (winner k-b3) -> shrinks g-k-2 in place to 1-frame .single.
+        let kCulled = await memState.keepOnlyAssetInGroup(
+            winnerAssetID: "k-b3",
+            inGroupID: "g-k-2",
+            confirmLocalTrash: false
+        )
+        if memState.undoManager.groupingLevel > 0 {
+            memState.undoManager.endUndoGrouping()
+        }
+        try KestrelVerifyRunner.expect(
+            kCulled == 4
+                && memState.groups.map(\.id) == ["g-k-1", "g-k-2", "g-k-3"]
+                && memState.group(forID: "g-k-2")?.kind == .single
+                && memState.group(forID: "g-k-2")?.assetIDs == ["k-b3"]
+                && memState.asset(forID: "k-b3")?.pickState == .picked
+                && memState.stagedPhotoDeletionCount == 4,
+            "Delta Undo setup (Keep Only This) unexpected state: groups=\(memState.groups.map(\.id)), staged=\(memState.stagedPhotoDeletionCount)"
+        )
+
+        // 3b. Multi-delete across g-k-1 and g-k-3 -> removes g-k-1 and g-k-3 completely.
+        let kMultiDeleted = await memState.deleteAssets(
+            ids: ["k-a1", "k-a2", "k-c1"],
+            confirmLocalTrash: false
+        )
+        if memState.undoManager.groupingLevel > 0 {
+            memState.undoManager.endUndoGrouping()
+        }
+        try KestrelVerifyRunner.expect(
+            kMultiDeleted == 3
+                && memState.groups.map(\.id) == ["g-k-2"]
+                && memState.assets.map(\.id) == ["k-b3"]
+                && memState.stagedPhotoDeletionCount == 7,
+            "Delta Undo setup (multi-delete) unexpected state: groups=\(memState.groups.map(\.id)), assets=\(memState.assets.map(\.id))"
+        )
+
+        // 3c. First Undo (Ctrl+Z) -> restores g-k-1 and g-k-3 at indices 0 and 2 around surviving g-k-2.
+        memState.undoManager.undo()
+        try KestrelVerifyRunner.expect(
+            memState.groups.map(\.id) == ["g-k-1", "g-k-2", "g-k-3"]
+                && memState.group(forID: "g-k-1")?.assetIDs == kA12IDs
+                && memState.group(forID: "g-k-1")?.kind == .burst
+                && memState.group(forID: "g-k-3")?.assetIDs == kSingleIDs
+                && memState.assets.map(\.id) == ["k-a1", "k-a2", "k-b3", "k-c1"]
+                && memState.stagedPhotoDeletionCount == 4,
+            "First O(k) Delta Undo failed to restore multi-deleted groups/assets: groups=\(memState.groups.map(\.id)), assets=\(memState.assets.map(\.id))"
+        )
+
+        // 3d. Second Undo (Ctrl+Z) -> restores 5-frame g-k-2 in place with exact frame order, kind, and selection.
+        memState.undoManager.undo()
+        try KestrelVerifyRunner.expect(
+            memState.groups.map(\.id) == ["g-k-1", "g-k-2", "g-k-3"]
+                && memState.group(forID: "g-k-2")?.kind == .burst
+                && memState.group(forID: "g-k-2")?.assetIDs == kBurstIDs
+                && memState.group(forID: "g-k-2")?.recommendedAssetID == "k-b3"
+                && memState.assets.map(\.id) == kAllIDs
+                && memState.asset(forID: "k-b3")?.pickState == .undecided
+                && memState.selectedGroupID == "g-k-2"
+                && memState.selectedAssetID == "k-b3"
+                && memState.stagedPhotoDeletionCount == 0,
+            "Second O(k) Delta Undo failed to restore 5-frame burst order or selection: g2=\(String(describing: memState.group(forID: "g-k-2")?.assetIDs)), selected=\(String(describing: memState.selectedAssetID))"
+        )
+
+        // 3e. Redo (Ctrl+Y) both steps and verify exact deterministic re-staging, then undo back to full 8-asset shoot.
+        memState.undoManager.redo()
+        try KestrelVerifyRunner.expect(
+            memState.group(forID: "g-k-2")?.kind == .single
+                && memState.group(forID: "g-k-2")?.assetIDs == ["k-b3"]
+                && memState.asset(forID: "k-b3")?.pickState == .picked
+                && memState.stagedPhotoDeletionCount == 4,
+            "First O(k) Delta Redo failed to re-apply Keep Only This"
+        )
+        memState.undoManager.redo()
+        try KestrelVerifyRunner.expect(
+            memState.groups.map(\.id) == ["g-k-2"]
+                && memState.assets.map(\.id) == ["k-b3"]
+                && memState.stagedPhotoDeletionCount == 7,
+            "Second O(k) Delta Redo failed to re-apply multi-delete"
+        )
+        memState.undoManager.undo()
+        memState.undoManager.undo()
+        try KestrelVerifyRunner.expect(
+            memState.assets.map(\.id) == kAllIDs && memState.groups.count == 3,
+            "Round-trip Undo after Redo failed to restore all 8 assets and 3 groups"
+        )
+
+        // 4. Verify switching .loupe -> .gallery releases activeFrame == nil, and .gallery -> .loupe reloads activeFrame != nil!
+        memState.workspaceMode = .loupe
+        memState.selectAsset(id: "k-b3", forceReload: true)
+        let loupeInitialDeadline = CFAbsoluteTimeGetCurrent() + 1.5
+        while CFAbsoluteTimeGetCurrent() < loupeInitialDeadline {
+            if memState.activeFrame != nil && memState.activeFrameAssetID == "k-b3" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try KestrelVerifyRunner.expect(
+            memState.activeFrame != nil && memState.activeFrameAssetID == "k-b3",
+            "Expected non-nil activeFrame in .loupe before switching to .gallery"
+        )
+
+        memState.workspaceMode = .gallery
+        try KestrelVerifyRunner.expect(
+            memState.activeFrame == nil
+                && memState.activeFrameAssetID == nil
+                && memState.activeFallbackImage == nil,
+            "Switching workspaceMode .loupe -> .gallery must immediately release activeFrame == nil"
+        )
+
+        memState.workspaceMode = .loupe
+        let loupeReloadDeadline = CFAbsoluteTimeGetCurrent() + 1.5
+        while CFAbsoluteTimeGetCurrent() < loupeReloadDeadline {
+            if memState.activeFrame != nil && memState.activeFrameAssetID == "k-b3" {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try KestrelVerifyRunner.expect(
+            memState.activeFrame != nil && memState.activeFrameAssetID == "k-b3",
+            "Switching workspaceMode .gallery -> .loupe failed to reload activeFrame != nil for selectedAssetID k-b3"
+        )
+
+        // 5. Verify combined 2-master cache limit & handleMemoryWatchdogPressure(.elevated) non-selected cache eviction.
+        let placeholderMaster = MockKestrelServices.makePlaceholderImage(width: 64, height: 64, gray: 140)
+        memState.selectGroup(kGroup2)
+        memState.focusStackResults["g-k-1"] = FocusStackResult(
+            groupID: "g-k-1",
+            fusedImage: placeholderMaster,
+            coverageMapImage: nil,
+            referencePreviewImage: nil,
+            fusedSliceCount: 2,
+            elapsedSeconds: 0.1
+        )
+        memState.focusStackResults["g-k-2"] = FocusStackResult(
+            groupID: "g-k-2",
+            fusedImage: placeholderMaster,
+            coverageMapImage: nil,
+            referencePreviewImage: nil,
+            fusedSliceCount: 5,
+            elapsedSeconds: 0.2
+        )
+        memState.panoramaResults["g-k-3"] = PanoramaResult(
+            groupID: "g-k-3",
+            stitchedImage: placeholderMaster,
+            resolvedProjection: .cylindrical,
+            pixelWidth: 64,
+            pixelHeight: 64,
+            elapsedSeconds: 0.15
+        )
+        try KestrelVerifyRunner.expect(
+            (memState.focusStackResults.count + memState.panoramaResults.count) <= 2
+                && memState.focusStackResults["g-k-2"] != nil,
+            "Combined merged-master cache cap (max 2) failed or evicted selected g-k-2 (focus=\(memState.focusStackResults.keys), pano=\(memState.panoramaResults.keys))"
+        )
+
+        for thumbIdx in 0..<140 {
+            memState.thumbnails["synthetic-thumb-\(thumbIdx)"] = placeholderMaster
+        }
+        await memState.handleMemoryWatchdogPressure(.elevated, footprintBytes: 1_800 * 1_048_576)
+        try KestrelVerifyRunner.expect(
+            memState.selectedGroupID == "g-k-2"
+                && memState.focusStackResults["g-k-2"] != nil
+                && memState.panoramaResults["g-k-3"] == nil
+                && memState.focusStackResults["g-k-1"] == nil
+                && memState.thumbnails.count <= 96,
+            "handleMemoryWatchdogPressure(.elevated) failed to preserve selected g-k-2 master or trim non-selected masters/thumbnails (focus=\(memState.focusStackResults.keys), pano=\(memState.panoramaResults.keys), thumbs=\(memState.thumbnails.count))"
+        )
+
+        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release) verified"
     }
 
     /// RGB & luminance summary computed over a centered image patch.

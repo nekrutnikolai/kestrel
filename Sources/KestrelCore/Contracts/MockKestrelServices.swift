@@ -285,13 +285,16 @@ public enum MockKestrelServices {
         ) async throws -> PanoramaResult {
             onProgress("Blending", 1.0)
             let img = makePlaceholderImage(width: 960, height: 320, gray: 150)
+            let diag = makePlaceholderImage(width: 960, height: 320, gray: 92)
             return PanoramaResult(
                 groupID: request.groupID,
                 stitchedImage: img,
                 resolvedProjection: request.projection == .auto ? .cylindrical : request.projection,
                 pixelWidth: 960,
                 pixelHeight: 320,
-                elapsedSeconds: 0.05
+                elapsedSeconds: 0.05,
+                alignmentMapImage: diag,
+                matchedFeatureCount: max(12, request.assets.count * 24)
             )
         }
     }

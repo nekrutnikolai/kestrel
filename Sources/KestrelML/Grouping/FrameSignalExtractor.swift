@@ -447,20 +447,25 @@ internal struct FrameSignalExtractor: Sendable {
         fallbackPrevBuffer: WorkingGrayscaleBuffer? = nil,
         fallbackCurrBuffer: WorkingGrayscaleBuffer? = nil
     ) -> CGVector? {
-        let refScaled = downscaledRGBImage(referenceImage, maxEdge: 384) ?? referenceImage
-        let tgtScaled = downscaledRGBImage(targetImage, maxEdge: 384) ?? targetImage
+        if let visionVector: CGVector = autoreleasepool(invoking: {
+            let refScaled = downscaledRGBImage(referenceImage, maxEdge: 384) ?? referenceImage
+            let tgtScaled = downscaledRGBImage(targetImage, maxEdge: 384) ?? targetImage
 
-        let request = VNTranslationalImageRegistrationRequest(targetedCGImage: tgtScaled, options: [:])
-        let handler = VNImageRequestHandler(cgImage: refScaled, options: [:])
-        if (try? handler.perform([request])) != nil,
-           let obs = request.results?.first as? VNImageTranslationAlignmentObservation {
-            let w = Double(max(1, refScaled.width))
-            let h = Double(max(1, refScaled.height))
-            let dx = Double(obs.alignmentTransform.tx) / w
-            let dy = Double(obs.alignmentTransform.ty) / h
-            if dx.isFinite, dy.isFinite {
-                return CGVector(dx: dx, dy: dy)
+            let request = VNTranslationalImageRegistrationRequest(targetedCGImage: tgtScaled, options: [:])
+            let handler = VNImageRequestHandler(cgImage: refScaled, options: [:])
+            if (try? handler.perform([request])) != nil,
+               let obs = request.results?.first as? VNImageTranslationAlignmentObservation {
+                let w = Double(max(1, refScaled.width))
+                let h = Double(max(1, refScaled.height))
+                let dx = Double(obs.alignmentTransform.tx) / w
+                let dy = Double(obs.alignmentTransform.ty) / h
+                if dx.isFinite, dy.isFinite {
+                    return CGVector(dx: dx, dy: dy)
+                }
             }
+            return nil
+        }) {
+            return visionVector
         }
 
         if let prevBuf = fallbackPrevBuffer, let currBuf = fallbackCurrBuffer {
@@ -793,56 +798,58 @@ internal struct FrameSignalExtractor: Sendable {
 
     /// Extracts normalized top-left foreground subject bounds via ANE segmentation when available.
     func extractSubjectBounds(from cgImage: CGImage) -> CGRect? {
-        let request = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-        guard (try? handler.perform([request])) != nil,
-              let obs = request.results?.first,
-              !obs.allInstances.isEmpty,
-              let maskBuffer = try? obs.generateMaskedImage(
-                  ofInstances: obs.allInstances,
-                  from: handler,
-                  croppedToInstancesExtent: false
-              ) else {
-            return nil
-        }
-
-        CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
-
-        let w = CVPixelBufferGetWidth(maskBuffer)
-        let h = CVPixelBufferGetHeight(maskBuffer)
-        let bpr = CVPixelBufferGetBytesPerRow(maskBuffer)
-        guard w >= 8, h >= 8,
-              let base = CVPixelBufferGetBaseAddress(maskBuffer)?.assumingMemoryBound(to: UInt8.self) else {
-            return nil
-        }
-
-        var minX = w
-        var minY = h
-        var maxX = -1
-        var maxY = -1
-        let step = max(1, min(w, h) / 128)
-        for y in stride(from: 0, to: h, by: step) {
-            let row = base + y * bpr
-            for x in stride(from: 0, to: w, by: step) where row[x * 4 + 3] > 32 {
-                if x < minX { minX = x }
-                if x > maxX { maxX = x }
-                if y < minY { minY = y }
-                if y > maxY { maxY = y }
+        autoreleasepool {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            guard (try? handler.perform([request])) != nil,
+                  let obs = request.results?.first,
+                  !obs.allInstances.isEmpty,
+                  let maskBuffer = try? obs.generateMaskedImage(
+                      ofInstances: obs.allInstances,
+                      from: handler,
+                      croppedToInstancesExtent: false
+                  ) else {
+                return nil
             }
+
+            CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
+
+            let w = CVPixelBufferGetWidth(maskBuffer)
+            let h = CVPixelBufferGetHeight(maskBuffer)
+            let bpr = CVPixelBufferGetBytesPerRow(maskBuffer)
+            guard w >= 8, h >= 8,
+                  let base = CVPixelBufferGetBaseAddress(maskBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+                return nil
+            }
+
+            var minX = w
+            var minY = h
+            var maxX = -1
+            var maxY = -1
+            let step = max(1, min(w, h) / 128)
+            for y in stride(from: 0, to: h, by: step) {
+                let row = base + y * bpr
+                for x in stride(from: 0, to: w, by: step) where row[x * 4 + 3] > 32 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+
+            guard maxX > minX, maxY > minY else { return nil }
+            let boxW = Double(maxX - minX) / Double(w)
+            let boxH = Double(maxY - minY) / Double(h)
+            guard boxW * boxH >= 0.015, boxW * boxH <= 0.95 else { return nil }
+
+            return CGRect(
+                x: Double(minX) / Double(w),
+                y: Double(minY) / Double(h),
+                width: boxW,
+                height: boxH
+            )
         }
-
-        guard maxX > minX, maxY > minY else { return nil }
-        let boxW = Double(maxX - minX) / Double(w)
-        let boxH = Double(maxY - minY) / Double(h)
-        guard boxW * boxH >= 0.015, boxW * boxH <= 0.95 else { return nil }
-
-        return CGRect(
-            x: Double(minX) / Double(w),
-            y: Double(minY) / Double(h),
-            width: boxW,
-            height: boxH
-        )
     }
 
     /// Evaluates exposure clipping health in `[0, 1]` inside the subject ROI (or center 70% fallback).
