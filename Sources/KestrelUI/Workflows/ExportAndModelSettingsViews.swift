@@ -567,6 +567,41 @@ public struct ExportPicksPopoverView: View {
     }
 }
 
+/// Reusable macOS Settings (`⌘,`) section configuring deletion confirmation and instant
+/// Apple Photos deletion staging per Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines).
+///
+/// Designed to embed directly inside `KestrelSettingsView`'s grouped `Form` without `@State` macros.
+public struct TriageDeletionSettingsSection: View {
+    @Bindable var state: KestrelAppState
+
+    /// Creates the Triage & Deletion settings section.
+    ///
+    /// Args:
+    ///   state: Shared `@MainActor` `KestrelAppState` coordinator.
+    public init(state: KestrelAppState) {
+        self.state = state
+    }
+
+    public var body: some View {
+        Section("Deletion & Trash") {
+            Toggle(
+                "Stage Apple Photos deletions into a single batch prompt",
+                isOn: $state.stageApplePhotosDeletions
+            )
+
+            Text("Deletions hide immediately from Kestrel (with ⌘Z / ⌃Z Undo) and batch into one macOS Apple Photos confirmation when you click Trash · Empty… (⇧⌘⌫) or quit.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Toggle(
+                "Confirm before moving local files to Trash",
+                isOn: $state.confirmLocalTrashWithDialog
+            )
+        }
+    }
+}
+
 /// Reusable macOS Settings section for managing offline BioCLIP 2.5 Core ML model packs
 /// and opt-in online species verification credentials (ADR-005).
 ///

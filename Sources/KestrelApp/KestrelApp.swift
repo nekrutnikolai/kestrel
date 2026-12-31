@@ -3,7 +3,9 @@ import KestrelCore
 import KestrelUI
 import SwiftUI
 
-/// Application delegate supporting folder and RAW file drag-and-drop onto Kestrel's macOS Dock icon.
+/// Application delegate supporting folder and RAW file drag-and-drop onto Kestrel's macOS Dock icon
+/// and quit confirmation for staged Apple Photos deletions per Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines).
 @MainActor
 final class KestrelAppDelegate: NSObject, NSApplicationDelegate {
     var appState: KestrelAppState?
@@ -14,6 +16,44 @@ final class KestrelAppDelegate: NSObject, NSApplicationDelegate {
         if FileManager.default.fileExists(atPath: first.path, isDirectory: &isDir) {
             let folder = isDir.boolValue ? first : first.deletingLastPathComponent()
             appState.openFolder(folder)
+        }
+    }
+
+    /// Prompts before quitting when staged Apple Photos deletions are pending, offering a single
+    /// macOS Photos confirmation commit, deferral to the next session, or cancel per Apple's Human
+    /// Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   sender: Terminating `NSApplication` instance.
+    ///
+    /// Returns:
+    ///   `.terminateNow` when no staged deletions remain or the user keeps them staged,
+    ///   `.terminateLater` while committing staged deletions asynchronously, or `.terminateCancel`.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let appState, appState.stagedPhotoDeletionCount > 0 else {
+            return .terminateNow
+        }
+
+        let count = appState.stagedPhotoDeletionCount
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Delete \(count) Staged \(count == 1 ? "Photo" : "Photos") Before Quitting?"
+        alert.informativeText = "You have \(count) staged Apple Photos \(count == 1 ? "deletion" : "deletions"). Commit them now in a single Apple Photos confirmation, or keep them staged for your next session."
+        alert.addButton(withTitle: "Delete from Photos & Quit")
+        alert.addButton(withTitle: "Keep Staged & Quit")
+        alert.addButton(withTitle: "Cancel")
+
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            Task { @MainActor in
+                _ = await appState.commitStagedPhotoDeletions()
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        case .alertSecondButtonReturn:
+            return .terminateNow
+        default:
+            return .terminateCancel
         }
     }
 }
@@ -206,11 +246,30 @@ struct KestrelApp: App {
                 Button("Delete All Rejected…") {
                     appState.deleteAllRejectedAssets(confirmLocalTrash: appState.confirmLocalTrashWithDialog)
                 }
-                .keyboardShortcut(.delete, modifiers: [.command, .shift])
+                .keyboardShortcut(.delete, modifiers: [.shift])
                 .disabled(
                     appState.rejectedAssetCount == 0
                         || appState.isAnyModalPopoverOpen
                         || appState.isSearchFieldFocused
+                )
+
+                Divider()
+
+                Button("Empty Staged Trash (\(appState.stagedPhotoDeletionCount))…") {
+                    appState.triggerCommitStagedPhotoDeletions()
+                }
+                .keyboardShortcut(.delete, modifiers: [.command, .shift])
+                .disabled(
+                    appState.stagedPhotoDeletionCount == 0
+                        || appState.isCommittingStagedDeletions
+                )
+
+                Button("Restore Staged Trash") {
+                    appState.restoreStagedPhotoDeletions()
+                }
+                .disabled(
+                    appState.stagedPhotoDeletionCount == 0
+                        || appState.isCommittingStagedDeletions
                 )
             }
         }

@@ -564,6 +564,86 @@ enum KestrelUIExperienceChecks {
         let pannedOffset = harness.state.panOffset
         harness.state.resetViewportTransform()
 
+        // 2b. Cursor-Anchored Off-Center Zoom Verification on Mounted 4:3 Focus Stack Master Canvas:
+        //     Select `focusGroup` (640x480, ensuring both X and Y axes exceed 1.0 NDC at zoom > 1.2x),
+        //     reset zoom/pan to 1.0 / (0, 0), and dispatch an Option-scroll zoom anchored in the
+        //     upper-right quadrant of `MergedCanvasTrackpadNSView`. Confirm zoom > 1.2x and negative
+        //     pan on both axes (panOffset.x < -0.02 && panOffset.y < -0.02), proving cursor-anchored zoom.
+        harness.state.selectGroup(focusGroup)
+        harness.state.zoomScale = 1.0
+        harness.state.panOffset = .zero
+        await harness.pumpLayout(milliseconds: 40)
+
+        let zoomHitView = try unwrap(
+            harness.hostingView.hitTest(canvasHitPoint),
+            "hitTest(\(canvasHitPoint)) returned nil over mounted Focus Stack merged canvas"
+        )
+        let localUpperRight = NSPoint(
+            x: zoomHitView.bounds.width * 0.82,
+            y: zoomHitView.bounds.height * 0.82
+        )
+        let upperRightInWindow = zoomHitView.convert(localUpperRight, to: nil)
+
+        guard let probeZeroCG = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: 0,
+            wheel2: 0,
+            wheel3: 0
+        ), let probeStepCG = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: 0,
+            wheel2: 0,
+            wheel3: 0
+        ), let cgCursorZoom = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: 80,
+            wheel2: 0,
+            wheel3: 0
+        ) else {
+            throw KestrelVerifyRunner.CheckFailure(
+                description: "Failed to construct CGEvent scroll events for cursor-anchored zoom verification"
+            )
+        }
+        probeZeroCG.location = CGPoint(x: 0, y: 0)
+        probeStepCG.location = CGPoint(x: 0, y: 100)
+        let probeZeroNS = try unwrap(NSEvent(cgEvent: probeZeroCG), "Failed to bridge probeZeroCG to NSEvent")
+        let probeStepNS = try unwrap(NSEvent(cgEvent: probeStepCG), "Failed to bridge probeStepCG to NSEvent")
+        let flipsY = probeStepNS.locationInWindow.y < probeZeroNS.locationInWindow.y
+        let targetCGY = flipsY
+            ? (probeZeroNS.locationInWindow.y - upperRightInWindow.y)
+            : upperRightInWindow.y
+
+        cgCursorZoom.flags = .maskAlternate
+        cgCursorZoom.location = CGPoint(x: upperRightInWindow.x, y: targetCGY)
+        let nsCursorZoom = try unwrap(
+            NSEvent(cgEvent: cgCursorZoom),
+            "Failed to construct Option-scroll NSEvent for cursor-anchored zoom test"
+        )
+        zoomHitView.scrollWheel(with: nsCursorZoom)
+        await harness.pumpLayout(milliseconds: 25)
+
+        let anchoredZoomScale = harness.state.zoomScale
+        let anchoredPanOffset = harness.state.panOffset
+        try KestrelVerifyRunner.expect(
+            anchoredZoomScale > 1.2
+                && anchoredPanOffset.x < -0.02
+                && anchoredPanOffset.y < -0.02,
+            String(
+                format: "Off-center upper-right cursor zoom failed to anchor on cursor (zoom=%.3f, pan=(%.3f, %.3f), hitView=%@)",
+                anchoredZoomScale,
+                anchoredPanOffset.x,
+                anchoredPanOffset.y,
+                String(describing: type(of: zoomHitView))
+            )
+        )
+        harness.state.resetViewportTransform()
+
         // 3. Select .burst group, open Inspector, and apply offline Wildlife Species ID across the entire burst!
         harness.state.selectGroup(burstGroup)
         harness.state.showInspector = true
@@ -722,9 +802,12 @@ enum KestrelUIExperienceChecks {
         )
 
         return String(
-            format: "BgQueue(FocusStack 3 slices + Pano 960x320) + CompletionJump + TrackpadPan(%.2f, %.2f) + Burst Species Undo/Redo + 36-slice stack(luma=%.2f, G-R=+%.2f, contrast=%.0f%%) verified",
+            format: "BgQueue(FocusStack 3 slices + Pano 960x320) + CompletionJump + TrackpadPan(%.2f, %.2f) + CursorZoom(%.2fx @ %.2f,%.2f) + Burst Species Undo/Redo + 36-slice stack(luma=%.2f, G-R=+%.2f, contrast=%.0f%%) verified",
             pannedOffset.x,
             pannedOffset.y,
+            anchoredZoomScale,
+            anchoredPanOffset.x,
+            anchoredPanOffset.y,
             fusedStats.meanLuma,
             fusedStats.meanG - fusedStats.meanR,
             contrastRatio * 100.0
@@ -1655,6 +1738,7 @@ enum KestrelUIExperienceChecks {
         services.exporter = PhotoKitLibraryExportService()
 
         let state = KestrelAppState(services: services)
+        defer { state.cancelAllBackgroundTasks() }
         await state.bootstrap()
 
         // 1. Verify Whole-Library Scope detection & 1-click `showWholeLibrary()` reset:
@@ -1747,6 +1831,130 @@ enum KestrelUIExperienceChecks {
             "Deleting 1 frame of a 2-shot burst must prune to .single and select surviving frame wb2"
         )
 
+        // Tear down `state`'s local NSEvent monitor before mounting `stagedHarness`'s window monitor.
+        state.cancelAllBackgroundTasks()
+
+        // 5b. Verify Instant Staged Apple Photos Deletion + Ctrl+Z (⌃Z) Undo / Ctrl+Y (⌃Y) Redo + Single-Batch Commit:
+        final class RecordingLibraryExportService: LibraryExportService, @unchecked Sendable {
+            let base: any LibraryExportService
+            private let lock = NSLock()
+            private var _deleteCallCount: Int = 0
+            private var _deletedAssetIDs: [String] = []
+
+            init(base: any LibraryExportService) {
+                self.base = base
+            }
+
+            var deleteCallCount: Int {
+                lock.withLock { _deleteCallCount }
+            }
+
+            var deletedAssetIDs: [String] {
+                lock.withLock { _deletedAssetIDs }
+            }
+
+            func export(
+                _ request: ExportRequest,
+                onProgress: @Sendable (Double) -> Void
+            ) async throws -> ExportResult {
+                try await base.export(request, onProgress: onProgress)
+            }
+
+            func setApplePhotosFavorite(localIdentifier: String, isFavorite: Bool) async throws {
+                try await base.setApplePhotosFavorite(localIdentifier: localIdentifier, isFavorite: isFavorite)
+            }
+
+            func deleteAssets(_ assets: [PhotoAsset]) async throws -> Int {
+                lock.withLock {
+                    _deleteCallCount += 1
+                    _deletedAssetIDs.append(contentsOf: assets.map(\.id))
+                }
+                return assets.count
+            }
+        }
+
+        let stagedCatalogURL = tempDir.appendingPathComponent("staged-trash.sqlite")
+        var stagedServices = MockKestrelServices.make()
+        let recordingExporter = RecordingLibraryExportService(base: stagedServices.exporter)
+        stagedServices.exporter = recordingExporter
+        stagedServices.catalogProvider = { try SidecarCatalog(databaseURL: stagedCatalogURL) }
+
+        let stagedHarness = try HostedWindowHarness(services: stagedServices)
+        defer { stagedHarness.teardown() }
+        await stagedHarness.bootstrapAndActivateKeyHandling()
+
+        let phAssets = [
+            PhotoAsset(id: "ph-s1", filename: "KESTREL_PH_01.ARW", origin: .photoLibrary(localIdentifier: "ph-s1")),
+            PhotoAsset(id: "ph-s2", filename: "KESTREL_PH_02.ARW", origin: .photoLibrary(localIdentifier: "ph-s2")),
+            PhotoAsset(id: "ph-s3", filename: "KESTREL_PH_03.ARW", origin: .photoLibrary(localIdentifier: "ph-s3")),
+            PhotoAsset(id: "ph-s4", filename: "KESTREL_PH_04.ARW", origin: .photoLibrary(localIdentifier: "ph-s4"))
+        ]
+        let phGroups = [
+            PhotoGroup(id: "grp-ph-1", kind: .burst, assetIDs: ["ph-s1", "ph-s3"]),
+            PhotoGroup(id: "grp-ph-2", kind: .burst, assetIDs: ["ph-s2", "ph-s4"])
+        ]
+        stagedHarness.state.stageApplePhotosDeletions = true
+        stagedHarness.state.assets = phAssets
+        stagedHarness.state.groups = phGroups
+        stagedHarness.state.workspaceMode = .loupe
+        stagedHarness.state.selectGroup(phGroups[0])
+        _ = stagedHarness.window.makeFirstResponder(stagedHarness.hostingView)
+        await stagedHarness.pumpLayout(milliseconds: 25)
+
+        // Stage-delete ph-s1 and ph-s2 across two separate culling actions (distinct Undo groups):
+        let stagedFirst = await stagedHarness.state.deleteAssets(ids: ["ph-s1"], confirmLocalTrash: false)
+        if stagedHarness.state.undoManager.groupingLevel > 0 {
+            stagedHarness.state.undoManager.endUndoGrouping()
+        }
+        await stagedHarness.pumpLayout(milliseconds: 20)
+        let stagedSecond = await stagedHarness.state.deleteAssets(ids: ["ph-s2"], confirmLocalTrash: false)
+        if stagedHarness.state.undoManager.groupingLevel > 0 {
+            stagedHarness.state.undoManager.endUndoGrouping()
+        }
+        await stagedHarness.pumpLayout(milliseconds: 25)
+
+        try KestrelVerifyRunner.expect(
+            stagedFirst == 1
+                && stagedSecond == 1
+                && recordingExporter.deleteCallCount == 0
+                && stagedHarness.state.stagedPhotoDeletionCount == 2
+                && stagedHarness.state.assets.count == 2
+                && Set(stagedHarness.state.assets.map(\.id)) == Set(["ph-s3", "ph-s4"]),
+            "Expected 2 staged Apple Photos deletions with 0 PhotoKit exporter calls (calls=\(recordingExporter.deleteCallCount), staged=\(stagedHarness.state.stagedPhotoDeletionCount), remaining=\(stagedHarness.state.assets.map(\.id)))"
+        )
+
+        // Dispatch synthetic Ctrl+Z (⌃Z, keyCode 6, .control) -> undoes the last staged delete (ph-s2):
+        await stagedHarness.sendKey(characters: "z", keyCode: 6, modifiers: [.control])
+        await stagedHarness.pumpLayout(milliseconds: 25)
+        try KestrelVerifyRunner.expect(
+            stagedHarness.state.stagedPhotoDeletionCount == 1
+                && stagedHarness.state.assets.count == 3
+                && stagedHarness.state.asset(forID: "ph-s2") != nil,
+            "Ctrl+Z (⌃Z) failed to undo last staged Apple Photos deletion (staged=\(stagedHarness.state.stagedPhotoDeletionCount), assets=\(stagedHarness.state.assets.map(\.id)))"
+        )
+
+        // Dispatch synthetic Ctrl+Y (⌃Y, keyCode 16, .control) -> redoes the staged delete (ph-s2):
+        await stagedHarness.sendKey(characters: "y", keyCode: 16, modifiers: [.control])
+        await stagedHarness.pumpLayout(milliseconds: 25)
+        try KestrelVerifyRunner.expect(
+            stagedHarness.state.stagedPhotoDeletionCount == 2
+                && stagedHarness.state.assets.count == 2
+                && stagedHarness.state.asset(forID: "ph-s2") == nil,
+            "Ctrl+Y (⌃Y) failed to redo staged Apple Photos deletion (staged=\(stagedHarness.state.stagedPhotoDeletionCount), assets=\(stagedHarness.state.assets.map(\.id)))"
+        )
+
+        // Commit all staged deletions in a single PhotoKit batch call:
+        let committedCount = await stagedHarness.state.commitStagedPhotoDeletions()
+        await stagedHarness.pumpLayout(milliseconds: 25)
+        try KestrelVerifyRunner.expect(
+            committedCount == 2
+                && recordingExporter.deleteCallCount == 1
+                && Set(recordingExporter.deletedAssetIDs) == Set(["ph-s1", "ph-s2"])
+                && stagedHarness.state.stagedPhotoDeletionCount == 0
+                && stagedHarness.state.stagedPhotoDeletions.isEmpty,
+            "Expected 1 single PhotoKit batch commit for 2 staged photos (committed=\(committedCount), calls=\(recordingExporter.deleteCallCount), ids=\(recordingExporter.deletedAssetIDs), remainingStaged=\(stagedHarness.state.stagedPhotoDeletionCount))"
+        )
+
         // 6. Verify real 4-part BioCLIP 2.5 Neural Engine + 36,059-species pack zero-copy link & inference when outside sandbox:
         let realPackURL = URL(fileURLWithPath: "/Users/nekrutnikolai/git/kestrel/dist/model-pack", isDirectory: true)
         var aneSummary = "pack=skipped-in-sandbox"
@@ -1787,7 +1995,7 @@ enum KestrelUIExperienceChecks {
             }
         }
 
-        return "All-Photos reset, Fav undo/redo, Trash delete, Falconidae auto-ID, \(aneSummary)"
+        return "All-Photos reset, Fav undo/redo, Trash + Staged Photos batch delete (⌃Z/⌃Y), Falconidae auto-ID, \(aneSummary)"
     }
 
     // MARK: - Check 20: Decluttered Sidebar, Toolbar Scan Ring/ETA/Stop, ⌘F Biological Search & Burst-by-Default Classifier

@@ -570,13 +570,14 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         maxPixelSize: Int,
         allowNetworkAccess: Bool
     ) async throws -> RenderedFrame {
-        if let hit = cachedFrame(for: asset, minimumTier: .fastScrub) {
+        let targetMax = max(256, maxPixelSize)
+        if let hit = cachedFrame(for: asset, minimumTier: .fastScrub),
+           cachedScrubFrameSatisfies(hit, targetMax: targetMax, asset: asset) {
             return hit
         }
 
         try Task.checkCancellation()
-        let targetMax = max(256, maxPixelSize)
-        let scrubKey = "\(asset.id)#scrub"
+        let scrubKey = targetMax >= 2560 ? "\(asset.id)#scrub-hi" : "\(asset.id)#scrub"
 
         let (task, joinedLocalOnlyTask): (Task<RenderedFrame, Error>, Bool) = inFlightScrubTasks.withLock { tasks in
             if let existing = tasks[scrubKey], !existing.isCancelled {
@@ -656,12 +657,40 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
     }
 
+    private func cachedScrubFrameSatisfies(_ hit: RenderedFrame, targetMax: Int, asset: PhotoAsset) -> Bool {
+        if hit.tier >= .working4K {
+            return true
+        }
+        guard targetMax >= 2560 else {
+            return true
+        }
+        let hitMaxDim = max(hit.pixelWidth, hit.pixelHeight)
+        if hitMaxDim >= 2560 {
+            return true
+        }
+        let nativeMax = max(asset.metadata.pixelWidth ?? 0, asset.metadata.pixelHeight ?? 0)
+        if nativeMax > 0 && hitMaxDim >= nativeMax {
+            return true
+        }
+        return false
+    }
+
+    private func insertScrubTextureIfUpgrading(_ tex: SendableTexture, for assetID: String) {
+        let key = "\(assetID)#scrub"
+        if let existing = textureCache.texture(for: key),
+           max(existing.width, existing.height) > max(tex.width, tex.height) {
+            return
+        }
+        textureCache.insert(tex, for: key)
+    }
+
     private func performScrubPreviewDecode(
         for asset: PhotoAsset,
         targetMax: Int,
         allowNetworkAccess: Bool
     ) async throws -> RenderedFrame {
-        if let hit = cachedFrame(for: asset, minimumTier: .fastScrub) {
+        if let hit = cachedFrame(for: asset, minimumTier: .fastScrub),
+           cachedScrubFrameSatisfies(hit, targetMax: targetMax, asset: asset) {
             return hit
         }
         try Task.checkCancellation()
@@ -674,7 +703,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                     maxPixelSize: targetMax,
                     metalContext: metalContext
                 )
-                textureCache.insert(tex, for: "\(asset.id)#scrub")
+                insertScrubTextureIfUpgrading(tex, for: asset.id)
                 return RenderedFrame(
                     backendObject: tex.texture,
                     pixelWidth: tex.width,
@@ -694,6 +723,71 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
             )
 
         case let .photoLibrary(localID):
+            if targetMax >= 2560 {
+                // High-resolution zoom intermediate bridge: clone the local unedited file via APFS
+                // copy-on-write and extract the camera's embedded JPEG (~18–30 ms at 3072 px) on
+                // Apple Silicon hardware JPEG silicon before falling back to high-quality PhotoKit delivery.
+                if let metalContext,
+                   let tempURL = await photosService.cloneLocalOriginalFileIfAvailable(localIdentifier: localID) {
+                    defer { try? FileManager.default.removeItem(at: tempURL) }
+                    try Task.checkCancellation()
+                    do {
+                        let tex = try await rawDecoder.decodeFastScrubTexture(
+                            from: tempURL,
+                            maxPixelSize: targetMax,
+                            metalContext: metalContext
+                        )
+                        insertScrubTextureIfUpgrading(tex, for: asset.id)
+                        return RenderedFrame(
+                            backendObject: tex.texture,
+                            pixelWidth: tex.width,
+                            pixelHeight: tex.height,
+                            isFullSensor: false,
+                            tier: .fastScrub
+                        )
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        // Fall through to PhotoKit high-quality delivery when local embedded preview fails.
+                    }
+                }
+
+                try Task.checkCancellation()
+                let cgImage = try await photosService.loadThumbnail(
+                    localIdentifier: localID,
+                    targetSize: CGSize(width: targetMax, height: targetMax),
+                    fastFormat: false,
+                    allowNetworkAccess: allowNetworkAccess
+                )
+                try Task.checkCancellation()
+                if let metalContext {
+                    let tex: SendableTexture
+                    if let zeroCopy = try? await Task.detached(priority: .userInitiated, operation: { [rawDecoder] in
+                        try rawDecoder.uploadFastPreview(cgImage: cgImage, metalContext: metalContext)
+                    }).value {
+                        tex = zeroCopy
+                    } else {
+                        tex = try await rawDecoder.upload(cgImage: cgImage, metalContext: metalContext)
+                    }
+                    insertScrubTextureIfUpgrading(tex, for: asset.id)
+                    return RenderedFrame(
+                        backendObject: tex.texture,
+                        pixelWidth: tex.width,
+                        pixelHeight: tex.height,
+                        isFullSensor: false,
+                        tier: .fastScrub
+                    )
+                }
+                return RenderedFrame(
+                    backendObject: cgImage,
+                    previewCGImage: cgImage,
+                    pixelWidth: cgImage.width,
+                    pixelHeight: cgImage.height,
+                    isFullSensor: false,
+                    tier: .fastScrub
+                )
+            }
+
             // Use `fastFormat: true` with `min(targetMax, 1600)` so `PhotosLibraryService.loadThumbnail`
             // delivers sub-8 ms `.opportunistic` (`>= 768 px` degraded or `1600 px` preheated hit) frames.
             let photoTarget = min(targetMax, 1600)
@@ -713,7 +807,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                 } else {
                     tex = try await rawDecoder.upload(cgImage: cgImage, metalContext: metalContext)
                 }
-                textureCache.insert(tex, for: "\(asset.id)#scrub")
+                insertScrubTextureIfUpgrading(tex, for: asset.id)
                 return RenderedFrame(
                     backendObject: tex.texture,
                     pixelWidth: tex.width,
@@ -926,13 +1020,13 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
     }
 
     /// Pre-populates `TextureCache` with directional `±3` (`<= 6`) `#scrub` neighbor textures and
-    /// optional `#4k` promotion for the immediate leading neighbor while cancelling stale tasks.
+    /// optional `#4k` promotion for up to the first 2 immediate neighbors while cancelling stale tasks.
     ///
     /// Args:
     ///   center: Currently displayed `PhotoAsset`.
     ///   orderedNeighbors: Directionally ordered neighbor assets (up to `6` retained).
     ///   scrubPixelSize: Longest-edge pixel cap for `#scrub` textures.
-    ///   promoteAdjacentTo4K: When `true`, also warms `orderedNeighbors[0]` at `.working4K` in `.utility` priority.
+    ///   promoteAdjacentTo4K: When `true`, also warms up to `orderedNeighbors.prefix(2)` at `.working4K` in `.utility` priority.
     func prefetchNeighbors(
         center: PhotoAsset,
         orderedNeighbors: [PhotoAsset],
@@ -982,18 +1076,20 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                 }
             }
 
-            if promoteAdjacentTo4K, let adjacent = windowNeighbors.first {
-                if cachedFrame(for: adjacent, minimumTier: .working4K) == nil {
-                    let workKey = "\(adjacent.id)#4k"
-                    if tasks[workKey] == nil {
-                        tasks[workKey] = Task.detached(priority: .utility) { [weak self] in
-                            guard let self, !Task.isCancelled else { return }
-                            _ = try? await self.decodeFrame(
-                                for: adjacent,
-                                fullSensor: false,
-                                onDownloadProgress: nil
-                            )
-                            self.finishPrefetchTask(forKey: workKey)
+            if promoteAdjacentTo4K {
+                for adjacent in windowNeighbors.prefix(2) {
+                    if cachedFrame(for: adjacent, minimumTier: .working4K) == nil {
+                        let workKey = "\(adjacent.id)#4k"
+                        if tasks[workKey] == nil {
+                            tasks[workKey] = Task.detached(priority: .utility) { [weak self] in
+                                guard let self, !Task.isCancelled else { return }
+                                _ = try? await self.decodeFrame(
+                                    for: adjacent,
+                                    fullSensor: false,
+                                    onDownloadProgress: nil
+                                )
+                                self.finishPrefetchTask(forKey: workKey)
+                            }
                         }
                     }
                 }

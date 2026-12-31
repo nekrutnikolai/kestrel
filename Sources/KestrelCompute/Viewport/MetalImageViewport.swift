@@ -138,21 +138,54 @@ public struct MetalImageViewport: NSViewRepresentable {
             }
         }
 
-        /// Handles trackpad pinch-to-zoom magnification gestures on the Loupe canvas.
+        /// Converts an AppKit event's window location into clamped normalized device coordinates
+        /// (`[-1, 1]²`, `+X` right, `+Y` up) for cursor-anchored zoom gestures.
         ///
-        /// Resigns active text-field focus before applying exponential zoom per Apple's Human
-        /// Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
-        /// so keyboard navigation responds immediately after trackpad interaction.
+        /// Follows Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines) so pinch, modifier-scroll,
+        /// and double-click `1:1` magnification keep the image pixel under the pointer stationary.
+        ///
+        /// Args:
+        ///   event: AppKit input event (`magnify`, `scrollWheel`, or `mouseDown`).
+        ///
+        /// Returns:
+        ///   Clamped pointer position in `[-1, 1]²` NDC, or `.zero` when view bounds are degenerate.
+        ///
+        /// Note:
+        ///   AppKit's `MTKView` uses non-flipped coordinates (`isFlipped == false`), so `local.y`
+        ///   increases bottom-to-top, matching Metal's clip-space `+Y` axis directly.
+        public func cursorNDC(for event: NSEvent) -> SIMD2<Float> {
+            guard bounds.width >= 1.0, bounds.height >= 1.0 else { return .zero }
+            let local = convert(event.locationInWindow, from: nil)
+            let rawNDC = SIMD2<Float>(
+                (Float(local.x - bounds.origin.x) / max(Float(bounds.width), 1.0)) * 2.0 - 1.0,
+                (Float(local.y - bounds.origin.y) / max(Float(bounds.height), 1.0)) * 2.0 - 1.0
+            )
+            return simd_clamp(rawNDC, SIMD2<Float>(repeating: -1.0), SIMD2<Float>(repeating: 1.0))
+        }
+
+        /// Handles trackpad pinch-to-zoom magnification gestures on the Loupe canvas, anchoring
+        /// magnification on the live pointer position.
+        ///
+        /// Resigns active text-field focus before applying cursor-anchored exponential zoom per
+        /// Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines) so keyboard navigation
+        /// responds immediately after trackpad interaction.
         ///
         /// Args:
         ///   event: AppKit magnification gesture event delivered to the Metal viewport.
         public override func magnify(with event: NSEvent) {
             resignTextFieldFocusIfNeeded()
-            coordinator?.applyExponentialZoom(exponentDelta: Float(event.magnification), in: self)
+            coordinator?.applyExponentialZoom(
+                exponentDelta: Float(event.magnification),
+                anchorNDC: cursorNDC(for: event),
+                in: self
+            )
         }
 
         /// Handles 120 Hz two-finger trackpad panning (including inertial momentum phases),
-        /// discrete scroll-wheel panning, and modifier-scroll exponential zoom (`⌥`/`⌘` + scroll).
+        /// discrete scroll-wheel panning, and modifier-scroll cursor-anchored exponential zoom
+        /// (`⌥`/`⌘` + scroll).
         ///
         /// Preserves exact `1:1` point tracking for precision trackpads
         /// (`hasPreciseScrollingDeltas == true`) and scales line-based external mouse wheels by
@@ -171,7 +204,11 @@ public struct MetalImageViewport: NSViewRepresentable {
                 if (coordinator?.parent.zoomScale ?? 1.0) > 1.005 || abs(step) > 0.0001 {
                     resignTextFieldFocusIfNeeded()
                 }
-                coordinator?.applyExponentialZoom(exponentDelta: step, in: self)
+                coordinator?.applyExponentialZoom(
+                    exponentDelta: step,
+                    anchorNDC: cursorNDC(for: event),
+                    in: self
+                )
             } else {
                 let scale: Float = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
                 let deltaPointsX = Float(event.scrollingDeltaX) * scale
@@ -191,7 +228,8 @@ public struct MetalImageViewport: NSViewRepresentable {
             }
         }
 
-        /// Handles primary mouse-down events for double-click 1:1 loupe toggling and drag panning.
+        /// Handles primary mouse-down events for cursor-anchored double-click 1:1 loupe toggling
+        /// and drag panning.
         ///
         /// Resigns active text-field focus (`NSText` / `NSTextView`, such as `NSSearchField`'s field
         /// editor after `⌘F` search) before processing canvas gestures per Apple's Human Interface
@@ -203,7 +241,7 @@ public struct MetalImageViewport: NSViewRepresentable {
         public override func mouseDown(with event: NSEvent) {
             resignTextFieldFocusIfNeeded()
             if event.clickCount == 2 {
-                coordinator?.handleDoubleClick()
+                coordinator?.handleDoubleClick(anchorNDC: cursorNDC(for: event), in: self)
                 lastDragPoint = nil
             } else {
                 lastDragPoint = convert(event.locationInWindow, from: nil)
@@ -267,8 +305,9 @@ public struct MetalImageViewport: NSViewRepresentable {
             )
         }
 
-        /// Applies an exponential magnification delta, clamps pan offsets, and triggers an
-        /// immediate ProMotion 120 Hz Metal redraw on the current event tick.
+        /// Applies a cursor-anchored exponential magnification delta, clamps pan offsets, warms
+        /// full-sensor RAW demosaicing early, and triggers an immediate ProMotion 120 Hz Metal
+        /// redraw on the current event tick.
         ///
         /// Designed per Apple's Human Interface Guidelines
         /// (https://developer.apple.com/design/human-interface-guidelines) for responsive,
@@ -276,19 +315,33 @@ public struct MetalImageViewport: NSViewRepresentable {
         ///
         /// Args:
         ///   exponentDelta: Signed exponential zoom step clamped to `[-1.2, 1.2]`.
+        ///   anchorNDC: Pointer position in clamped `[-1, 1]²` NDC (`+X` right, `+Y` up) kept
+        ///     stationary during magnification.
         ///   view: Target `MTKView` whose drawable receives an immediate `needsDisplay` schedule.
-        func applyExponentialZoom(exponentDelta: Float, in view: MTKView) {
-            // Exponential zoom `zoom * exp(delta)` prevents negative inversion on fast scroll flicks.
+        ///
+        /// Note:
+        ///   Triggers `onHighZoomRequested` once `nextZoom >= 1.12` so full-sensor `1:1` RAW
+        ///   promotion begins as soon as the user starts pinching in.
+        func applyExponentialZoom(
+            exponentDelta: Float,
+            anchorNDC: SIMD2<Float> = .zero,
+            in view: MTKView
+        ) {
+            // Exponential zoom `oldZoom * exp(delta)` prevents negative inversion on fast flicks.
+            let oldZoom = max(parent.zoomScale, 1.0)
+            let oldPan = parent.panOffset
             let clampedDelta = max(-1.2, min(1.2, exponentDelta))
-            let nextZoom = max(1.0, min(16.0, parent.zoomScale * exp(clampedDelta)))
+            let nextZoom = max(1.0, min(16.0, oldZoom * exp(clampedDelta)))
             let fitScale = computeFitScale(in: view)
+            let ratio = nextZoom / oldZoom
+            let rawPan = anchorNDC - (anchorNDC - oldPan) * ratio
             parent.zoomScale = nextZoom
             parent.panOffset = (nextZoom <= 1.005)
                 ? .zero
-                : clampPan(parent.panOffset, zoom: nextZoom, fitScale: fitScale)
+                : clampPan(rawPan, zoom: nextZoom, fitScale: fitScale)
             view.needsDisplay = true
 
-            if nextZoom >= 1.8 {
+            if nextZoom >= 1.12 {
                 parent.onHighZoomRequested()
             }
         }
@@ -319,8 +372,34 @@ public struct MetalImageViewport: NSViewRepresentable {
             view.needsDisplay = true
         }
 
-        func handleDoubleClick() {
+        /// Toggles between Fit and true `1:1` (`100%`) magnification, anchoring `panOffset` onto
+        /// `anchorNDC` when zooming in so the clicked image pixel remains under the cursor.
+        ///
+        /// Follows Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines) for direct-manipulation
+        /// loupe inspection on macOS photo canvases.
+        ///
+        /// Args:
+        ///   anchorNDC: Pointer position in clamped `[-1, 1]²` NDC (`+X` right, `+Y` up).
+        ///   view: Target `MTKView` whose drawable receives an immediate `needsDisplay` schedule.
+        ///
+        /// Note:
+        ///   When toggling back to Fit from a zoomed state, `parent.onDoubleClick()` resets
+        ///   `panOffset` to `.zero` without re-applying an anchor offset.
+        func handleDoubleClick(anchorNDC: SIMD2<Float> = .zero, in view: MTKView) {
+            let oldZoom = max(parent.zoomScale, 1.0)
+            let oldPan = parent.panOffset
             parent.onDoubleClick()
+            if oldZoom <= 1.05 && parent.zoomScale > 1.05 {
+                let ratio = parent.zoomScale / oldZoom
+                let anchored = anchorNDC - (anchorNDC - oldPan) * ratio
+                parent.panOffset = clampPan(
+                    anchored,
+                    zoom: parent.zoomScale,
+                    fitScale: computeFitScale(in: view)
+                )
+            }
+            view.needsDisplay = true
         }
 
         /// Updates tracked drawable dimensions and schedules a redraw when window backing scale or size changes.

@@ -336,12 +336,25 @@ public final class KestrelAppState {
             refreshModalPopoverState()
         }
     }
+    /// Persisted Apple Photos deletions staged for single-batch confirmation in Recently Deleted.
+    public var stagedPhotoDeletions: [StagedPhotoDeletionRecord] = []
+    /// Total count of Apple Photos currently staged for single-batch deletion.
+    public var stagedPhotoDeletionCount: Int { stagedPhotoDeletions.count }
+    /// Whether a single-batch commit of staged Apple Photos deletions is currently in flight.
+    public var isCommittingStagedDeletions: Bool = false
+    /// Whether the Staged Trash review and single-batch commit popover is currently presented.
+    public var showStagedTrashPopover: Bool = false {
+        didSet {
+            refreshModalPopoverState()
+        }
+    }
     public var isAnyModalPopoverOpen: Bool = false
 
     func refreshModalPopoverState() {
         isAnyModalPopoverOpen = showExportPopover
             || showWildlifeProgressPopover
             || showBackgroundMergesPopover
+            || showStagedTrashPopover
             || InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented
     }
 
@@ -380,6 +393,7 @@ public final class KestrelAppState {
         static let preferredOnlineVerifier = "kestrel.settings.preferredOnlineVerifier"
         static let includeCoarseLocationOnline = "kestrel.settings.includeCoarseLocationOnline"
         static let autoIdentifyWildlifeOnOpen = "kestrel.settings.autoIdentifyWildlifeOnOpen"
+        static let stageApplePhotosDeletions = "kestrel.settings.stageApplePhotosDeletions"
     }
 
     public var preferredExportFormat: ExportMasterFormat = .heif10Bit {
@@ -410,6 +424,13 @@ public final class KestrelAppState {
     public var autoIdentifyWildlifeOnOpen: Bool = false {
         didSet {
             UserDefaults.standard.set(autoIdentifyWildlifeOnOpen, forKey: PreferenceKey.autoIdentifyWildlifeOnOpen)
+        }
+    }
+    /// When `true`, deleting Apple Photos assets stages them instantly with zero macOS popups and full
+    /// `⌘Z`/`⌃Z` Undo/Redo until the user commits the whole batch in one confirmation dialog.
+    public var stageApplePhotosDeletions: Bool = true {
+        didSet {
+            UserDefaults.standard.set(stageApplePhotosDeletions, forKey: PreferenceKey.stageApplePhotosDeletions)
         }
     }
 
@@ -462,7 +483,13 @@ public final class KestrelAppState {
     private var subjectBoxDetectionTask: Task<Void, Never>?
     private var activeSubjectBoxTaskID: UUID?
     @ObservationIgnored private var refinedSubjectBoxAssetIDs: Set<String> = []
+    @ObservationIgnored private var stagedAssetSnapshotsByID: [String: PhotoAsset] = [:]
+    @ObservationIgnored private var stagedAssetSourceAlbumIDByID: [String: String] = [:]
+    @ObservationIgnored private var hasLoadedPersistedStagedDeletions: Bool = false
     private var decodeTask: Task<Void, Never>?
+    private var decodeTaskAssetID: String?
+    private var fullSensorUpgradeTask: Task<Void, Never>?
+    private var fullSensorUpgradeAssetID: String?
     private var hudDismissTask: Task<Void, Never>?
     private var mergeBannerDismissTask: Task<Void, Never>?
     private var keyMonitor: Any?
@@ -710,6 +737,24 @@ public final class KestrelAppState {
         if defaults.object(forKey: PreferenceKey.autoIdentifyWildlifeOnOpen) != nil {
             self.autoIdentifyWildlifeOnOpen = defaults.bool(forKey: PreferenceKey.autoIdentifyWildlifeOnOpen)
         }
+        if defaults.object(forKey: PreferenceKey.stageApplePhotosDeletions) != nil {
+            self.stageApplePhotosDeletions = defaults.bool(forKey: PreferenceKey.stageApplePhotosDeletions)
+        }
+    }
+
+    private func mergePersistedStagedDeletions(_ persisted: [StagedPhotoDeletionRecord]) {
+        guard !hasLoadedPersistedStagedDeletions else { return }
+        hasLoadedPersistedStagedDeletions = true
+        guard !persisted.isEmpty else { return }
+        if stagedPhotoDeletions.isEmpty {
+            stagedPhotoDeletions = persisted
+        } else {
+            let existingIDs = Set(stagedPhotoDeletions.map(\.assetID))
+            let missing = persisted.filter { !existingIDs.contains($0.assetID) }
+            if !missing.isEmpty {
+                stagedPhotoDeletions.append(contentsOf: missing)
+            }
+        }
     }
 
     /// Returns the shared `SidecarCatalog` instance, opening and caching it if needed.
@@ -725,6 +770,8 @@ public final class KestrelAppState {
         }
         let opened = try await services.catalogProvider()
         self.catalog = opened
+        let persistedStaged = await opened.loadStagedPhotoDeletions()
+        mergePersistedStagedDeletions(persistedStaged)
         return opened
     }
 
@@ -749,6 +796,8 @@ public final class KestrelAppState {
         do {
             let opened = try await services.catalogProvider()
             self.catalog = opened
+            let persistedStaged = await opened.loadStagedPhotoDeletions()
+            mergePersistedStagedDeletions(persistedStaged)
             if let count = try? await opened.classificationFeedbackCount() {
                 self.savedFeedbackCount = count
             }
@@ -794,6 +843,7 @@ public final class KestrelAppState {
     private func handleKeyDownEvent(_ event: NSEvent) -> Bool {
         if showExportPopover
             || showWildlifeProgressPopover
+            || showStagedTrashPopover
             || isAnyModalPopoverOpen
             || isSearchFieldFocused
             || InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented {
@@ -813,6 +863,39 @@ public final class KestrelAppState {
                responder is NSText || responder is NSTextView {
                 return false
             }
+        }
+
+        let shortcutMods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let lowerChar = event.charactersIgnoringModifiers?.lowercased()
+        let isZKey = lowerChar == "z" || lowerChar == "\u{1a}" || (shortcutMods.contains(.control) && event.keyCode == 6)
+        let isYKey = lowerChar == "y" || lowerChar == "\u{19}" || (shortcutMods == [.control] && event.keyCode == 16)
+
+        // Ctrl+Z (`⌃Z`) and Command+Z (`⌘Z`) Undo (including VNC/SSH control-char `\u{1A}` and empty staged album).
+        if (shortcutMods == [.control] || shortcutMods == [.command]) && isZKey {
+            if undoManager.canUndo {
+                undoManager.undo()
+                return true
+            }
+            return false
+        }
+
+        // Ctrl+Shift+Z (`⇧⌃Z`), Ctrl+Y (`⌃Y`), and Command+Shift+Z (`⇧⌘Z`) Redo.
+        if ((shortcutMods == [.control, .shift] || shortcutMods == [.command, .shift]) && isZKey)
+            || (shortcutMods == [.control] && isYKey) {
+            if undoManager.canRedo {
+                undoManager.redo()
+                return true
+            }
+            return false
+        }
+
+        // Shift+Command+Delete (`⇧⌘⌫` / `⇧⌘⌦`) stages any remaining rejected photos and commits all
+        // staged Apple Photos deletions in a single macOS confirmation prompt.
+        if (event.keyCode == 51 || event.keyCode == 117),
+           shortcutMods == [.command, .shift],
+           !stagedPhotoDeletions.isEmpty {
+            commitRejectedAndStagedPhotoDeletions(confirmLocalTrash: confirmLocalTrashWithDialog)
+            return true
         }
 
         guard !assets.isEmpty else { return false }
@@ -2080,6 +2163,11 @@ public final class KestrelAppState {
         }
 
         selectedAssetID = id
+        if fullSensorUpgradeAssetID != id {
+            fullSensorUpgradeTask?.cancel()
+            fullSensorUpgradeTask = nil
+            fullSensorUpgradeAssetID = nil
+        }
         if workspaceMode == .loupe {
             releaseTextFocusForCanvasNavigation()
         }
@@ -2121,6 +2209,11 @@ public final class KestrelAppState {
         // Gallery Guard: do not run heavy 4K RAW decode or on-demand burst scoring while browsing the Grid.
         guard workspaceMode != .gallery else {
             decodeTask?.cancel()
+            decodeTask = nil
+            decodeTaskAssetID = nil
+            fullSensorUpgradeTask?.cancel()
+            fullSensorUpgradeTask = nil
+            fullSensorUpgradeAssetID = nil
             return
         }
 
@@ -2379,47 +2472,35 @@ public final class KestrelAppState {
         setFavorite(!asset.isFavorite, forAssetID: id)
     }
 
-    /// Safely deletes the given asset IDs (moving local files to macOS Trash and Apple Photos assets
-    /// to Recently Deleted) and prunes in-memory groups, caches, and `SidecarCatalog` rows.
-    ///
-    /// Args:
-    ///   ids: Target `PhotoAsset.id` identifiers to delete.
-    ///   confirmLocalTrash: When `true`, presents a native macOS `NSAlert` confirmation before trashing local files.
-    ///
-    /// Returns:
-    ///   Number of assets deleted (`0` if cancelled or empty).
-    ///
-    /// Note:
-    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
-    ///   for reversible destructive operations using Finder Trash and Apple Photos Recently Deleted.
-    @discardableResult
-    public func deleteAssets(ids: [String], confirmLocalTrash: Bool = true) async -> Int {
-        var seen = Set<String>()
-        let uniqueIDs = ids.filter { seen.insert($0).inserted }
-        let targets = uniqueIDs.compactMap { asset(forID: $0) }
-        guard !targets.isEmpty else { return 0 }
+    private struct StagedDeletionSnapshot {
+        let assets: [PhotoAsset]
+        let groups: [PhotoGroup]
+        let selectedGroupID: String?
+        let selectedAssetID: String?
+        let selectedGroupIDs: Set<String>
+        let selectedAssetIDs: Set<String>
+        let groupSelectionAnchorID: String?
+        let assetSelectionAnchorID: String?
+        let isCompareModeActive: Bool
+        let compareCandidateAssetID: String?
+    }
 
-        let localCount = targets.reduce(into: 0) { if $1.fileURL != nil { $0 += 1 } }
-        let photosCount = targets.count - localCount
+    private func captureStagedDeletionSnapshot() -> StagedDeletionSnapshot {
+        StagedDeletionSnapshot(
+            assets: assets,
+            groups: groups,
+            selectedGroupID: selectedGroupID,
+            selectedAssetID: selectedAssetID,
+            selectedGroupIDs: selectedGroupIDs,
+            selectedAssetIDs: selectedAssetIDs,
+            groupSelectionAnchorID: groupSelectionAnchorID,
+            assetSelectionAnchorID: assetSelectionAnchorID,
+            isCompareModeActive: isCompareModeActive,
+            compareCandidateAssetID: compareCandidateAssetID
+        )
+    }
 
-        if localCount > 0 && confirmLocalTrash {
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = targets.count == 1
-                ? "Move 1 Photo to Trash?"
-                : "Move \(targets.count) Photos to Trash?"
-            alert.informativeText = "Files will be moved to the macOS Trash and can be restored from Finder."
-            alert.addButton(withTitle: "Move to Trash")
-            alert.addButton(withTitle: "Cancel")
-            if alert.runModal() != .alertFirstButtonReturn {
-                return 0
-            }
-        }
-
-        let deletedSet = Set(targets.map(\.id))
-        let deletedIDs = Array(deletedSet)
-
-        // Compute surviving neighbor group & asset BEFORE removing so selection advances smoothly.
+    private func computeSurvivingNeighbors(excluding deletedSet: Set<String>) -> (groupID: String?, assetID: String?) {
         let oldVisibleGroups = filteredGroups
         var nextNeighborGroupID: String?
         if let currentGID = selectedGroupID {
@@ -2450,21 +2531,15 @@ public final class KestrelAppState {
                 nextNeighborAssetID = forward ?? backward
             }
         }
+        return (nextNeighborGroupID, nextNeighborAssetID)
+    }
 
-        let deletedCount: Int
-        do {
-            deletedCount = try await services.exporter.deleteAssets(targets)
-        } catch is CancellationError {
-            return 0
-        } catch {
-            Self.logger.error("Delete assets failed: \(error.localizedDescription)")
-            errorMessage = "Could not delete photos: \(error.localizedDescription)"
-            return 0
-        }
-        guard deletedCount > 0 else { return 0 }
-
-        try? await catalog?.removeStates(for: deletedIDs)
-
+    private func pruneDeletedAssetsFromMemory(
+        deletedSet: Set<String>,
+        nextNeighborGroupID: String?,
+        nextNeighborAssetID: String?
+    ) {
+        let deletedIDs = Array(deletedSet)
         var removals: [String: SpeciesPrediction?] = [:]
         for id in deletedIDs {
             thumbnailTasks[id]?.cancel()
@@ -2482,9 +2557,16 @@ public final class KestrelAppState {
 
         if let activeID = activeFrameAssetID, deletedSet.contains(activeID) {
             decodeTask?.cancel()
+            decodeTask = nil
+            decodeTaskAssetID = nil
             activeFrame = nil
             activeFrameAssetID = nil
             activeFallbackImage = nil
+        }
+        if let upgradeID = fullSensorUpgradeAssetID, deletedSet.contains(upgradeID) {
+            fullSensorUpgradeTask?.cancel()
+            fullSensorUpgradeTask = nil
+            fullSensorUpgradeAssetID = nil
         }
 
         for grp in groups where grp.assetIDs.contains(where: { deletedSet.contains($0) }) {
@@ -2566,14 +2648,528 @@ public final class KestrelAppState {
                 isCompareModeActive = false
             }
         }
+    }
+
+    private func stageApplePhotosDeletionsInMemory(
+        photoTargets: [PhotoAsset],
+        winnerPickUpgrade: (assetID: String, previousState: PickState)? = nil,
+        registerUndo: Bool = true
+    ) -> [StagedPhotoDeletionRecord] {
+        guard !photoTargets.isEmpty else { return [] }
+
+        let priorSnapshot = captureStagedDeletionSnapshot()
+        let deletedSet = Set(photoTargets.map(\.id))
+        let neighbors = computeSurvivingNeighbors(excluding: deletedSet)
+        let activeAlbumID: String?
+        if case let .photosAlbum(album) = activeSource {
+            activeAlbumID = album.id
+        } else {
+            activeAlbumID = nil
+        }
+
+        let now = Date()
+        var records: [StagedPhotoDeletionRecord] = []
+        records.reserveCapacity(photoTargets.count)
+        for asset in photoTargets {
+            guard case let .photoLibrary(localID) = asset.origin else { continue }
+            stagedAssetSnapshotsByID[asset.id] = asset
+            if let activeAlbumID {
+                stagedAssetSourceAlbumIDByID[asset.id] = activeAlbumID
+            }
+            records.append(
+                StagedPhotoDeletionRecord(
+                    assetID: asset.id,
+                    localIdentifier: localID,
+                    filename: asset.filename,
+                    stagedAt: now
+                )
+            )
+        }
+        guard !records.isEmpty else { return [] }
+
+        let newIDSet = Set(records.map(\.assetID))
+        stagedPhotoDeletions = records + stagedPhotoDeletions.filter { !newIDSet.contains($0.assetID) }
+
+        pruneDeletedAssetsFromMemory(
+            deletedSet: deletedSet,
+            nextNeighborGroupID: neighbors.groupID,
+            nextNeighborAssetID: neighbors.assetID
+        )
+
+        if let upgrade = winnerPickUpgrade,
+           let idx = assetIndexByID[upgrade.assetID],
+           assets.indices.contains(idx) {
+            mutateAssetInPlace(at: idx) { $0.pickState = .picked }
+            let updatedAsset = assets[idx]
+            Task {
+                if let activeCatalog = try? await self.resolveCatalog() {
+                    try? await activeCatalog.saveState(
+                        assetID: updatedAsset.id,
+                        pickState: .picked,
+                        sharpnessScore: updatedAsset.sharpnessScore,
+                        speciesLabel: updatedAsset.speciesLabel
+                    )
+                }
+            }
+        }
+
+        if registerUndo {
+            undoManager.setActionName("Stage Delete")
+            undoManager.registerUndo(withTarget: self) { target in
+                target.undoStagedPhotoDeletion(
+                    records: records,
+                    stagedTargets: photoTargets,
+                    priorSnapshot: priorSnapshot,
+                    winnerPickRevert: winnerPickUpgrade
+                )
+            }
+        }
+
+        return records
+    }
+
+    private func undoStagedPhotoDeletion(
+        records: [StagedPhotoDeletionRecord],
+        stagedTargets: [PhotoAsset],
+        priorSnapshot: StagedDeletionSnapshot,
+        winnerPickRevert: (assetID: String, previousState: PickState)?
+    ) {
+        let stagedIDs = records.map(\.assetID)
+        let stagedIDSet = Set(stagedIDs)
+
+        stagedPhotoDeletions.removeAll { stagedIDSet.contains($0.assetID) }
+        if stagedPhotoDeletions.isEmpty {
+            showStagedTrashPopover = false
+        }
+
+        Task {
+            if let activeCatalog = try? await self.resolveCatalog() {
+                try? await activeCatalog.removeStagedPhotoDeletions(assetIDs: stagedIDs)
+            }
+        }
+
+        // Preserve up-to-date metadata on surviving assets while restoring the staged photos in exact order.
+        let currentByID = assetsByIDSnapshot
+        let restoredAssets: [PhotoAsset] = priorSnapshot.assets.map { oldAsset in
+            if stagedIDSet.contains(oldAsset.id) {
+                return stagedAssetSnapshotsByID[oldAsset.id] ?? oldAsset
+            }
+            if var live = currentByID[oldAsset.id] {
+                if let revert = winnerPickRevert, live.id == revert.assetID {
+                    live.pickState = revert.previousState
+                }
+                return live
+            }
+            return oldAsset
+        }
+
+        assets = restoredAssets
+        let restoredIDSet = Set(restoredAssets.map(\.id))
+        groups = priorSnapshot.groups.compactMap { grp in
+            var copy = grp
+            copy.assetIDs.removeAll { !restoredIDSet.contains($0) }
+            guard !copy.assetIDs.isEmpty else { return nil }
+            if copy.assetIDs.count == 1 {
+                copy.kind = .single
+                copy.recommendedAssetID = nil
+            }
+            return copy
+        }
+
+        if let revert = winnerPickRevert, let revertedAsset = asset(forID: revert.assetID) {
+            Task {
+                if let activeCatalog = try? await self.resolveCatalog() {
+                    try? await activeCatalog.saveState(
+                        assetID: revertedAsset.id,
+                        pickState: revert.previousState,
+                        sharpnessScore: revertedAsset.sharpnessScore,
+                        speciesLabel: revertedAsset.speciesLabel
+                    )
+                }
+            }
+        }
+
+        isUpdatingMultiSelectionInternally = true
+        selectedGroupID = priorSnapshot.selectedGroupID
+        selectedAssetID = priorSnapshot.selectedAssetID
+        selectedGroupIDs = priorSnapshot.selectedGroupIDs
+        selectedAssetIDs = priorSnapshot.selectedAssetIDs
+        groupSelectionAnchorID = priorSnapshot.groupSelectionAnchorID
+        assetSelectionAnchorID = priorSnapshot.assetSelectionAnchorID
+        isUpdatingMultiSelectionInternally = false
+        isCompareModeActive = priorSnapshot.isCompareModeActive
+        compareCandidateAssetID = priorSnapshot.compareCandidateAssetID
+
+        if workspaceMode == .loupe, let restoredAssetID = priorSnapshot.selectedAssetID {
+            if let targetAsset = asset(forID: restoredAssetID),
+               let cached = services.imageRenderer.cachedFrame(for: targetAsset, minimumTier: .fastScrub) {
+                activeFrame = cached
+                activeFrameAssetID = restoredAssetID
+                activeFallbackImage = nil
+            } else {
+                activeFrame = nil
+                activeFrameAssetID = nil
+                activeFallbackImage = thumbnails[restoredAssetID]
+            }
+            loadFullResolution(
+                for: restoredAssetID,
+                fullSensorResolution: zoomScale > 1.5,
+                isRapidScrub: false
+            )
+        }
+
+        undoManager.setActionName("Stage Delete")
+        undoManager.registerUndo(withTarget: self) { target in
+            target.redoStagedPhotoDeletion(
+                stagedTargets: stagedTargets,
+                winnerPickUpgrade: winnerPickRevert
+            )
+        }
+
+        let noun = records.count == 1 ? "Photo" : "Photos"
+        showTransientHUD("Undid Delete (\(records.count) \(noun))")
+    }
+
+    private func redoStagedPhotoDeletion(
+        stagedTargets: [PhotoAsset],
+        winnerPickUpgrade: (assetID: String, previousState: PickState)?
+    ) {
+        let liveTargets = stagedTargets.compactMap { asset(forID: $0.id) ?? stagedAssetSnapshotsByID[$0.id] }
+        let targetsToStage = liveTargets.isEmpty ? stagedTargets : liveTargets
+        let records = stageApplePhotosDeletionsInMemory(
+            photoTargets: targetsToStage,
+            winnerPickUpgrade: winnerPickUpgrade,
+            registerUndo: true
+        )
+        guard !records.isEmpty else { return }
+
+        Task {
+            if let activeCatalog = try? await self.resolveCatalog() {
+                try? await activeCatalog.addStagedPhotoDeletions(records)
+            }
+        }
+
+        let noun = records.count == 1 ? "Photo" : "Photos"
+        showTransientHUD("Staged \(records.count) \(noun) for Trash (⌘Z / ⌃Z to Undo)")
+    }
+
+    /// Safely deletes or stages the given asset IDs (staging Apple Photos assets with zero popups when
+    /// `stageApplePhotosDeletions` is enabled, or moving local files to macOS Trash and Apple Photos assets
+    /// to Recently Deleted) and prunes in-memory groups, caches, and `SidecarCatalog` rows.
+    ///
+    /// Args:
+    ///   ids: Target `PhotoAsset.id` identifiers to delete or stage.
+    ///   confirmLocalTrash: When `true`, presents a native macOS `NSAlert` confirmation before trashing local files.
+    ///   bypassPhotoStaging: When `true`, immediately invokes Apple Photos deletion even when
+    ///     `stageApplePhotosDeletions` is enabled.
+    ///
+    /// Returns:
+    ///   Number of assets deleted or staged (`0` if cancelled or empty).
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for reversible destructive operations using Finder Trash, staged single-batch confirmation,
+    ///   full Undo/Redo, and Apple Photos Recently Deleted.
+    @discardableResult
+    public func deleteAssets(
+        ids: [String],
+        confirmLocalTrash: Bool = true,
+        bypassPhotoStaging: Bool = false
+    ) async -> Int {
+        var seen = Set<String>()
+        let uniqueIDs = ids.filter { seen.insert($0).inserted }
+        let targets = uniqueIDs.compactMap { asset(forID: $0) }
+        guard !targets.isEmpty else { return 0 }
+
+        var photoTargets: [PhotoAsset] = []
+        var localTargets: [PhotoAsset] = []
+        for item in targets {
+            switch item.origin {
+            case .photoLibrary:
+                photoTargets.append(item)
+            case .localFile:
+                localTargets.append(item)
+            }
+        }
+
+        let shouldStagePhotos = stageApplePhotosDeletions && !bypassPhotoStaging && !photoTargets.isEmpty
+
+        // 100% pure Apple Photos instant 0-popup staged deletion with full ⌘Z / ⌃Z Undo/Redo.
+        if shouldStagePhotos && localTargets.isEmpty {
+            let records = stageApplePhotosDeletionsInMemory(photoTargets: photoTargets)
+            guard !records.isEmpty else { return 0 }
+            if let activeCatalog = try? await resolveCatalog() {
+                try? await activeCatalog.addStagedPhotoDeletions(records)
+            }
+            let noun = photoTargets.count == 1 ? "Photo" : "Photos"
+            showTransientHUD("Staged \(photoTargets.count) \(noun) for Trash (⌘Z / ⌃Z to Undo)")
+            return photoTargets.count
+        }
+
+        if !localTargets.isEmpty && confirmLocalTrash {
+            let promptCount = shouldStagePhotos ? localTargets.count : targets.count
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = promptCount == 1
+                ? "Move 1 Photo to Trash?"
+                : "Move \(promptCount) Photos to Trash?"
+            alert.informativeText = "Files will be moved to the macOS Trash and can be restored from Finder."
+            alert.addButton(withTitle: "Move to Trash")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() != .alertFirstButtonReturn {
+                return 0
+            }
+        }
+
+        // Mixed case: confirm/trash local files via Finder Trash and stage Apple Photos without calling PhotoKit delete.
+        if shouldStagePhotos && !localTargets.isEmpty {
+            let localDeletedSet = Set(localTargets.map(\.id))
+            let localNeighbors = computeSurvivingNeighbors(excluding: localDeletedSet)
+            let localDeletedCount: Int
+            do {
+                localDeletedCount = try await services.exporter.deleteAssets(localTargets)
+            } catch is CancellationError {
+                return 0
+            } catch {
+                Self.logger.error("Delete local assets failed: \(error.localizedDescription)")
+                errorMessage = "Could not delete photos: \(error.localizedDescription)"
+                return 0
+            }
+            if localDeletedCount > 0 {
+                try? await catalog?.removeStates(for: Array(localDeletedSet))
+                pruneDeletedAssetsFromMemory(
+                    deletedSet: localDeletedSet,
+                    nextNeighborGroupID: localNeighbors.groupID,
+                    nextNeighborAssetID: localNeighbors.assetID
+                )
+            }
+            let livePhotoTargets = photoTargets.compactMap { asset(forID: $0.id) ?? $0 }
+            let stagedRecords = stageApplePhotosDeletionsInMemory(photoTargets: livePhotoTargets)
+            if !stagedRecords.isEmpty, let activeCatalog = try? await resolveCatalog() {
+                try? await activeCatalog.addStagedPhotoDeletions(stagedRecords)
+            }
+            let total = localDeletedCount + stagedRecords.count
+            if total > 0 {
+                showTransientHUD("Moved \(localDeletedCount) to Trash · Staged \(stagedRecords.count) for Trash")
+            }
+            return total
+        }
+
+        let deletedSet = Set(targets.map(\.id))
+        let deletedIDs = Array(deletedSet)
+        let neighbors = computeSurvivingNeighbors(excluding: deletedSet)
+
+        let deletedCount: Int
+        do {
+            deletedCount = try await services.exporter.deleteAssets(targets)
+        } catch is CancellationError {
+            return 0
+        } catch {
+            Self.logger.error("Delete assets failed: \(error.localizedDescription)")
+            errorMessage = "Could not delete photos: \(error.localizedDescription)"
+            return 0
+        }
+        guard deletedCount > 0 else { return 0 }
+
+        try? await catalog?.removeStates(for: deletedIDs)
+        pruneDeletedAssetsFromMemory(
+            deletedSet: deletedSet,
+            nextNeighborGroupID: neighbors.groupID,
+            nextNeighborAssetID: neighbors.assetID
+        )
 
         let noun = deletedCount == 1 ? "Photo" : "Photos"
-        if photosCount > 0 && localCount == 0 {
+        if !photoTargets.isEmpty && localTargets.isEmpty {
             showTransientHUD("Moved \(deletedCount) \(noun) to Recently Deleted")
         } else {
             showTransientHUD("Moved \(deletedCount) \(noun) to Trash")
         }
         return deletedCount
+    }
+
+    /// Commits every staged Apple Photos deletion in one single macOS Photos confirmation prompt.
+    ///
+    /// Returns:
+    ///   Number of staged photos moved to Apple Photos Recently Deleted (`0` if cancelled, empty, or already committing).
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for batch reversible deletion: declining the macOS prompt leaves `stagedPhotoDeletions` intact so
+    ///   zero culling work is lost.
+    @discardableResult
+    public func commitStagedPhotoDeletions() async -> Int {
+        guard !stagedPhotoDeletions.isEmpty, !isCommittingStagedDeletions else { return 0 }
+        isCommittingStagedDeletions = true
+        defer { isCommittingStagedDeletions = false }
+        showStagedTrashPopover = false
+
+        let recordsToCommit = stagedPhotoDeletions
+        let batchAssets: [PhotoAsset] = recordsToCommit.map { rec in
+            if let cached = stagedAssetSnapshotsByID[rec.assetID] {
+                return cached
+            }
+            return PhotoAsset(
+                id: rec.assetID,
+                filename: rec.filename,
+                origin: .photoLibrary(localIdentifier: rec.localIdentifier),
+                metadata: EXIFMetadata()
+            )
+        }
+
+        let deletedCount: Int
+        do {
+            deletedCount = try await services.exporter.deleteAssets(batchAssets)
+        } catch is CancellationError {
+            showTransientHUD("Staged Trash Kept (\(stagedPhotoDeletions.count))")
+            return 0
+        } catch {
+            Self.logger.error("Commit staged photo deletions failed: \(error.localizedDescription)")
+            errorMessage = "Could not delete staged photos: \(error.localizedDescription)"
+            return 0
+        }
+
+        guard deletedCount > 0 else {
+            showTransientHUD("Staged Trash Kept (\(stagedPhotoDeletions.count))")
+            return 0
+        }
+
+        let committedIDs = recordsToCommit.map(\.assetID)
+        let committedSet = Set(committedIDs)
+        stagedPhotoDeletions.removeAll { committedSet.contains($0.assetID) }
+        for id in committedIDs {
+            stagedAssetSnapshotsByID.removeValue(forKey: id)
+            stagedAssetSourceAlbumIDByID.removeValue(forKey: id)
+        }
+
+        if let activeCatalog = try? await resolveCatalog() {
+            try? await activeCatalog.removeStates(for: committedIDs)
+            if stagedPhotoDeletions.isEmpty {
+                try? await activeCatalog.clearAllStagedPhotoDeletions()
+            } else {
+                try? await activeCatalog.removeStagedPhotoDeletions(assetIDs: committedIDs)
+            }
+        }
+
+        let noun = deletedCount == 1 ? "Photo" : "Photos"
+        showTransientHUD("Moved \(deletedCount) \(noun) to Recently Deleted")
+        return deletedCount
+    }
+
+    /// Synchronously spawns `commitStagedPhotoDeletions()` from toolbar buttons, popovers, or menus.
+    public func triggerCommitStagedPhotoDeletions() {
+        Task {
+            _ = await commitStagedPhotoDeletions()
+        }
+    }
+
+    /// Restores specific staged Apple Photos deletions (or all staged deletions when `assetIDs == nil`)
+    /// back out of the staged queue and immediately restores in-session snapshots into the live album.
+    ///
+    /// Args:
+    ///   assetIDs: Optional subset of `PhotoAsset.id` values to restore (`nil` restores every staged item).
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for instant reversible restoration without losing session state.
+    public func restoreStagedPhotoDeletions(assetIDs: [String]? = nil) {
+        let requestedIDs: Set<String> = assetIDs.map(Set.init) ?? Set(stagedPhotoDeletions.map(\.assetID))
+        let existingStagedIDs = Set(stagedPhotoDeletions.map(\.assetID))
+        let idsToRestore = requestedIDs.intersection(existingStagedIDs)
+        guard !idsToRestore.isEmpty else { return }
+
+        stagedPhotoDeletions.removeAll { idsToRestore.contains($0.assetID) }
+        if stagedPhotoDeletions.isEmpty {
+            showStagedTrashPopover = false
+        }
+
+        let idsArray = Array(idsToRestore)
+        Task {
+            if let activeCatalog = try? await self.resolveCatalog() {
+                try? await activeCatalog.removeStagedPhotoDeletions(assetIDs: idsArray)
+            }
+        }
+
+        if case let .photosAlbum(album) = activeSource {
+            let missingIDs = idsArray.filter { assetIndexByID[$0] == nil }
+            var snapshotsToInsert: [PhotoAsset] = []
+            var needsAlbumReload = false
+
+            for id in missingIDs {
+                if let snapshot = stagedAssetSnapshotsByID[id] {
+                    if let sourceAlbumID = stagedAssetSourceAlbumIDByID[id], sourceAlbumID != album.id {
+                        continue
+                    }
+                    snapshotsToInsert.append(snapshot)
+                } else {
+                    needsAlbumReload = true
+                }
+            }
+
+            if !needsAlbumReload && !snapshotsToInsert.isEmpty {
+                let priorGroupsByID = Dictionary(
+                    groups.map { ($0.id, $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+                let priorRefinedKindByAssetID: [String: GroupKind] = groups.reduce(into: [:]) { acc, grp in
+                    if grp.kind == .focusBracket || grp.kind == .panorama {
+                        for aid in grp.assetIDs {
+                            acc[aid] = grp.kind
+                        }
+                    }
+                }
+
+                var mergedAssets = assets
+                mergedAssets.append(contentsOf: snapshotsToInsert)
+                mergedAssets.sort(by: PhotoAsset.chronologicalOrder)
+
+                let regrouped = TemporalGrouper(maxBurstGapSeconds: burstMaxGapSeconds)
+                    .group(assets: mergedAssets)
+                    .map { grp -> PhotoGroup in
+                        var copy = grp
+                        if copy.assetIDs.count > 1 {
+                            if let overrideKind = copy.assetIDs
+                                .compactMap({ id in mergedAssets.first(where: { $0.id == id })?.groupKindOverride })
+                                .first {
+                                copy.kind = overrideKind
+                            } else if let prior = priorGroupsByID[copy.id] {
+                                copy.kind = prior.kind
+                            } else if let refinedKind = copy.assetIDs.compactMap({ priorRefinedKindByAssetID[$0] }).first {
+                                copy.kind = refinedKind
+                            }
+                        }
+                        return copy
+                    }
+
+                assets = mergedAssets
+                groups = regrouped
+
+                if selectedAssetID == nil, let firstRestored = snapshotsToInsert.first {
+                    selectAsset(id: firstRestored.id, forceReload: false)
+                }
+            } else if needsAlbumReload {
+                openPhotosAlbum(album)
+            }
+        }
+
+        for id in idsArray {
+            stagedAssetSnapshotsByID.removeValue(forKey: id)
+            stagedAssetSourceAlbumIDByID.removeValue(forKey: id)
+        }
+
+        let noun = idsToRestore.count == 1 ? "Photo" : "Photos"
+        showTransientHUD("Restored \(idsToRestore.count) \(noun)")
+    }
+
+    private func commitRejectedAndStagedPhotoDeletions(confirmLocalTrash: Bool) {
+        Task {
+            let rejectedIDs = assets.filter { $0.pickState == .rejected }.map(\.id)
+            if !rejectedIDs.isEmpty {
+                _ = await deleteAssets(ids: rejectedIDs, confirmLocalTrash: confirmLocalTrash)
+            }
+            if !stagedPhotoDeletions.isEmpty {
+                _ = await commitStagedPhotoDeletions()
+            }
+        }
     }
 
     /// Deletes all currently selected groups in `Gallery` mode or all currently selected photos
@@ -2612,7 +3208,7 @@ public final class KestrelAppState {
     }
 
     /// Keeps a single winning photo in a multi-frame group (marking it `.picked`) and safely deletes
-    /// all other frames in that group to Apple Photos Recently Deleted or macOS Trash.
+    /// or stages all other frames in that group for Apple Photos Recently Deleted or macOS Trash.
     ///
     /// Args:
     ///   winnerAssetID: Optional winning `PhotoAsset.id`. Defaults to `selectedAssetID`, then the group's
@@ -2621,11 +3217,11 @@ public final class KestrelAppState {
     ///   confirmLocalTrash: When `true`, shows a confirmation alert before moving local files to macOS Trash.
     ///
     /// Returns:
-    ///   Number of non-winner frames deleted from the group (`0` if cancelled or group has `< 2` frames).
+    ///   Number of non-winner frames deleted or staged from the group (`0` if cancelled or group has `< 2` frames).
     ///
     /// Note:
     ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
-    ///   for reversible photo culling using Finder Trash and Apple Photos Recently Deleted.
+    ///   for reversible photo culling with single-step Undo/Redo across staged deletions and winner flags.
     @discardableResult
     public func keepOnlyAssetInGroup(
         winnerAssetID: String? = nil,
@@ -2649,6 +3245,42 @@ public final class KestrelAppState {
 
         if selectedGroupID == targetGroup.id && selectedAssetID != winnerID {
             selectAsset(id: winnerID)
+        }
+
+        let otherTargets = otherIDs.compactMap { asset(forID: $0) }
+        let allOtherArePhotoLibrary = !otherTargets.isEmpty && otherTargets.allSatisfy {
+            if case .photoLibrary = $0.origin { return true }
+            return false
+        }
+
+        if stageApplePhotosDeletions && allOtherArePhotoLibrary {
+            let priorWinnerPick = asset(forID: winnerID)?.pickState
+            let winnerUpgrade: (assetID: String, previousState: PickState)? =
+                (priorWinnerPick != nil && priorWinnerPick != .picked)
+                ? (winnerID, priorWinnerPick!)
+                : nil
+
+            let records = stageApplePhotosDeletionsInMemory(
+                photoTargets: otherTargets,
+                winnerPickUpgrade: winnerUpgrade,
+                registerUndo: true
+            )
+            guard !records.isEmpty else { return 0 }
+
+            if let activeCatalog = try? await resolveCatalog() {
+                try? await activeCatalog.addStagedPhotoDeletions(records)
+            }
+
+            isCompareModeActive = false
+            compareCandidateAssetID = nil
+
+            if asset(forID: winnerID) != nil, selectedAssetID != winnerID {
+                selectAsset(id: winnerID)
+            }
+
+            let frameNoun = records.count == 1 ? "Frame" : "Frames"
+            showTransientHUD("Kept Winner · Staged \(records.count) \(frameNoun) for Trash")
+            return records.count
         }
 
         let deletedCount = await deleteAssets(ids: otherIDs, confirmLocalTrash: confirmLocalTrash)
@@ -4085,13 +4717,105 @@ public final class KestrelAppState {
         }
     }
 
+    /// Upgrades the active Loupe photo to full-sensor resolution (`> 4096 px`) without ever cancelling
+    /// an in-flight `#4k` decode, so the crisp 4K frame lands on screen immediately before the full-sensor
+    /// texture promotes seamlessly.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for responsive progressive rendering during pinch-to-zoom and `1:1` inspection.
     public func upgradeToFullSensorIfNeeded() {
         guard let id = selectedAssetID,
               activeFrame?.isFullSensor != true,
               let asset = selectedAsset else { return }
+
         let maxMetaSide = max(asset.metadata.pixelWidth ?? 0, asset.metadata.pixelHeight ?? 0)
-        if maxMetaSide > 4096 || activeFrame.map({ max($0.pixelWidth, $0.pixelHeight) >= 4096 }) == true {
-            loadFullResolution(for: id, fullSensorResolution: true)
+        let currentLongSide = activeFrame.map { max($0.pixelWidth, $0.pixelHeight) } ?? 0
+        let needsWorking4KFirst = activeFrameAssetID != id || (activeFrame?.tier ?? .thumbnail) < .working4K
+
+        // If dimensions are already known to fit within 4K (and we aren't waiting on unknown metadata), no full-sensor upgrade is needed.
+        if maxMetaSide > 0 && maxMetaSide <= 4096 && currentLongSide < 4096 {
+            return
+        }
+        if maxMetaSide == 0 && !needsWorking4KFirst && currentLongSide < 4096 {
+            return
+        }
+
+        // Deduplicate concurrent zoom-gesture upgrade requests for the same asset.
+        if fullSensorUpgradeAssetID == id, fullSensorUpgradeTask != nil {
+            return
+        }
+
+        fullSensorUpgradeTask?.cancel()
+        fullSensorUpgradeAssetID = id
+
+        // Never cancel an in-flight #4k decode for `id`; await it first so the 4096 px frame renders immediately.
+        let working4KTask: Task<Void, Never>?
+        if needsWorking4KFirst {
+            if decodeTaskAssetID == id, let existingDecode = decodeTask {
+                working4KTask = existingDecode
+            } else {
+                loadFullResolution(for: id, fullSensorResolution: false, isRapidScrub: false)
+                working4KTask = (decodeTaskAssetID == id) ? decodeTask : nil
+            }
+        } else {
+            working4KTask = nil
+        }
+
+        let renderer = services.imageRenderer
+        fullSensorUpgradeTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.fullSensorUpgradeAssetID == id {
+                    self.fullSensorUpgradeAssetID = nil
+                    self.fullSensorUpgradeTask = nil
+                }
+            }
+
+            if let working4KTask,
+               self.activeFrameAssetID != id || (self.activeFrame?.tier ?? .thumbnail) < .working4K {
+                await working4KTask.value
+            }
+
+            guard !Task.isCancelled,
+                  self.selectedAssetID == id,
+                  self.activeFrame?.isFullSensor != true else {
+                return
+            }
+
+            let latestAsset = self.asset(forID: id) ?? asset
+            let latestMaxMetaSide = max(latestAsset.metadata.pixelWidth ?? 0, latestAsset.metadata.pixelHeight ?? 0)
+            let latestLongSide = self.activeFrame.map { max($0.pixelWidth, $0.pixelHeight) } ?? 0
+            guard latestMaxMetaSide > 4096 || latestLongSide >= 4096 else {
+                return
+            }
+
+            do {
+                let fullDecoded = try await renderer.decodeFrame(
+                    for: latestAsset,
+                    fullSensor: true,
+                    onDownloadProgress: nil
+                )
+                guard !Task.isCancelled, self.selectedAssetID == id else { return }
+
+                let pendingOpticalWrite = self.applyDecodedMetadataIfChanged(
+                    updatedMetadata: fullDecoded.updatedMetadata,
+                    resolvedFilename: fullDecoded.resolvedFilename,
+                    assetID: id
+                )
+                self.activeFrame = fullDecoded.frame
+                self.activeFrameAssetID = id
+                self.downloadProgress = nil
+
+                if let pendingOpticalWrite,
+                   let activeCatalog = try? await self.resolveCatalog() {
+                    try? await activeCatalog.saveStatesBatch([pendingOpticalWrite])
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Full-sensor upgrade failed for \(id): \(error.localizedDescription)")
+            }
         }
     }
 
@@ -4166,12 +4890,51 @@ public final class KestrelAppState {
 
     // MARK: - Decoupled Progressive Frame Decode
 
+    private func applyDecodedMetadataIfChanged(
+        updatedMetadata: EXIFMetadata?,
+        resolvedFilename: String?,
+        assetID: String
+    ) -> CatalogBatchWrite? {
+        guard let idx = assetIndexByID[assetID], assets.indices.contains(idx) else { return nil }
+        let metaChanged = updatedMetadata != nil && assets[idx].metadata != updatedMetadata
+        let nameChanged = resolvedFilename != nil && assets[idx].filename != resolvedFilename
+        guard metaChanged || nameChanged else { return nil }
+
+        let hasSearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        var persistedPickState = assets[idx].pickState
+        var persistedOptical: PersistedOpticalEXIF?
+        mutateAssetInPlace(id: assetID, invalidatesFilters: hasSearch) { target in
+            if let updatedMeta = updatedMetadata {
+                target.metadata = updatedMeta
+                target.opticalMetadataIndexed = true
+                persistedOptical = PersistedOpticalEXIF(from: updatedMeta)
+            }
+            if let resolvedName = resolvedFilename {
+                target.filename = resolvedName
+            }
+            persistedPickState = target.pickState
+        }
+        guard let persistedOptical else { return nil }
+        return CatalogBatchWrite(
+            assetID: assetID,
+            pickState: persistedPickState,
+            opticalEXIFUpdate: .set(persistedOptical)
+        )
+    }
+
     private func loadFullResolution(
         for assetID: String,
         fullSensorResolution: Bool,
         isRapidScrub: Bool = false
     ) {
         decodeTask?.cancel()
+        decodeTask = nil
+        decodeTaskAssetID = nil
+        if fullSensorUpgradeAssetID != assetID {
+            fullSensorUpgradeTask?.cancel()
+            fullSensorUpgradeTask = nil
+            fullSensorUpgradeAssetID = nil
+        }
         guard let asset = asset(forID: assetID) else { return }
 
         let targetTier: FrameQualityTier = fullSensorResolution ? .fullSensor : .working4K
@@ -4185,7 +4948,14 @@ public final class KestrelAppState {
         let renderer = services.imageRenderer
         let photoSource = services.photoSource
 
+        decodeTaskAssetID = assetID
         decodeTask = Task {
+            defer {
+                if self.decodeTaskAssetID == assetID {
+                    self.decodeTaskAssetID = nil
+                    self.decodeTask = nil
+                }
+            }
             do {
                 // Stage 0 (< 0.4 ms): On scrub cache miss, upload any in-memory 320px thumbnail to GPU immediately
                 // so MetalImageViewport renders without waiting for cold disk / PhotoKit scrub decode.
@@ -4252,34 +5022,11 @@ public final class KestrelAppState {
                 try Task.checkCancellation()
                 guard self.selectedAssetID == assetID else { return }
 
-                var pendingOpticalWrite: CatalogBatchWrite?
-                if let idx = self.assetIndexByID[assetID], self.assets.indices.contains(idx) {
-                    let metaChanged = decoded.updatedMetadata != nil && self.assets[idx].metadata != decoded.updatedMetadata
-                    let nameChanged = decoded.resolvedFilename != nil && self.assets[idx].filename != decoded.resolvedFilename
-                    if metaChanged || nameChanged {
-                        let hasSearch = !self.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        var persistedPickState = self.assets[idx].pickState
-                        var persistedOptical: PersistedOpticalEXIF?
-                        self.mutateAssetInPlace(id: assetID, invalidatesFilters: hasSearch) { target in
-                            if let updatedMeta = decoded.updatedMetadata {
-                                target.metadata = updatedMeta
-                                target.opticalMetadataIndexed = true
-                                persistedOptical = PersistedOpticalEXIF(from: updatedMeta)
-                            }
-                            if let resolvedName = decoded.resolvedFilename {
-                                target.filename = resolvedName
-                            }
-                            persistedPickState = target.pickState
-                        }
-                        if let persistedOptical {
-                            pendingOpticalWrite = CatalogBatchWrite(
-                                assetID: assetID,
-                                pickState: persistedPickState,
-                                opticalEXIFUpdate: .set(persistedOptical)
-                            )
-                        }
-                    }
-                }
+                let pendingOpticalWrite = self.applyDecodedMetadataIfChanged(
+                    updatedMetadata: decoded.updatedMetadata,
+                    resolvedFilename: decoded.resolvedFilename,
+                    assetID: assetID
+                )
 
                 self.activeFrame = decoded.frame
                 self.activeFrameAssetID = assetID
@@ -4343,12 +5090,39 @@ public final class KestrelAppState {
         opticalMetadataIndexingTask?.cancel()
         activeGroupScoringTask?.cancel()
         cancelWildlifeScan()
-        self.assets = loaded
+
+        let visibleLoaded: [PhotoAsset]
+        if !stagedPhotoDeletions.isEmpty {
+            let stagedIDs = Set(stagedPhotoDeletions.map(\.assetID))
+            let activeAlbumID: String?
+            if case let .photosAlbum(album) = activeSource {
+                activeAlbumID = album.id
+            } else {
+                activeAlbumID = nil
+            }
+            var filtered: [PhotoAsset] = []
+            filtered.reserveCapacity(loaded.count)
+            for item in loaded {
+                if stagedIDs.contains(item.id) {
+                    stagedAssetSnapshotsByID[item.id] = item
+                    if let activeAlbumID {
+                        stagedAssetSourceAlbumIDByID[item.id] = activeAlbumID
+                    }
+                } else {
+                    filtered.append(item)
+                }
+            }
+            visibleLoaded = filtered
+        } else {
+            visibleLoaded = loaded
+        }
+
+        self.assets = visibleLoaded
         self.insightsDrilldownFilter = nil
         self.speciesFilterLabel = nil
         self.speciesFamilyFilterLabel = nil
 
-        guard !loaded.isEmpty else {
+        guard !visibleLoaded.isEmpty else {
             self.groups = []
             self.isIndexingOpticalMetadata = false
             self.opticalMetadataIndexedCount = 0
@@ -4361,7 +5135,7 @@ public final class KestrelAppState {
 
         // Stage 1 (<50-100 ms even on 25,000+ photos): Immediately paint baseline temporal groups.
         let baselineGroups = await grouper.classifyGroups(
-            assets: loaded,
+            assets: visibleLoaded,
             maxBurstGapSeconds: gapSeconds,
             loadPreview: nil
         )
@@ -4392,7 +5166,7 @@ public final class KestrelAppState {
         // Stage 2 + 3: Stream Vision multi-signal refinement & burst ranking in newest-first local-only chunks
         // of up to 12 multi-frame episodes so 20,000+ photo libraries stay responsive and never trigger mass iCloud pulls.
         let episodeGap = max(12.0, gapSeconds)
-        let slices = Self.buildEpisodeSlices(for: loaded, episodeGapSeconds: episodeGap)
+        let slices = Self.buildEpisodeSlices(for: visibleLoaded, episodeGapSeconds: episodeGap)
 
         struct RefinementChunk {
             let sliceIndices: [Int]
@@ -5032,9 +5806,16 @@ public final class KestrelAppState {
     }
 
     private func mergeCatalogState(into loaded: [PhotoAsset]) async -> [PhotoAsset] {
-        guard let catalog, !loaded.isEmpty else { return loaded }
+        guard !loaded.isEmpty else { return loaded }
+        let activeCatalog: SidecarCatalog?
+        if let catalog {
+            activeCatalog = catalog
+        } else {
+            activeCatalog = try? await resolveCatalog()
+        }
+        guard let activeCatalog else { return loaded }
         do {
-            let saved = try await catalog.loadStates(for: loaded.map(\.id))
+            let saved = try await activeCatalog.loadStates(for: loaded.map(\.id))
             guard !saved.isEmpty else { return loaded }
             return loaded.map { item in
                 var copy = item
@@ -5103,12 +5884,17 @@ public final class KestrelAppState {
         isDetectingSubjectBox = false
         decodeTask?.cancel()
         decodeTask = nil
+        decodeTaskAssetID = nil
+        fullSensorUpgradeTask?.cancel()
+        fullSensorUpgradeTask = nil
+        fullSensorUpgradeAssetID = nil
         hudDismissTask?.cancel()
         hudDismissTask = nil
         mergeBannerDismissTask?.cancel()
         mergeBannerDismissTask = nil
         completedMergeBanner = nil
         showBackgroundMergesPopover = false
+        showStagedTrashPopover = false
         cancelWildlifeScan()
         ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)
         InspectorSpeciesController.shared(for: self).cancelActiveTasks()
@@ -5144,6 +5930,11 @@ public final class KestrelAppState {
         isDetectingSubjectBox = false
         refinedSubjectBoxAssetIDs.removeAll()
         decodeTask?.cancel()
+        decodeTask = nil
+        decodeTaskAssetID = nil
+        fullSensorUpgradeTask?.cancel()
+        fullSensorUpgradeTask = nil
+        fullSensorUpgradeAssetID = nil
         // Allow in-flight background Focus Stack / Panorama merges (e.g., 120-slice stacks) to continue
         // across Apple Photos sub-album switches; only `cancelAllBackgroundTasks()` aborts them on teardown.
         let workflow = ContextualWorkflowController.shared(for: self)

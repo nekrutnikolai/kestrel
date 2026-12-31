@@ -1740,12 +1740,32 @@ private struct MergedCanvasTrackpadOverlay: NSViewRepresentable {
             }
         }
 
-        func applyExponentialZoom(exponentDelta: Float, in view: MergedCanvasTrackpadNSView) {
+        /// Applies a cursor-anchored exponential magnification delta and clamps the resulting
+        /// normalized pan offset to the merged canvas bounds.
+        ///
+        /// Follows Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines) for cursor-stable
+        /// pinch and modifier-scroll zoom on merged Focus Stack and Panorama canvases.
+        ///
+        /// Args:
+        ///   exponentDelta: Signed exponential zoom step clamped to `[-1.2, 1.2]`.
+        ///   anchorNDC: Pointer position in clamped `[-1, 1]²` NDC (`+X` right, `+Y` up) kept
+        ///     stationary during magnification.
+        ///   view: Hosting `MergedCanvasTrackpadNSView` supplying current canvas bounds.
+        func applyExponentialZoom(
+            exponentDelta: Float,
+            anchorNDC: SIMD2<Float> = .zero,
+            in view: MergedCanvasTrackpadNSView
+        ) {
+            let oldZoom = max(parent.state.zoomScale, 1.0)
+            let oldPan = parent.state.panOffset
             let clampedStep = max(-1.2, min(1.2, exponentDelta))
-            let nextZoom = max(1.0, min(16.0, parent.state.zoomScale * exp(clampedStep)))
+            let nextZoom = max(1.0, min(16.0, oldZoom * exp(clampedStep)))
+            let ratio = nextZoom / oldZoom
+            let candidatePan = anchorNDC - (anchorNDC - oldPan) * ratio
             parent.state.zoomScale = nextZoom
             parent.state.panOffset = MergedCanvasTrackpadNSView.clampPan(
-                parent.state.panOffset,
+                candidatePan,
                 zoom: nextZoom,
                 imageWidth: parent.imageWidth,
                 imageHeight: parent.imageHeight,
@@ -1773,8 +1793,39 @@ private struct MergedCanvasTrackpadOverlay: NSViewRepresentable {
             )
         }
 
-        func handleDoubleClick() {
+        /// Toggles between Fit and true `1:1` (`100%`) magnification on the merged canvas,
+        /// anchoring `panOffset` onto `anchorNDC` when zooming in so the clicked point stays
+        /// under the cursor.
+        ///
+        /// Follows Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines) for direct-manipulation
+        /// loupe inspection on macOS photo canvases.
+        ///
+        /// Args:
+        ///   anchorNDC: Pointer position in clamped `[-1, 1]²` NDC (`+X` right, `+Y` up).
+        ///   view: Hosting `MergedCanvasTrackpadNSView` supplying current canvas bounds.
+        ///
+        /// Note:
+        ///   When toggling back to Fit from a zoomed state, `toggleZoom100()` resets `panOffset`
+        ///   to `.zero` without re-applying an anchor offset.
+        func handleDoubleClick(
+            anchorNDC: SIMD2<Float> = .zero,
+            in view: MergedCanvasTrackpadNSView
+        ) {
+            let oldZoom = max(parent.state.zoomScale, 1.0)
+            let oldPan = parent.state.panOffset
             parent.state.toggleZoom100()
+            if oldZoom <= 1.05 && parent.state.zoomScale > 1.05 {
+                let ratio = parent.state.zoomScale / oldZoom
+                let candidatePan = anchorNDC - (anchorNDC - oldPan) * ratio
+                parent.state.panOffset = MergedCanvasTrackpadNSView.clampPan(
+                    candidatePan,
+                    zoom: parent.state.zoomScale,
+                    imageWidth: parent.imageWidth,
+                    imageHeight: parent.imageHeight,
+                    viewSize: view.bounds.size
+                )
+            }
         }
     }
 }
@@ -1900,17 +1951,49 @@ public final class MergedCanvasTrackpadNSView: NSView {
         coordinator?.clearSearchFocusFlagIfNeeded()
     }
 
-    /// Handles trackpad pinch magnification with aspect-aware pan clamping.
+    /// Converts an AppKit event's window location into clamped normalized device coordinates
+    /// (`[-1, 1]²`, `+X` right, `+Y` up) for cursor-anchored zoom gestures.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) so pinch, modifier-scroll,
+    /// and double-click `1:1` magnification keep the merged-canvas pixel under the pointer
+    /// stationary.
+    ///
+    /// Args:
+    ///   event: AppKit input event (`magnify`, `scrollWheel`, or `mouseDown`).
+    ///
+    /// Returns:
+    ///   Clamped pointer position in `[-1, 1]²` NDC, or `.zero` when view bounds are degenerate.
+    ///
+    /// Note:
+    ///   AppKit's `NSView` uses non-flipped coordinates (`isFlipped == false`), so `local.y`
+    ///   increases bottom-to-top, matching `MergedMasterCanvasOverlay`'s NDC pan convention
+    ///   (`.offset(x: pan.x * viewW * 0.5, y: -pan.y * viewH * 0.5)`).
+    public func cursorNDC(for event: NSEvent) -> SIMD2<Float> {
+        guard bounds.width >= 1.0, bounds.height >= 1.0 else { return .zero }
+        let local = convert(event.locationInWindow, from: nil)
+        let rawNDC = SIMD2<Float>(
+            (Float(local.x - bounds.origin.x) / max(Float(bounds.width), 1.0)) * 2.0 - 1.0,
+            (Float(local.y - bounds.origin.y) / max(Float(bounds.height), 1.0)) * 2.0 - 1.0
+        )
+        return simd_clamp(rawNDC, SIMD2<Float>(repeating: -1.0), SIMD2<Float>(repeating: 1.0))
+    }
+
+    /// Handles trackpad pinch magnification anchored at the pointer with aspect-aware pan clamping.
     ///
     /// Args:
     ///   event: AppKit magnification gesture event.
     public override func magnify(with event: NSEvent) {
         resignTextFirstResponderIfNeeded()
-        coordinator?.applyExponentialZoom(exponentDelta: Float(event.magnification), in: self)
+        coordinator?.applyExponentialZoom(
+            exponentDelta: Float(event.magnification),
+            anchorNDC: cursorNDC(for: event),
+            in: self
+        )
     }
 
-    /// Handles Option/Command scroll-wheel exponential zoom and zoomed two-finger trackpad panning
-    /// with native macOS inertial momentum at 120 Hz.
+    /// Handles Option/Command scroll-wheel cursor-anchored exponential zoom and zoomed
+    /// two-finger trackpad panning with native macOS inertial momentum at 120 Hz.
     ///
     /// Args:
     ///   event: AppKit scroll-wheel event.
@@ -1918,7 +2001,11 @@ public final class MergedCanvasTrackpadNSView: NSView {
         if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
             resignTextFirstResponderIfNeeded()
             let step = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06)
-            coordinator?.applyExponentialZoom(exponentDelta: step, in: self)
+            coordinator?.applyExponentialZoom(
+                exponentDelta: step,
+                anchorNDC: cursorNDC(for: event),
+                in: self
+            )
         } else if (coordinator?.currentZoomScale ?? 1.0) > 1.005 {
             resignTextFirstResponderIfNeeded()
             let scale: Float = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
@@ -1932,15 +2019,15 @@ public final class MergedCanvasTrackpadNSView: NSView {
         }
     }
 
-    /// Handles primary clicks: resigns active text focus, toggles `1:1` zoom on double-click,
-    /// and initializes click-and-drag pan tracking.
+    /// Handles primary clicks: resigns active text focus, toggles cursor-anchored `1:1` zoom
+    /// on double-click, and initializes click-and-drag pan tracking.
     ///
     /// Args:
     ///   event: AppKit primary mouse-down event.
     public override func mouseDown(with event: NSEvent) {
         resignTextFirstResponderIfNeeded()
         if event.clickCount == 2 {
-            coordinator?.handleDoubleClick()
+            coordinator?.handleDoubleClick(anchorNDC: cursorNDC(for: event), in: self)
             lastDragPoint = nil
         } else {
             lastDragPoint = convert(event.locationInWindow, from: nil)

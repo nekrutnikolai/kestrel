@@ -74,6 +74,12 @@ public struct KestrelRootView: View {
                 }
             }
 
+            if state.stagedPhotoDeletionCount > 0 {
+                ToolbarItem(id: "kestrel.stagedTrash", placement: .primaryAction) {
+                    StagedTrashToolbarStatusView(state: state)
+                }
+            }
+
             if !state.assets.isEmpty {
                 if ContextualWorkflowController.shared(for: state).hasVisibleToolbarPill {
                     ToolbarItem(id: "kestrel.backgroundMerges", placement: .primaryAction) {
@@ -268,6 +274,134 @@ private struct LoupeToolbarItemsView: View {
                 .help("Toggle Fit / Actual Size 1:1 (Space or Z)")
             }
         }
+    }
+}
+
+// MARK: - Top-Toolbar Staged Apple Photos Trash Pill & Popover
+
+/// Zero-idle-clutter top-toolbar pill surfacing staged Apple Photos deletions with a disclosure
+/// popover for restoring individual items and a one-click batch commit control.
+///
+/// Mirrors `WildlifeToolbarStatusView` and `BackgroundMergeToolbarStatusView`'s native macOS
+/// Liquid Glass capsule geometry per Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines).
+private struct StagedTrashToolbarStatusView: View {
+    @Bindable var state: KestrelAppState
+
+    var body: some View {
+        let count = state.stagedPhotoDeletionCount
+        let photoNoun = count == 1 ? "photo" : "photos"
+
+        // Single-root `HStack` with two standard toolbar `Button`s (no `.buttonStyle(.plain)`
+        // on the trailing button) so macOS Liquid Glass renders one clean shared capsule with
+        // zero border overlap.
+        HStack(spacing: 6) {
+            Button {
+                state.showStagedTrashPopover.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    if state.isCommittingStagedDeletions {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.red)
+                    }
+
+                    Text("Trash · \(count)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 4)
+            }
+            .help("Inspect or restore \(count) staged Apple Photos \(count == 1 ? "deletion" : "deletions")")
+            .accessibilityLabel("Staged Trash: \(count) \(photoNoun)")
+
+            Button {
+                state.triggerCommitStagedPhotoDeletions()
+            } label: {
+                Text("Empty…")
+                    .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .disabled(state.isCommittingStagedDeletions)
+            .help("Delete all \(count) staged photos from Apple Photos in a single prompt (⇧⌘⌫)")
+            .accessibilityLabel("Empty Staged Trash")
+        }
+        .popover(isPresented: $state.showStagedTrashPopover, arrowEdge: .bottom) {
+            stagedTrashPopoverContent(count: count)
+        }
+    }
+
+    /// Builds the staged trash review and single-batch commit popover content.
+    ///
+    /// Args:
+    ///   count: Current number of staged Apple Photos deletion records.
+    ///
+    /// Returns:
+    ///   Popover content listing staged filenames with per-item restore, Restore All, and destructive batch commit.
+    private func stagedTrashPopoverContent(count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Staged Trash (\(count))", systemImage: "trash")
+                    .font(.headline)
+                Spacer()
+                Button("Restore All") {
+                    state.restoreStagedPhotoDeletions()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+                .disabled(state.isCommittingStagedDeletions)
+            }
+
+            Text("Removed instantly from Kestrel so you can cull without interruptions. Commit once to move all staged photos to Apple Photos Recently Deleted.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Divider()
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    ForEach(state.stagedPhotoDeletions) { record in
+                        HStack(spacing: 8) {
+                            Text(record.filename)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Button("Restore") {
+                                state.restoreStagedPhotoDeletions(assetIDs: [record.assetID])
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(state.isCommittingStagedDeletions)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 190)
+
+            Divider()
+
+            Button(role: .destructive) {
+                state.triggerCommitStagedPhotoDeletions()
+            } label: {
+                Label(
+                    "Delete \(count) \(count == 1 ? "Photo" : "Photos") from Library…",
+                    systemImage: "trash.fill"
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(state.isCommittingStagedDeletions)
+        }
+        .padding(14)
+        .frame(width: 320)
     }
 }
 
@@ -1557,10 +1691,12 @@ public struct KestrelSettingsView: View {
                     .foregroundStyle(.secondary)
             }
 
+            TriageDeletionSettingsSection(state: state)
+
             WildlifeModelSettingsSection(state: state)
         }
         .formStyle(.grouped)
-        .frame(width: 520, height: 480)
+        .frame(width: 520, height: 560)
         .padding(8)
     }
 }

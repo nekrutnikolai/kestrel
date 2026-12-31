@@ -1,6 +1,38 @@
 import Foundation
 import SQLite3
 
+/// Persisted record representing an Apple Photos library asset staged for single-batch deletion.
+///
+/// Follows Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines) by batching reversible
+/// Photos deletions into a single confirmation prompt rather than interrupting triage on every frame.
+public struct StagedPhotoDeletionRecord: Identifiable, Equatable, Sendable {
+    public var id: String { assetID }
+    public let assetID: String
+    public let localIdentifier: String
+    public let filename: String
+    public let stagedAt: Date
+
+    /// Creates a staged Apple Photos deletion record.
+    ///
+    /// Args:
+    ///   assetID: Stable `PhotoAsset.id` tracked in Kestrel.
+    ///   localIdentifier: Underlying `PHAsset.localIdentifier` in Apple Photos.
+    ///   filename: User-facing filename for display in the Staged Trash review popover.
+    ///   stagedAt: Timestamp when the photo was staged for deletion (defaults to `Date()`).
+    public init(
+        assetID: String,
+        localIdentifier: String,
+        filename: String,
+        stagedAt: Date = Date()
+    ) {
+        self.assetID = assetID
+        self.localIdentifier = localIdentifier
+        self.filename = filename
+        self.stagedAt = stagedAt
+    }
+}
+
 /// Represents an explicit update policy for nullable catalog fields during an upsert.
 public enum CatalogFieldUpdate<Value: Sendable>: Sendable {
     /// Leave the existing persisted column value untouched.
@@ -195,6 +227,12 @@ public actor SidecarCatalog {
             focal_length_mm REAL,
             frame_count INTEGER NOT NULL DEFAULT 1,
             note TEXT
+        );
+        CREATE TABLE IF NOT EXISTS staged_photo_deletions (
+            asset_id TEXT PRIMARY KEY NOT NULL,
+            local_identifier TEXT NOT NULL,
+            filename TEXT NOT NULL,
+            staged_at REAL NOT NULL
         );
         """
         var errMsg: UnsafeMutablePointer<CChar>?
@@ -863,5 +901,152 @@ public actor SidecarCatalog {
         let data = try encoder.encode(records)
         try data.write(to: destinationURL, options: .atomic)
         return records.count
+    }
+
+    // MARK: - Staged Apple Photos Deletions (Single-Batch Confirmation Queue)
+
+    /// Loads all persisted Apple Photos deletion records ordered most-recently-staged first.
+    ///
+    /// Returns:
+    ///   Ordered `[StagedPhotoDeletionRecord]` entries (`[]` if none or if the catalog cannot be queried).
+    ///
+    /// Note:
+    ///   Supports Apple's Human Interface Guidelines
+    ///   (https://developer.apple.com/design/human-interface-guidelines) by persisting reversible
+    ///   staged deletions across sessions until the user commits them in one confirmation batch.
+    public func loadStagedPhotoDeletions() -> [StagedPhotoDeletionRecord] {
+        guard let db else { return [] }
+        let sql = """
+        SELECT asset_id, local_identifier, filename, staged_at
+        FROM staged_photo_deletions
+        ORDER BY staged_at DESC;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return []
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        var records: [StagedPhotoDeletionRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let idPtr = sqlite3_column_text(stmt, 0),
+                  let localIDPtr = sqlite3_column_text(stmt, 1),
+                  let filenamePtr = sqlite3_column_text(stmt, 2) else {
+                continue
+            }
+            let assetID = String(cString: idPtr)
+            let localIdentifier = String(cString: localIDPtr)
+            let filename = String(cString: filenamePtr)
+            let stagedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+            records.append(
+                StagedPhotoDeletionRecord(
+                    assetID: assetID,
+                    localIdentifier: localIdentifier,
+                    filename: filename,
+                    stagedAt: stagedAt
+                )
+            )
+        }
+        return records
+    }
+
+    /// Atomically inserts or replaces staged Apple Photos deletion records inside a single SQLite transaction.
+    ///
+    /// Args:
+    ///   records: Staged deletion records to persist.
+    ///
+    /// Throws:
+    ///   `CatalogError` if opening the transaction or executing any upsert fails.
+    public func addStagedPhotoDeletions(_ records: [StagedPhotoDeletionRecord]) throws {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        guard !records.isEmpty else { return }
+
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+
+        let sql = """
+        INSERT OR REPLACE INTO staged_photo_deletions (
+            asset_id, local_identifier, filename, staged_at
+        ) VALUES (?1, ?2, ?3, ?4);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        do {
+            for record in records {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                sqlite3_bind_text(stmt, 1, record.assetID, -1, transient)
+                sqlite3_bind_text(stmt, 2, record.localIdentifier, -1, transient)
+                sqlite3_bind_text(stmt, 3, record.filename, -1, transient)
+                sqlite3_bind_double(stmt, 4, record.stagedAt.timeIntervalSince1970)
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+                }
+            }
+            guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
+                throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            throw error
+        }
+    }
+
+    /// Removes specific staged Apple Photos deletion records by `asset_id`.
+    ///
+    /// Args:
+    ///   assetIDs: Asset identifiers to unstage (e.g., after Undo or Restore).
+    ///
+    /// Throws:
+    ///   `CatalogError` if preparing or executing any delete chunk fails.
+    public func removeStagedPhotoDeletions(assetIDs: [String]) throws {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        guard !assetIDs.isEmpty else { return }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let chunkSize = 400
+        var start = 0
+        while start < assetIDs.count {
+            let end = min(start + chunkSize, assetIDs.count)
+            let slice = assetIDs[start..<end]
+            let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+            let sql = "DELETE FROM staged_photo_deletions WHERE asset_id IN (\(placeholders));"
+
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for (offset, id) in slice.enumerated() {
+                sqlite3_bind_text(stmt, Int32(offset + 1), id, -1, transient)
+            }
+            guard sqlite3_step(stmt) == SQLITE_DONE else {
+                throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+            }
+            start = end
+        }
+    }
+
+    /// Clears every row in `staged_photo_deletions` after committing or resetting the queue.
+    ///
+    /// Throws:
+    ///   `CatalogError` if executing the delete statement fails.
+    public func clearAllStagedPhotoDeletions() throws {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        var errMsg: UnsafeMutablePointer<CChar>?
+        let rc = sqlite3_exec(db, "DELETE FROM staged_photo_deletions;", nil, nil, &errMsg)
+        if rc != SQLITE_OK {
+            let msg = errMsg.map { String(cString: $0) } ?? "code \(rc)"
+            sqlite3_free(errMsg)
+            throw CatalogError.statementFailed(msg)
+        }
     }
 }
