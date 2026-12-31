@@ -1,6 +1,7 @@
 import CoreImage
 import Foundation
 import Metal
+import os
 import simd
 
 /// Uniform buffer payload shared between `MetalImageViewport` and `ViewportShaders`.
@@ -73,8 +74,15 @@ public final class MetalContext: @unchecked Sendable {
     /// Isolated background command queue dedicated to `CIContext` RAW demosaicing and mipmap generation blits.
     public let decodeCommandQueue: MTLCommandQueue
 
-    /// Display P3 Core Image rendering context bound to `decodeCommandQueue`.
-    public let ciContext: CIContext
+    /// Lock-protected Display P3 Core Image rendering context bound to `decodeCommandQueue`.
+    /// Rotatable via `recycleCIContext()` so Core Image's private C++ `CI::MetalContext` `MTLHeap`
+    /// render-target slab pool releases cleanly back to macOS after heavy 40 MP RAW bursts.
+    private let ciContextLock: OSAllocatedUnfairLock<CIContext>
+
+    /// Current Display P3 Core Image rendering context bound to `decodeCommandQueue`.
+    public var ciContext: CIContext {
+        ciContextLock.withLock { $0 }
+    }
 
     /// Standard Display P3 color space used across viewport and preview pipelines.
     public let displayP3ColorSpace: CGColorSpace
@@ -107,12 +115,7 @@ public final class MetalContext: @unchecked Sendable {
         }
 
         let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-        let ciOptions: [CIContextOption: Any] = [
-            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? p3,
-            .outputColorSpace: p3,
-            .cacheIntermediates: false
-        ]
-        let ciContext = CIContext(mtlCommandQueue: decodeQueue, options: ciOptions)
+        let ciContext = Self.makeDisplayP3CIContext(commandQueue: decodeQueue, displayP3: p3)
 
         let library: MTLLibrary
         do {
@@ -142,9 +145,38 @@ public final class MetalContext: @unchecked Sendable {
         self.device = device
         self.commandQueue = queue
         self.decodeCommandQueue = decodeQueue
-        self.ciContext = ciContext
+        self.ciContextLock = OSAllocatedUnfairLock(initialState: ciContext)
         self.displayP3ColorSpace = p3
         self.viewportPipeline = pipeline
+    }
+
+    /// Rotates the underlying `CIContext` instance so Core Image's internal C++ `CI::MetalContext`
+    /// `MTLHeap` render-target slabs (`owned unmapped (graphics)`) are released back to Unified Memory.
+    ///
+    /// Thread-safe: in-flight renders retain their captured `CIContext` local reference until completion.
+    public func recycleCIContext() {
+        let fresh = Self.makeDisplayP3CIContext(
+            commandQueue: decodeCommandQueue,
+            displayP3: displayP3ColorSpace
+        )
+        let retired = ciContextLock.withLock { current -> CIContext in
+            let old = current
+            current = fresh
+            return old
+        }
+        retired.clearCaches()
+    }
+
+    private static func makeDisplayP3CIContext(
+        commandQueue: MTLCommandQueue,
+        displayP3: CGColorSpace
+    ) -> CIContext {
+        let ciOptions: [CIContextOption: Any] = [
+            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? displayP3,
+            .outputColorSpace: displayP3,
+            .cacheIntermediates: false
+        ]
+        return CIContext(mtlCommandQueue: commandQueue, options: ciOptions)
     }
 
     /// Asynchronously initializes `MetalContext` on a background detached task so main-thread launch stays `< 100 ms`.

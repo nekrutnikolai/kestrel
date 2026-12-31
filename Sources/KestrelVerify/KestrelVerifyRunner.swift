@@ -585,7 +585,7 @@ struct KestrelVerifyRunner {
     }
 
     static func testMetalPanoramaStitching() async throws -> String {
-        let sceneW = 390, frameW = 200, frameH = 130
+        let sceneW = 480, frameW = 200, frameH = 130
         let scene = makeNonPeriodicLandscape(sceneWidth: sceneW, height: frameH)
         func frame(at dx: Int, gain: Double) -> CGImage {
             var buf = [UInt8](repeating: 0, count: frameW * frameH * 4)
@@ -606,8 +606,15 @@ struct KestrelVerifyRunner {
             return ctx.makeImage()!
         }
 
-        let frames = ["pan0": frame(at: 0, gain: 0.88), "pan1": frame(at: 64, gain: 1.0), "pan2": frame(at: 128, gain: 1.12)]
-        let assets = ["pan0", "pan1", "pan2"].map { id in
+        // Use 4 frames (`count >= 4`) so `PanoramaRegistrationEngine.registerFrames` exercises the
+        // non-adjacent 2D cross-row loop-closure candidate scan (`0..<(count - 2)` / `(i + 2)..<count`).
+        let frames = [
+            "pan0": frame(at: 0, gain: 0.88),
+            "pan1": frame(at: 56, gain: 0.96),
+            "pan2": frame(at: 112, gain: 1.04),
+            "pan3": frame(at: 168, gain: 1.12)
+        ]
+        let assets = ["pan0", "pan1", "pan2", "pan3"].map { id in
             PhotoAsset(
                 id: id, filename: "\(id).ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).ARW")),
                 metadata: EXIFMetadata(focalLengthMM: 50, pixelWidth: frameW, pixelHeight: frameH, isRAW: true)
@@ -620,8 +627,8 @@ struct KestrelVerifyRunner {
         let res = try await panoService.stitchPanorama(
             PanoramaRequest(groupID: "pg1", assets: assets, projection: .planar, horizonAngleDegrees: 0, autoCrop: true)
         ) { _, _ in }
-        try expect(res.pixelWidth >= frameW + 90 && res.pixelHeight >= 90, "Unexpected stitched dimensions \(res.pixelWidth)x\(res.pixelHeight)")
-        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched \(res.pixelWidth)x\(res.pixelHeight)"
+        try expect(res.pixelWidth >= frameW + 110 && res.pixelHeight >= 90, "Unexpected stitched dimensions \(res.pixelWidth)x\(res.pixelHeight)")
+        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight)"
     }
 
     static func testSpeciesIDContracts() async throws -> String {

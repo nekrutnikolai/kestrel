@@ -508,12 +508,21 @@ public final class KestrelAppState {
     private var hudDismissTask: Task<Void, Never>?
     private var mergeBannerDismissTask: Task<Void, Never>?
     private var keyMonitor: Any?
-    private var thumbnailTasks: [String: Task<Void, Never>] = [:]
-    private var thumbnailLRUOrder: [String] = []
-    private let maxCachedThumbnails = 320
-    private let maxConcurrentThumbnailLoads = 6
-    private let maxPendingThumbnails = 96
-    private var pendingThumbnailQueue: [PhotoAsset] = []
+    @ObservationIgnored private var thumbnailTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var thumbnailUpgradeTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var thumbnailLRUOrder: [String] = []
+    @ObservationIgnored private var crispThumbnailAssetIDs: Set<String> = []
+    @ObservationIgnored private var stagedCompletedThumbnails: [String: CGImage] = [:]
+    @ObservationIgnored private var thumbnailFlushTask: Task<Void, Never>?
+    @ObservationIgnored private var lastGalleryAppearedIndex: Int = 0
+    @ObservationIgnored private var lastGalleryPrefetchAnchorIndex: Int = -100
+    private let maxCachedThumbnails = 768
+    private let maxConcurrentThumbnailLoads = 16
+    private let maxPendingThumbnails = 160
+    private let maxConcurrentThumbnailUpgrades = 4
+    private let maxPendingThumbnailUpgrades = 96
+    @ObservationIgnored private var pendingThumbnailQueue: [PhotoAsset] = []
+    @ObservationIgnored private var pendingThumbnailUpgradeQueue: [PhotoAsset] = []
 
     private func invalidateFilterAndNavigationCaches() {
         cachedToolbarAndSpeciesGroups = nil
@@ -957,8 +966,9 @@ public final class KestrelAppState {
         // 2. Trim transient PhotoKit preheat/proxy/clone caches.
         services.photoSource.trimTransientCaches(keepFocusedOnly: level < .critical)
 
-        // 3. Trim @MainActor caches while preserving the active group & selection.
-        if thumbnails.count > 96 {
+        // 3. Trim @MainActor caches while preserving the active group, selection & visible gallery scroll buffer.
+        let thumbnailTrimCap = (workspaceMode == .gallery) ? 288 : 96
+        if thumbnails.count > thumbnailTrimCap {
             var protectedThumbIDs = Set<String>()
             if let selID = selectedAssetID {
                 protectedThumbIDs.insert(selID)
@@ -981,13 +991,15 @@ public final class KestrelAppState {
             for key in thumbnails.keys where !tracked.contains(key) {
                 thumbnailLRUOrder.append(key)
             }
-            while thumbnails.count > 96 {
+            while thumbnails.count > thumbnailTrimCap {
                 if let evictIdx = thumbnailLRUOrder.firstIndex(where: { !protectedThumbIDs.contains($0) }) {
                     let evicted = thumbnailLRUOrder.remove(at: evictIdx)
                     thumbnails.removeValue(forKey: evicted)
+                    crispThumbnailAssetIDs.remove(evicted)
                 } else if let fallbackIdx = thumbnailLRUOrder.firstIndex(where: { $0 != selectedAssetID }) {
                     let evicted = thumbnailLRUOrder.remove(at: fallbackIdx)
                     thumbnails.removeValue(forKey: evicted)
+                    crispThumbnailAssetIDs.remove(evicted)
                 } else {
                     break
                 }
@@ -2958,6 +2970,10 @@ public final class KestrelAppState {
         for id in deletedIDs {
             thumbnailTasks[id]?.cancel()
             thumbnailTasks.removeValue(forKey: id)
+            thumbnailUpgradeTasks[id]?.cancel()
+            thumbnailUpgradeTasks.removeValue(forKey: id)
+            stagedCompletedThumbnails.removeValue(forKey: id)
+            crispThumbnailAssetIDs.remove(id)
             thumbnails.removeValue(forKey: id)
             if speciesPredictions[id] != nil {
                 removals[id] = nil
@@ -2968,6 +2984,7 @@ public final class KestrelAppState {
         }
         thumbnailLRUOrder.removeAll { deletedSet.contains($0) }
         pendingThumbnailQueue.removeAll { deletedSet.contains($0.id) }
+        pendingThumbnailUpgradeQueue.removeAll { deletedSet.contains($0.id) }
 
         if let activeID = activeFrameAssetID, deletedSet.contains(activeID) {
             decodeTask?.cancel()
@@ -5337,26 +5354,83 @@ public final class KestrelAppState {
 
     // MARK: - Bounded Thumbnail Pipeline (LIFO Viewport Prioritization)
 
-    /// Enqueues a bounded LIFO thumbnail fetch (`320 px`) for `asset` if not already cached or in flight,
-    /// touching LRU recency when cached and dropping stale off-screen requests beyond `maxPendingThumbnails`.
+    /// Requests the primary thumbnail for a visible Gallery `PhotoGroup` and prefetches up to `28` upcoming
+    /// groups in the active scroll direction (batch-resolving PhotoKit `PHAsset` proxies in a single query).
+    ///
+    /// Args:
+    ///   group: Visible `PhotoGroup` whose tile just entered the Gallery viewport.
+    public func requestGalleryGroupThumbnail(for group: PhotoGroup) {
+        if let primaryID = group.primaryAssetID, let primary = asset(forID: primaryID) {
+            requestThumbnailIfNeeded(for: primary, isPrefetch: false)
+        }
+
+        let visible = filteredGroups
+        guard visible.count > 1 else { return }
+        let indexMap = resolvedFilteredGroupIndexMap(for: visible)
+        guard let groupIdx = indexMap[group.id] else { return }
+
+        let direction = (groupIdx >= lastGalleryAppearedIndex) ? 1 : -1
+        lastGalleryAppearedIndex = groupIdx
+
+        guard abs(groupIdx - lastGalleryPrefetchAnchorIndex) >= 4 else { return }
+        lastGalleryPrefetchAnchorIndex = groupIdx
+
+        var lookaheadAssets: [PhotoAsset] = []
+        lookaheadAssets.reserveCapacity(28)
+        for step in 1...28 {
+            let candidateIdx = groupIdx + (direction * step)
+            guard visible.indices.contains(candidateIdx) else { break }
+            if let pid = visible[candidateIdx].primaryAssetID,
+               thumbnails[pid] == nil,
+               stagedCompletedThumbnails[pid] == nil,
+               let candidateAsset = asset(forID: pid) {
+                lookaheadAssets.append(candidateAsset)
+            }
+        }
+
+        guard !lookaheadAssets.isEmpty else { return }
+        services.photoSource.prefetchGalleryAssets(lookaheadAssets)
+        // Insert in reverse order at the front (bottom) of the LIFO stack so closer rows decode first
+        // while any on-screen `.onAppear` tile (`isPrefetch: false`, appended to the top) always wins.
+        for candidate in lookaheadAssets.reversed() {
+            requestThumbnailIfNeeded(for: candidate, isPrefetch: true)
+        }
+    }
+
+    /// Enqueues a bounded 2-stage LIFO thumbnail fetch (`360 px`) for `asset` if not already cached or in flight:
+    /// Pass 1 loads local fast thumbnails (`< 2 ms` PhotoKit `ithmb` / embedded RAW JPEG, 16-way concurrent, zero network stalls),
+    /// and Pass 2 upgrades small table micro-thumbnails or cloud-evicted assets asynchronously to full Retina sharpness.
     ///
     /// Args:
     ///   asset: `PhotoAsset` requiring a gallery, filmstrip, or map-pin thumbnail.
-    public func requestThumbnailIfNeeded(for asset: PhotoAsset) {
-        if thumbnails[asset.id] != nil {
-            touchThumbnailLRU(asset.id)
+    ///   isPrefetch: When `true`, inserts at the low-priority bottom of the LIFO queue so visible tiles take precedence.
+    public func requestThumbnailIfNeeded(for asset: PhotoAsset, isPrefetch: Bool = false) {
+        if thumbnails[asset.id] != nil || stagedCompletedThumbnails[asset.id] != nil {
+            if !isPrefetch {
+                touchThumbnailLRU(asset.id)
+            }
             return
         }
         guard thumbnailTasks[asset.id] == nil else {
             return
         }
         if let existingIdx = pendingThumbnailQueue.firstIndex(where: { $0.id == asset.id }) {
+            if isPrefetch {
+                return
+            }
             pendingThumbnailQueue.remove(at: existingIdx)
         } else if pendingThumbnailQueue.count >= maxPendingThumbnails {
+            if isPrefetch {
+                return
+            }
             // Drop oldest off-screen queued tile when scrolling rapidly across large 20,000+ photo libraries.
             pendingThumbnailQueue.removeFirst()
         }
-        pendingThumbnailQueue.append(asset)
+        if isPrefetch {
+            pendingThumbnailQueue.insert(asset, at: 0)
+        } else {
+            pendingThumbnailQueue.append(asset)
+        }
         pumpThumbnailQueue()
     }
 
@@ -5364,7 +5438,9 @@ public final class KestrelAppState {
         while thumbnailTasks.count < maxConcurrentThumbnailLoads, !pendingThumbnailQueue.isEmpty {
             // LIFO: serve the tiles currently on screen first after a rapid scroll jump.
             let asset = pendingThumbnailQueue.removeLast()
-            guard thumbnails[asset.id] == nil, thumbnailTasks[asset.id] == nil else { continue }
+            guard thumbnails[asset.id] == nil,
+                  stagedCompletedThumbnails[asset.id] == nil,
+                  thumbnailTasks[asset.id] == nil else { continue }
 
             let photoSource = services.photoSource
             thumbnailTasks[asset.id] = Task {
@@ -5373,16 +5449,106 @@ public final class KestrelAppState {
                     self.pumpThumbnailQueue()
                 }
                 do {
-                    let thumb = try await photoSource.loadThumbnail(for: asset, maxPixelSize: 320, fastFormat: false)
+                    // Pass 1: Local-only fast thumbnail (< 2 ms PhotoKit `ithmb` table or embedded RAW JPEG).
+                    let fastThumb = try await photoSource.loadThumbnail(
+                        for: asset,
+                        maxPixelSize: 360,
+                        fastFormat: true,
+                        allowNetworkAccess: false
+                    )
                     guard !Task.isCancelled else { return }
-                    self.storeThumbnail(thumb, for: asset.id)
+                    let maxSide = max(fastThumb.width, fastThumb.height)
+                    if maxSide >= 240 {
+                        self.crispThumbnailAssetIDs.insert(asset.id)
+                    }
+                    self.stageThumbnailForPublish(fastThumb, for: asset.id)
                     if self.selectedAssetID == asset.id && self.activeFallbackImage == nil {
-                        self.activeFallbackImage = thumb
+                        self.activeFallbackImage = fastThumb
+                    }
+                    if maxSide < 240 {
+                        self.enqueueThumbnailCrispUpgrade(for: asset)
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    // Local fast table missed (e.g., iCloud-evicted photo): route to isolated 4-slot network lane
+                    // so slow iCloud downloads never head-of-line block local RAW scrolling.
+                    self.enqueueThumbnailCrispUpgrade(for: asset)
+                }
+            }
+        }
+    }
+
+    private func enqueueThumbnailCrispUpgrade(for asset: PhotoAsset) {
+        guard !crispThumbnailAssetIDs.contains(asset.id),
+              thumbnailUpgradeTasks[asset.id] == nil else { return }
+        if let existingIdx = pendingThumbnailUpgradeQueue.firstIndex(where: { $0.id == asset.id }) {
+            pendingThumbnailUpgradeQueue.remove(at: existingIdx)
+        } else if pendingThumbnailUpgradeQueue.count >= maxPendingThumbnailUpgrades {
+            pendingThumbnailUpgradeQueue.removeFirst()
+        }
+        pendingThumbnailUpgradeQueue.append(asset)
+        pumpThumbnailUpgradeQueue()
+    }
+
+    private func pumpThumbnailUpgradeQueue() {
+        while thumbnailUpgradeTasks.count < maxConcurrentThumbnailUpgrades,
+              !pendingThumbnailUpgradeQueue.isEmpty {
+            let asset = pendingThumbnailUpgradeQueue.removeLast()
+            guard !crispThumbnailAssetIDs.contains(asset.id),
+                  thumbnailUpgradeTasks[asset.id] == nil else { continue }
+
+            let photoSource = services.photoSource
+            thumbnailUpgradeTasks[asset.id] = Task {
+                defer {
+                    self.thumbnailUpgradeTasks[asset.id] = nil
+                    self.pumpThumbnailUpgradeQueue()
+                }
+                do {
+                    let crisp = try await photoSource.loadThumbnail(
+                        for: asset,
+                        maxPixelSize: 360,
+                        fastFormat: false,
+                        allowNetworkAccess: true
+                    )
+                    guard !Task.isCancelled else { return }
+                    self.crispThumbnailAssetIDs.insert(asset.id)
+                    self.stageThumbnailForPublish(crisp, for: asset.id)
+                    if self.selectedAssetID == asset.id && self.activeFallbackImage == nil {
+                        self.activeFallbackImage = crisp
                     }
                 } catch {
                     // Non-fatal in thumbnail lists.
                 }
             }
+        }
+    }
+
+    /// Coalesces concurrent thumbnail completions within a 10 ms frame window so 16 parallel tile loads
+    /// trigger one SwiftUI `@Observable` `thumbnails` invalidation instead of 16 separate grid layouts.
+    private func stageThumbnailForPublish(_ image: CGImage, for assetID: String) {
+        if thumbnailFlushTask == nil && stagedCompletedThumbnails.isEmpty {
+            // Publish first ready tile immediately (0 ms latency), then open a 10 ms coalescing window
+            // for sibling tiles completing on the same display frame.
+            storeThumbnail(image, for: assetID)
+            thumbnailFlushTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(10))
+                guard let self else { return }
+                self.flushStagedThumbnails()
+            }
+            return
+        }
+        stagedCompletedThumbnails[assetID] = image
+    }
+
+    private func flushStagedThumbnails() {
+        thumbnailFlushTask = nil
+        guard !stagedCompletedThumbnails.isEmpty else { return }
+        let batch = stagedCompletedThumbnails
+        stagedCompletedThumbnails.removeAll(keepingCapacity: true)
+        for (assetID, image) in batch {
+            storeThumbnail(image, for: assetID)
         }
     }
 
@@ -5393,6 +5559,7 @@ public final class KestrelAppState {
             let evicted = thumbnailLRUOrder.removeFirst()
             if evicted != selectedAssetID {
                 thumbnails.removeValue(forKey: evicted)
+                crispThumbnailAssetIDs.remove(evicted)
             }
         }
     }
@@ -6579,7 +6746,13 @@ public final class KestrelAppState {
         LoupeCompareController.shared(for: self).teardown()
         thumbnailTasks.values.forEach { $0.cancel() }
         thumbnailTasks.removeAll()
+        thumbnailUpgradeTasks.values.forEach { $0.cancel() }
+        thumbnailUpgradeTasks.removeAll()
+        thumbnailFlushTask?.cancel()
+        thumbnailFlushTask = nil
+        stagedCompletedThumbnails.removeAll()
         pendingThumbnailQueue.removeAll()
+        pendingThumbnailUpgradeQueue.removeAll()
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
@@ -6621,9 +6794,18 @@ public final class KestrelAppState {
         LoupeCompareController.shared(for: self).teardown()
         thumbnailTasks.values.forEach { $0.cancel() }
         thumbnailTasks.removeAll()
+        thumbnailUpgradeTasks.values.forEach { $0.cancel() }
+        thumbnailUpgradeTasks.removeAll()
+        thumbnailFlushTask?.cancel()
+        thumbnailFlushTask = nil
+        stagedCompletedThumbnails.removeAll()
+        crispThumbnailAssetIDs.removeAll()
         pendingThumbnailQueue.removeAll()
+        pendingThumbnailUpgradeQueue.removeAll()
         thumbnails.removeAll()
         thumbnailLRUOrder.removeAll()
+        lastGalleryAppearedIndex = 0
+        lastGalleryPrefetchAnchorIndex = -100
         services.photoSource.clearSourceCaches()
         services.imageRenderer.clearCaches()
         undoManager.removeAllActions()

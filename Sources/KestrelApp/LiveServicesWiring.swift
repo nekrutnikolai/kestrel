@@ -393,6 +393,12 @@ struct LivePhotoSourceAdapter: PhotoSourceService {
         )
     }
 
+    func prefetchGalleryAssets(_ assets: [PhotoAsset]) {
+        let localIDs = assets.compactMap(\.photoLibraryIdentifier)
+        guard !localIDs.isEmpty else { return }
+        photosService.prefetchGalleryAssets(localIdentifiers: localIDs)
+    }
+
     func loadOpticalMetadata(for asset: PhotoAsset) async -> EXIFMetadata? {
         switch asset.origin {
         case let .localFile(url):
@@ -412,6 +418,11 @@ struct LivePhotoSourceAdapter: PhotoSourceService {
     /// Releases transient PhotoKit `PHAsset` proxies, active preheat windows, and APFS RAW ring-buffer files.
     func clearSourceCaches() {
         photosService.clearCaches()
+    }
+
+    /// Trims transient PhotoKit caches without wiping active gallery `PHAsset` lookup proxies during browsing.
+    func trimTransientCaches(keepFocusedOnly: Bool) {
+        photosService.trimTransientCaches(keepFocusedOnly: keepFocusedOnly)
     }
 
     private func mapAccess(_ s: PhotosAccessState) -> LibraryAccessState {
@@ -1106,14 +1117,14 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
     }
 
-    /// Purges all in-flight decode/prefetch tasks, GPU `TextureCache` entries, and Core Image intermediate caches.
+    /// Purges all in-flight decode/prefetch tasks, GPU `TextureCache` entries, and rotates Core Image's `MTLHeap`.
     func clearCaches() {
         cancelAllInFlightWork()
         textureCache.removeAll()
-        metalContext?.ciContext.clearCaches()
+        metalContext?.recycleCIContext()
     }
 
-    /// Trims GPU `TextureCache` to `targetBytes`, cancels background neighbor prefetch tasks, and clears Core Image caches.
+    /// Trims GPU `TextureCache` to `targetBytes`, cancels background neighbor prefetch tasks, and recycles Core Image's `MTLHeap`.
     ///
     /// Preserves smooth Loupe responsiveness under Unified Memory pressure per
     /// `https://developer.apple.com/design/human-interface-guidelines`.
@@ -1127,7 +1138,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
         cancelPrefetchWork()
         textureCache.trim(toBytes: targetBytes)
-        metalContext?.ciContext.clearCaches()
+        metalContext?.recycleCIContext()
     }
 
     private func cancelPrefetchWork() {

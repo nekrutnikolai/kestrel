@@ -190,8 +190,9 @@ public final class PhotosLibraryService: @unchecked Sendable {
 
     private static let maxPreheatWindowCount = 12
     private static let minScrubOpportunisticDimension = 768
-    private static let maxCachedPHAssets = 256
-    private static let focusedTrimmedPHAssetCap = 64
+    private static let maxCachedPHAssets = 1_024
+    private static let focusedTrimmedPHAssetCap = 256
+    private static let criticalTrimmedPHAssetCap = 128
     private static let maxRecentRAWEntries = 4
     private static let staleTempFileAgeSeconds: TimeInterval = 3_600
 
@@ -410,18 +411,15 @@ public final class PhotosLibraryService: @unchecked Sendable {
     ///   keepFocusedOnly: When `true`, purges `PHCachingImageManager`, trims `assetCache` to `<= 64` entries,
     ///     and trims `rawRingBuffer` to at most `1` most-recent clone; when `false`, calls `clearSourceCaches()`.
     public func trimTransientCaches(keepFocusedOnly: Bool) {
-        guard keepFocusedOnly else {
-            clearSourceCaches()
-            return
-        }
-
         resetPreheatWindow()
+        let targetAssetCap = keepFocusedOnly ? Self.focusedTrimmedPHAssetCap : Self.criticalTrimmedPHAssetCap
         assetCache.withLock { cache in
-            cache.trim(to: Self.focusedTrimmedPHAssetCap)
+            cache.trim(to: targetAssetCap)
         }
+        let keepClones = keepFocusedOnly ? 1 : 0
         let evictedURLs = rawRingLock.withLock { entries -> [URL] in
-            guard entries.count > 1 else { return [] }
-            let dropCount = entries.count - 1
+            guard entries.count > keepClones else { return [] }
+            let dropCount = entries.count - keepClones
             let urls = entries.prefix(dropCount).map(\.cachedURL)
             entries.removeFirst(dropCount)
             return urls
@@ -429,6 +427,23 @@ public final class PhotosLibraryService: @unchecked Sendable {
         let fm = FileManager.default
         for url in evictedURLs {
             try? fm.removeItem(at: url)
+        }
+    }
+
+    /// Batch-resolves `PHAsset` proxies off the main thread in a single PhotoKit query for upcoming
+    /// scrolled gallery rows so individual tile thumbnail requests hit `assetCache` in `O(1)` (`< 1 µs`).
+    ///
+    /// Args:
+    ///   localIdentifiers: Upcoming `PHAsset.localIdentifier` values in scroll direction (clamped to 48).
+    public func prefetchGalleryAssets(localIdentifiers: [String]) {
+        guard currentAccessState().canRead, !localIdentifiers.isEmpty else { return }
+        let capped = Array(localIdentifiers.prefix(48))
+        let missing = assetCache.withLock { cache -> [String] in
+            capped.filter { cache.byID[$0] == nil }
+        }
+        guard !missing.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = self?.resolvePHAssets(localIdentifiers: missing)
         }
     }
 
@@ -953,7 +968,17 @@ public final class PhotosLibraryService: @unchecked Sendable {
         allowNetworkAccess: Bool = true
     ) async throws -> CGImage {
         try Task.checkCancellation()
-        guard let phAsset = resolvePHAsset(localIdentifier: localIdentifier) else {
+        // Resolve `PHAsset` off any caller `@MainActor` thread if `assetCache` misses.
+        let cachedAsset = assetCache.withLock { $0.byID[localIdentifier] }
+        let phAsset: PHAsset?
+        if let cachedAsset {
+            phAsset = cachedAsset
+        } else {
+            phAsset = await Task.detached(priority: .userInitiated) { [weak self] in
+                self?.resolvePHAsset(localIdentifier: localIdentifier)
+            }.value
+        }
+        guard let phAsset else {
             throw PhotosServiceError.assetNotFound
         }
 
@@ -1111,7 +1136,8 @@ public final class PhotosLibraryService: @unchecked Sendable {
                 space: colorSpace,
                 bitmapInfo: bitmapInfo
             ) {
-                ctx.interpolationQuality = .high
+                // Exact 1:1 bitmap copy severs PhotoKit IOSurface backing without resampling cost.
+                ctx.interpolationQuality = .none
                 ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
                 if let decoded = ctx.makeImage() {
                     return decoded

@@ -7,6 +7,7 @@ import KestrelML
 import KestrelPhotos
 import KestrelUI
 import Metal
+import os
 import SwiftUI
 import simd
 
@@ -3788,7 +3789,88 @@ enum KestrelUIExperienceChecks {
             "handleMemoryWatchdogPressure(.elevated) failed to preserve selected g-k-2 master or trim non-selected masters/thumbnails (focus=\(memState.focusStackResults.keys), pano=\(memState.panoramaResults.keys), thumbs=\(memState.thumbnails.count))"
         )
 
-        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release) verified"
+        // 6. Verify directional +28-group Gallery scroll lookahead, 2-stage fast+crisp promotion & CIContext recycle.
+        if let metalCtx = try? await MetalContext.createAsync() {
+            let ciBefore = metalCtx.ciContext
+            metalCtx.recycleCIContext()
+            let ciAfter = metalCtx.ciContext
+            try KestrelVerifyRunner.expect(
+                ciBefore !== ciAfter,
+                "MetalContext.recycleCIContext() failed to rotate the underlying CIContext instance"
+            )
+        }
+
+        final class TwoStageGalleryThumbPhotoSource: PhotoSourceService, @unchecked Sendable {
+            private let lock = OSAllocatedUnfairLock(initialState: (fastCalls: 0, crispCalls: 0, prefetchedBatches: 0))
+            let microThumb = MockKestrelServices.makePlaceholderImage(width: 120, height: 80, gray: 110)
+            let crispThumb = MockKestrelServices.makePlaceholderImage(width: 360, height: 240, gray: 180)
+            func currentAccessState() -> LibraryAccessState { .authorized }
+            func requestAccess() async -> LibraryAccessState { .authorized }
+            func fetchAlbums() async throws -> [LibraryAlbum] { [] }
+            func fetchAlbumAssets(albumID: String, limit: Int) async throws -> [PhotoAsset] { [] }
+            func scanFolder(url: URL) async throws -> [PhotoAsset] { [] }
+            func prefetchGalleryAssets(_ assets: [PhotoAsset]) {
+                lock.withLock { $0.prefetchedBatches += 1 }
+            }
+            func loadThumbnail(
+                for asset: PhotoAsset,
+                maxPixelSize: Int,
+                fastFormat: Bool,
+                allowNetworkAccess: Bool
+            ) async throws -> CGImage {
+                if fastFormat && !allowNetworkAccess {
+                    lock.withLock { $0.fastCalls += 1 }
+                    return microThumb
+                }
+                lock.withLock { $0.crispCalls += 1 }
+                return crispThumb
+            }
+            func stats() -> (fastCalls: Int, crispCalls: Int, prefetchedBatches: Int) {
+                lock.withLock { $0 }
+            }
+        }
+
+        let galleryPhotoSource = TwoStageGalleryThumbPhotoSource()
+        var galleryServices = MockKestrelServices.make()
+        galleryServices.photoSource = galleryPhotoSource
+        let galleryState = KestrelAppState(services: galleryServices)
+        defer { galleryState.cancelAllBackgroundTasks() }
+
+        let lookaheadAssets = (0..<20).map { idx in
+            PhotoAsset(
+                id: "gl-\(idx)",
+                filename: "GL_\(idx).RAF",
+                origin: .photoLibrary(localIdentifier: "ph-gl-\(idx)")
+            )
+        }
+        let lookaheadGroups = lookaheadAssets.enumerated().map { idx, asset in
+            PhotoGroup(id: "gg-\(idx)", kind: .single, assetIDs: [asset.id])
+        }
+        galleryState.assets = lookaheadAssets
+        galleryState.groups = lookaheadGroups
+        galleryState.workspaceMode = .gallery
+        galleryState.requestGalleryGroupThumbnail(for: lookaheadGroups[0])
+
+        let galleryThumbDeadline = CFAbsoluteTimeGetCurrent() + 1.5
+        while CFAbsoluteTimeGetCurrent() < galleryThumbDeadline {
+            if galleryState.thumbnails.count >= 20,
+               let firstThumb = galleryState.thumbnails["gl-0"],
+               firstThumb.width == 360 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(12))
+        }
+        let gStats = galleryPhotoSource.stats()
+        try KestrelVerifyRunner.expect(
+            galleryState.thumbnails.count == 20
+                && galleryState.thumbnails["gl-0"]?.width == 360
+                && gStats.prefetchedBatches >= 1
+                && gStats.fastCalls >= 20
+                && gStats.crispCalls >= 1,
+            "Gallery directional lookahead + 2-stage fast->crisp thumbnail pipeline failed (thumbs=\(galleryState.thumbnails.count), gl0W=\(String(describing: galleryState.thumbnails["gl-0"]?.width)), stats=\(gStats))"
+        )
+
+        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + 2-stage Gallery lookahead) verified"
     }
 
     /// RGB & luminance summary computed over a centered image patch.

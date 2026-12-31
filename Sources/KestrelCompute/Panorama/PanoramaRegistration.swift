@@ -131,7 +131,7 @@ internal enum PanoramaRegistrationEngine {
         let refW = Double(proxies[anchorIndex].sourceWidth)
         let refH = Double(proxies[anchorIndex].sourceHeight)
         if count >= 4 {
-            for i in 0..<count {
+            for i in 0..<(count - 2) {
                 for j in (i + 2)..<count {
                     try Task.checkCancellation()
                     let delta = initialCenters[j] - initialCenters[i]

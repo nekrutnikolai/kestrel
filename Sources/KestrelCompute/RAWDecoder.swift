@@ -6,6 +6,7 @@ import Foundation
 import ImageIO
 import KestrelCore
 import Metal
+import os
 
 /// Errors raised during Tier 1 preview extraction, Tier 1.5 fast Unified Memory upload, or Tier 2 GPU RAW demosaicing.
 public enum RAWDecodeError: Error, LocalizedError, Sendable {
@@ -286,6 +287,7 @@ public struct AppleRAWDecoder: RAWDecoder {
     )
 
     private static let demosaicGate = DemosaicConcurrencyGate(maxConcurrent: 1)
+    private static let renderRecycleCounter = OSAllocatedUnfairLock(initialState: 0)
 
     /// Uncached `ImageIO` source dictionary computed dynamically for Swift 6 strict concurrency safety.
     private static var uncachedSourceOptions: CFDictionary {
@@ -836,9 +838,21 @@ public struct AppleRAWDecoder: RAWDecoder {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 Self.renderQueue.async {
+                    let activeCIContext = metalContext.ciContext
                     let result: Result<Void, Error> = autoreleasepool {
                         defer {
-                            metalContext.ciContext.clearCaches()
+                            activeCIContext.clearCaches()
+                            let shouldRecycle = Self.renderRecycleCounter.withLock { count -> Bool in
+                                count += 1
+                                if count >= 8 {
+                                    count = 0
+                                    return true
+                                }
+                                return false
+                            }
+                            if shouldRecycle {
+                                metalContext.recycleCIContext()
+                            }
                         }
                         do {
                             try cancelToken.checkCancellation()
@@ -853,7 +867,7 @@ public struct AppleRAWDecoder: RAWDecoder {
                             destination.isFlipped = true
 
                             try cancelToken.checkCancellation()
-                            let task = try metalContext.ciContext.startTask(
+                            let task = try activeCIContext.startTask(
                                 toRender: image,
                                 from: bounds,
                                 to: destination,

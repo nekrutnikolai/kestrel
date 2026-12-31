@@ -28,10 +28,17 @@ public final class UnifiedMemoryWatchdog: @unchecked Sendable {
     /// Hard physical-footprint threshold (default `2.20 GiB`) triggering aggressive purge and background-loop backpressure.
     public let hardCeilingBytes: UInt64
 
+    private struct WatchdogState: Sendable {
+        var level: PressureLevel = .normal
+        var lastPurgeTime: TimeInterval = 0
+        var lastPurgeBytes: UInt64 = 0
+        var lastLogTime: TimeInterval = 0
+    }
+
     private let onPressure: @Sendable (PressureLevel, UInt64) -> Void
     private let timerQueue = DispatchQueue(label: "com.nekrutnikolai.kestrel.mem-watchdog", qos: .utility)
     private var timer: DispatchSourceTimer?
-    private let stateLock = OSAllocatedUnfairLock(initialState: PressureLevel.normal)
+    private let stateLock = OSAllocatedUnfairLock(initialState: WatchdogState())
 
     /// Creates and starts a process-level Unified Memory watchdog.
     ///
@@ -94,7 +101,7 @@ public final class UnifiedMemoryWatchdog: @unchecked Sendable {
 
     /// Latest observed pressure level (`O(1)` lock-protected read).
     public var currentLevel: PressureLevel {
-        stateLock.withLock { $0 }
+        stateLock.withLock { $0.level }
     }
 
     /// Returns `true` when background indexing/refinement loops should pause briefly to let footprint drain.
@@ -102,13 +109,15 @@ public final class UnifiedMemoryWatchdog: @unchecked Sendable {
         currentLevel >= .critical
     }
 
-    /// Evaluates current `phys_footprint` immediately and invokes `onPressure` + `malloc_zone_pressure_relief` if needed.
+    /// Evaluates current `phys_footprint` immediately and invokes `onPressure` + `malloc_zone_pressure_relief`
+    /// on upward level transitions, `>= 128 MiB` growth, or after a 15-second cooldown (preventing 2-second cache thrashing).
     ///
     /// Returns:
     ///   Resolved `PressureLevel` for the current process footprint.
     @discardableResult
     public func checkNow() -> PressureLevel {
         let bytes = Self.currentPhysicalFootprintBytes()
+        let now = ProcessInfo.processInfo.systemUptime
         let level: PressureLevel
         if bytes >= hardCeilingBytes {
             level = .critical
@@ -118,19 +127,37 @@ public final class UnifiedMemoryWatchdog: @unchecked Sendable {
             level = .normal
         }
 
-        let previous = stateLock.withLock { state -> PressureLevel in
-            let old = state
-            state = level
-            return old
+        let decision = stateLock.withLock { state -> (shouldPurge: Bool, shouldLog: Bool) in
+            let oldLevel = state.level
+            state.level = level
+            guard level >= .elevated else {
+                return (false, false)
+            }
+
+            let escalated = level > oldLevel
+            let grewSignificantly = bytes > state.lastPurgeBytes + (128 * 1_048_576)
+            let purgeCooldownElapsed = (now - state.lastPurgeTime) >= 15.0
+            let shouldPurge = escalated || grewSignificantly || purgeCooldownElapsed
+            if shouldPurge {
+                state.lastPurgeTime = now
+                state.lastPurgeBytes = bytes
+            }
+
+            let logCooldownElapsed = (now - state.lastLogTime) >= 30.0
+            let shouldLog = (level != oldLevel) || (shouldPurge && logCooldownElapsed)
+            if shouldLog {
+                state.lastLogTime = now
+            }
+            return (shouldPurge, shouldLog)
         }
 
-        if level >= .elevated {
-            if level != previous || level == .critical {
-                let mb = Int(bytes / 1_048_576)
-                Self.logger.warning(
-                    "Unified Memory Watchdog (\(String(describing: level), privacy: .public): \(mb) MiB)"
-                )
-            }
+        if decision.shouldLog {
+            let mb = Int(bytes / 1_048_576)
+            Self.logger.warning(
+                "Unified Memory Watchdog (\(String(describing: level), privacy: .public): \(mb) MiB)"
+            )
+        }
+        if decision.shouldPurge {
             onPressure(level, bytes)
             malloc_zone_pressure_relief(nil, 0)
         }
