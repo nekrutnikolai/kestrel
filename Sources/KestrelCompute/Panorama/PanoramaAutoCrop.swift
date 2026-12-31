@@ -2,10 +2,137 @@ import CoreGraphics
 import Foundation
 import simd
 
+/// Summary of valid pixel spans across columns and rows of a stitched panorama coverage mask.
+internal struct PanoramaValidSpanMetrics: Sendable {
+    /// Representative single-frame vertical height (60th percentile of valid column heights).
+    let medianColumnHeight: Double
+    /// Mean vertical midpoint across valid columns.
+    let meanColumnMidY: Double
+    /// Representative horizontal width (60th percentile of valid row widths).
+    let medianRowWidth: Double
+    /// Mean horizontal midpoint across valid rows.
+    let meanRowMidX: Double
+    /// Tight axis-aligned bounding box enclosing all non-zero pixels in `coverageMask`.
+    let tightBounds: CGRect
+}
+
 /// Computes the largest clean axis-aligned inscribed interior rectangle inside a warped panorama's
-/// binary validity mask, eliminating black warp borders in `O(width * height)` time.
+/// binary validity mask, eliminating black warp borders in `O(width * height)` time while guarding
+/// against degenerate razor-thin ribbon crops on multi-frame handheld sweeps.
 internal enum PanoramaAutoCropper {
-    /// Finds the maximum-area rectangle consisting exclusively of valid (`non-zero`) pixels.
+    /// Measures representative single-frame vertical column height, horizontal row width, midpoints,
+    /// and tight valid bounding box from `coverageMask` in `O(width * height)`.
+    ///
+    /// Args:
+    ///   coverageMask: Row-major byte mask (`width * height` elements; non-zero = valid pixel).
+    ///   width: Mask width in pixels.
+    ///   height: Mask height in pixels.
+    ///
+    /// Returns:
+    ///   `PanoramaValidSpanMetrics` describing true single-frame optical thickness and bounds.
+    static func medianValidSpans(
+        coverageMask: [UInt8],
+        width: Int,
+        height: Int
+    ) -> PanoramaValidSpanMetrics {
+        let fullRect = CGRect(x: 0, y: 0, width: max(1, width), height: max(1, height))
+        guard width > 0, height > 0, coverageMask.count >= width * height else {
+            return PanoramaValidSpanMetrics(
+                medianColumnHeight: Double(max(1, height)),
+                meanColumnMidY: Double(max(0, height - 1)) * 0.5,
+                medianRowWidth: Double(max(1, width)),
+                meanRowMidX: Double(max(0, width - 1)) * 0.5,
+                tightBounds: fullRect
+            )
+        }
+
+        var topPerCol = [Int](repeating: -1, count: width)
+        var botPerCol = [Int](repeating: -1, count: width)
+        var rowWidths: [Double] = []
+        rowWidths.reserveCapacity(height)
+        var rowMidSum = 0.0
+        var validRowCount = 0
+
+        var minX = width
+        var maxX = -1
+        var minY = height
+        var maxY = -1
+
+        coverageMask.withUnsafeBufferPointer { mask in
+            for y in 0..<height {
+                let rowOff = y * width
+                var firstX = -1
+                var lastX = -1
+                for x in 0..<width where mask[rowOff + x] != 0 {
+                    if firstX < 0 { firstX = x }
+                    lastX = x
+                    if topPerCol[x] < 0 { topPerCol[x] = y }
+                    botPerCol[x] = y
+                }
+                if firstX >= 0 {
+                    minX = min(minX, firstX)
+                    maxX = max(maxX, lastX)
+                    minY = min(minY, y)
+                    maxY = max(maxY, y)
+                    rowWidths.append(Double(lastX - firstX + 1))
+                    rowMidSum += 0.5 * Double(firstX + lastX)
+                    validRowCount += 1
+                }
+            }
+        }
+
+        guard maxX >= minX, maxY >= minY else {
+            return PanoramaValidSpanMetrics(
+                medianColumnHeight: Double(height),
+                meanColumnMidY: Double(height - 1) * 0.5,
+                medianRowWidth: Double(width),
+                meanRowMidX: Double(width - 1) * 0.5,
+                tightBounds: fullRect
+            )
+        }
+
+        var colHeights: [Double] = []
+        colHeights.reserveCapacity(maxX - minX + 1)
+        var colMidSum = 0.0
+        var validColCount = 0
+        for x in minX...maxX where topPerCol[x] >= 0 {
+            colHeights.append(Double(botPerCol[x] - topPerCol[x] + 1))
+            colMidSum += 0.5 * Double(topPerCol[x] + botPerCol[x])
+            validColCount += 1
+        }
+
+        colHeights.sort()
+        rowWidths.sort()
+
+        // Use the 60th percentile so tapered outer warp-corner columns do not bias single-frame height downward.
+        let medColH = colHeights.isEmpty
+            ? Double(maxY - minY + 1)
+            : colHeights[min(colHeights.count - 1, Int((Double(colHeights.count - 1) * 0.60).rounded()))]
+        let medRowW = rowWidths.isEmpty
+            ? Double(maxX - minX + 1)
+            : rowWidths[min(rowWidths.count - 1, Int((Double(rowWidths.count - 1) * 0.60).rounded()))]
+
+        let meanMidY = validColCount > 0 ? (colMidSum / Double(validColCount)) : (0.5 * Double(minY + maxY))
+        let meanMidX = validRowCount > 0 ? (rowMidSum / Double(validRowCount)) : (0.5 * Double(minX + maxX))
+        let tight = CGRect(
+            x: minX,
+            y: minY,
+            width: max(1, maxX - minX + 1),
+            height: max(1, maxY - minY + 1)
+        )
+
+        return PanoramaValidSpanMetrics(
+            medianColumnHeight: medColH,
+            meanColumnMidY: meanMidY,
+            medianRowWidth: medRowW,
+            meanRowMidX: meanMidX,
+            tightBounds: tight
+        )
+    }
+
+    /// Finds the maximum-area rectangle consisting exclusively of valid (`non-zero`) pixels,
+    /// preferring rectangles meeting `minimumHeight` when available so wide sweeps never collapse
+    /// into razor-thin horizontal ribbons.
     ///
     /// Uses a monotonic-stack largest-rectangle-in-histogram sweep across every row of the
     /// coverage mask, optionally applying a tiny safety inset to clip bilinear edge fringes.
@@ -15,6 +142,7 @@ internal enum PanoramaAutoCropper {
     ///   width: Mask width in pixels.
     ///   height: Mask height in pixels.
     ///   safetyInset: Optional border inset in pixels (default `1`) applied when interior size permits.
+    ///   minimumHeight: Optional minimum vertical height threshold preventing degenerate slit crops.
     ///
     /// Returns:
     ///   An integer-aligned `CGRect` free of empty border pixels, or the full canvas rect if degenerate.
@@ -22,7 +150,8 @@ internal enum PanoramaAutoCropper {
         coverageMask: [UInt8],
         width: Int,
         height: Int,
-        safetyInset: Int = 1
+        safetyInset: Int = 1,
+        minimumHeight: Int = 0
     ) -> CGRect {
         let fullRect = CGRect(x: 0, y: 0, width: max(1, width), height: max(1, height))
         guard width > 0, height > 0, coverageMask.count >= width * height else {
@@ -38,6 +167,12 @@ internal enum PanoramaAutoCropper {
         var bestY = 0
         var bestW = 0
         var bestH = 0
+
+        var tallArea = 0
+        var tallX = 0
+        var tallY = 0
+        var tallW = 0
+        var tallH = 0
 
         coverageMask.withUnsafeBufferPointer { maskPtr in
             heights.withUnsafeMutableBufferPointer { hPtr in
@@ -68,11 +203,26 @@ internal enum PanoramaAutoCropper {
                                 bestW = rectW
                                 bestH = rectH
                             }
+                            if minimumHeight > 0 && rectH >= minimumHeight && area > tallArea {
+                                tallArea = area
+                                tallX = leftEdge
+                                tallY = y - rectH + 1
+                                tallW = rectW
+                                tallH = rectH
+                            }
                         }
                         stack.append(x)
                     }
                 }
             }
+        }
+
+        if minimumHeight > 0 && tallArea > 0 && Double(tallArea) >= Double(bestArea) * 0.50 {
+            bestArea = tallArea
+            bestX = tallX
+            bestY = tallY
+            bestW = tallW
+            bestH = tallH
         }
 
         guard bestArea > 0, bestW > 0, bestH > 0 else {
@@ -93,16 +243,24 @@ internal enum PanoramaAutoCropper {
     }
 }
 
-/// Invertible smooth boundary-envelope warp field pulling irregular curved panorama borders
-/// outward toward the bounding rectangle proportionally to `amount ∈ [0, 1]`.
+/// Invertible smooth boundary-envelope warp field pulling irregular curved or slanted panorama
+/// borders toward an aspect-ratio-preserving target rectangle `[targetLeft, targetRight] × [targetTop, targetBottom]`
+/// proportionally to `amount ∈ [0, 1]`.
 ///
-/// Provides exact closed-form `inverseMap` (for resampling pixels) and `forwardMap`
-/// (for transforming alignment features, seams, and frame footprints into warped space).
+/// Preserves native single-frame vertical height (`targetBottom - targetTop ≈ medianColumnHeight`)
+/// so diagonal multi-frame sweeps level smoothly without vertical stretching, while providing exact
+/// closed-form `inverseMap` (for pixel resampling) and `forwardMap` (for alignment seams & features).
 internal struct PanoramaBoundaryWarpField: Sendable {
     let width: Int
     let height: Int
-    /// Warp strength in `[0.0, 1.0]` (`0.0` = identity, `1.0` = full bounding rectangle).
+    /// Warp strength in `[0.0, 1.0]` (`0.0` = identity, `1.0` = full target rectangle).
     let amount: Double
+    /// Aspect-preserving horizontal target span in canvas coordinates.
+    let targetLeft: Double
+    let targetRight: Double
+    /// Aspect-preserving vertical target span in canvas coordinates (`≈ medianColumnHeight`).
+    let targetTop: Double
+    let targetBottom: Double
     /// Smooth valid interior top/bottom envelope per column (`width` entries).
     let topEnv: [Double]
     let bottomEnv: [Double]
@@ -123,18 +281,18 @@ internal struct PanoramaBoundaryWarpField: Sendable {
         guard amount > 1e-4, width > 1, height > 1 else {
             return SIMD2<Double>(dstX, dstY)
         }
-        let maxW = Double(width - 1)
-        let maxH = Double(height - 1)
+        let targetW = max(4.0, targetRight - targetLeft)
+        let targetH = max(4.0, targetBottom - targetTop)
 
         let lX = Self.sample1D(leftEnv, at: dstY)
         let rX = Self.sample1D(rightEnv, at: dstY)
-        let u = max(0.0, min(1.0, dstX / maxW))
+        let u = (dstX - targetLeft) / targetW
         let fullSrcX = lX + u * (rX - lX)
         let srcX = dstX + amount * (fullSrcX - dstX)
 
         let tY = Self.sample1D(topEnv, at: srcX)
         let bY = Self.sample1D(bottomEnv, at: srcX)
-        let v = max(0.0, min(1.0, dstY / maxH))
+        let v = (dstY - targetTop) / targetH
         let fullSrcY = tY + v * (bY - tY)
         let srcY = dstY + amount * (fullSrcY - dstY)
 
@@ -156,18 +314,22 @@ internal struct PanoramaBoundaryWarpField: Sendable {
         guard amount > 1e-4, width > 1, height > 1 else {
             return SIMD2<Double>(srcX, srcY)
         }
-        let maxW = Double(width - 1)
-        let maxH = Double(height - 1)
+        let targetW = max(4.0, targetRight - targetLeft)
+        let targetH = max(4.0, targetBottom - targetTop)
 
         let tY = Self.sample1D(topEnv, at: srcX)
         let bY = Self.sample1D(bottomEnv, at: srcX)
-        let denomY = max(1e-4, (1.0 - amount) + amount * ((bY - tY) / maxH))
-        let dstY = (srcY - amount * tY) / denomY
+        let spanY = bY - tY
+        let denomY = max(1e-4, (1.0 - amount) + amount * (spanY / targetH))
+        let offsetY = amount * (tY - (targetTop / targetH) * spanY)
+        let dstY = (srcY - offsetY) / denomY
 
         let lX = Self.sample1D(leftEnv, at: dstY)
         let rX = Self.sample1D(rightEnv, at: dstY)
-        let denomX = max(1e-4, (1.0 - amount) + amount * ((rX - lX) / maxW))
-        let dstX = (srcX - amount * lX) / denomX
+        let spanX = rX - lX
+        let denomX = max(1e-4, (1.0 - amount) + amount * (spanX / targetW))
+        let offsetX = amount * (lX - (targetLeft / targetW) * spanX)
+        let dstX = (srcX - offsetX) / denomX
 
         return SIMD2<Double>(dstX, dstY)
     }
@@ -186,8 +348,8 @@ internal struct PanoramaBoundaryWarpField: Sendable {
     }
 }
 
-/// Content-preserving Boundary Warp engine pulling irregular curved panorama edges outward to
-/// fill the bounding rectangle without cropping away sky or foreground detail.
+/// Content-preserving Boundary Warp engine pulling irregular curved or slanted panorama edges
+/// smoothly into an aspect-ratio-preserving rectangular band without cropping away sky or foreground.
 internal enum PanoramaBoundaryWarper {
     private struct SendableReadPtr<T>: @unchecked Sendable {
         let base: UnsafePointer<T>
@@ -196,19 +358,22 @@ internal enum PanoramaBoundaryWarper {
         let base: UnsafeMutablePointer<T>
     }
 
-    /// Computes a smooth boundary-warp field from `rendered.coverageMask` and resamples the 16-bit
-    /// panorama pixels and coverage mask proportionally to `amount ∈ (0.005, 1.0]`.
+    /// Computes a smooth, aspect-preserving boundary-warp field from `rendered.coverageMask` and
+    /// resamples the 16-bit panorama pixels and coverage mask proportionally to `amount ∈ (0.005, 1.0]`.
     ///
     /// Args:
     ///   rendered: 16-bit rendered panorama pixels and binary coverage mask.
     ///   amount: Requested `boundaryWarp` strength in `[0.0, 1.0]`.
+    ///   willAutoCrop: Whether `largestInscribedRectangle` will crop residual border scallops afterward.
+    ///     When `true`, uses pure C2 smooth envelopes free of piecewise clamping kinks.
     ///
     /// Returns:
     ///   Tuple `(warpedOutput, warpField)` containing the boundary-warped 16-bit output and its
     ///   exact bidirectional `PanoramaBoundaryWarpField` (or `nil` field if no warping was needed).
     static func apply(
         to rendered: PanoramaRenderedOutput,
-        amount rawAmount: Double
+        amount rawAmount: Double,
+        willAutoCrop: Bool = true
     ) -> (output: PanoramaRenderedOutput, field: PanoramaBoundaryWarpField?) {
         let amount = min(1.0, max(0.0, rawAmount))
         let w = rendered.width
@@ -217,31 +382,21 @@ internal enum PanoramaBoundaryWarper {
             return (rendered, nil)
         }
 
-        // 1. Measure raw valid horizontal spans [leftRaw[y], rightRaw[y]] and vertical spans [topRaw[x], botRaw[x]].
+        // 1. Measure raw valid vertical spans [topRaw[x], botRaw[x]] per column first.
         var topRaw = [Double](repeating: -1.0, count: w)
         var botRaw = [Double](repeating: -1.0, count: w)
-        var leftRaw = [Double](repeating: -1.0, count: h)
-        var rightRaw = [Double](repeating: -1.0, count: h)
 
         var anyInvalid = false
         rendered.coverageMask.withUnsafeBufferPointer { mask in
             for y in 0..<h {
                 let row = y * w
-                var firstX = -1
-                var lastX = -1
                 for x in 0..<w {
                     if mask[row + x] != 0 {
-                        if firstX < 0 { firstX = x }
-                        lastX = x
                         if topRaw[x] < 0 { topRaw[x] = Double(y) }
                         botRaw[x] = Double(y)
                     } else {
                         anyInvalid = true
                     }
-                }
-                if firstX >= 0 {
-                    leftRaw[y] = Double(firstX)
-                    rightRaw[y] = Double(lastX)
                 }
             }
         }
@@ -251,27 +406,29 @@ internal enum PanoramaBoundaryWarper {
             return (rendered, nil)
         }
 
-        // 2. Fill any empty outer rows/columns from nearest valid interior neighbor.
+        let spanMetrics = PanoramaAutoCropper.medianValidSpans(
+            coverageMask: rendered.coverageMask,
+            width: w,
+            height: h
+        )
+
+        // 2. Fill any empty outer columns from nearest valid interior neighbor.
         fillMissingEnvelope(&topRaw, defaultValue: 0.0)
         fillMissingEnvelope(&botRaw, defaultValue: Double(h - 1))
-        fillMissingEnvelope(&leftRaw, defaultValue: 0.0)
-        fillMissingEnvelope(&rightRaw, defaultValue: Double(w - 1))
 
-        // 3. Smooth envelopes gently while guaranteeing they stay strictly inside valid pixels
-        //    so `boundaryWarp == 1.0` eliminates empty black corners without jagged vertical tearing.
-        let radiusX = max(4, min(48, w / 48))
-        let radiusY = max(4, min(48, h / 48))
+        // 3. Smooth vertical envelopes over wide spatial windows (~1/16 of canvas width) using a 3-pass C2 box
+        //    filter so multi-frame handheld pitch drift levels smoothly with zero kinks at frame seams.
+        let radiusX = max(12, min(1024, w / 16))
+        let radiusY = max(8, min(512, h / 16))
 
         let topSmoothed = smoothEnvelope(topRaw, radius: radiusX)
         let botSmoothed = smoothEnvelope(botRaw, radius: radiusX)
-        let leftSmoothed = smoothEnvelope(leftRaw, radius: radiusY)
-        let rightSmoothed = smoothEnvelope(rightRaw, radius: radiusY)
 
         var topEnv = [Double](repeating: 0, count: w)
         var botEnv = [Double](repeating: Double(h - 1), count: w)
         for x in 0..<w {
-            let t = max(topSmoothed[x], topRaw[x] + 1.0)
-            let b = min(botSmoothed[x], botRaw[x] - 1.0)
+            let t = willAutoCrop ? topSmoothed[x] : max(topSmoothed[x], topRaw[x] + 1.0)
+            let b = willAutoCrop ? botSmoothed[x] : min(botSmoothed[x], botRaw[x] - 1.0)
             if b - t >= 4.0 {
                 topEnv[x] = max(0.0, min(Double(h - 5), t))
                 botEnv[x] = max(topEnv[x] + 4.0, min(Double(h - 1), b))
@@ -281,12 +438,66 @@ internal enum PanoramaBoundaryWarper {
                 botEnv[x] = mid + 2.0
             }
         }
+        if !willAutoCrop {
+            let polishX = max(3, radiusX / 8)
+            topEnv = smoothEnvelope(topEnv, radius: polishX)
+            botEnv = smoothEnvelope(botEnv, radius: polishX)
+        }
+
+        // Compute aspect-preserving target rectangle `[targetLeft, targetRight] × [targetTop, targetBottom]`
+        // matching native single-frame height (`medianColumnHeight`) and full horizontal tight bounds.
+        let maxW = Double(w - 1)
+        let maxH = Double(h - 1)
+        let targetH = max(4.0, min(maxH, spanMetrics.medianColumnHeight - 1.0))
+        let targetTop = max(0.0, min(maxH - targetH, spanMetrics.meanColumnMidY - targetH * 0.5))
+        let targetBottom = min(maxH, targetTop + targetH)
+
+        let tightMinX = max(0.0, min(maxW, Double(spanMetrics.tightBounds.minX)))
+        let tightMaxX = max(tightMinX + 4.0, min(maxW, Double(spanMetrics.tightBounds.maxX - 1)))
+        let targetLeft = tightMinX
+        let targetRight = min(maxW, tightMaxX)
+
+        // Measure horizontal left/right border envelopes along normalized vertical coordinate `v` inside
+        // `[topRaw[x], botRaw[x]]` (rather than raw horizontal scanlines `y`), so a diagonal 12-frame sweep
+        // never mistakes its slanted top/bottom ridge for the panorama's left/right edges.
+        var leftRaw = [Double](repeating: -1.0, count: h)
+        var rightRaw = [Double](repeating: -1.0, count: h)
+        rendered.coverageMask.withUnsafeBufferPointer { mask in
+            for dstY in 0..<h {
+                let v = max(0.0, min(1.0, (Double(dstY) - targetTop) / max(4.0, targetH)))
+                var firstX = -1
+                var lastX = -1
+                for x in 0..<w {
+                    let ySample = max(0, min(h - 1, Int((topRaw[x] + v * (botRaw[x] - topRaw[x])).rounded())))
+                    if mask[ySample * w + x] != 0 {
+                        firstX = x
+                        break
+                    }
+                }
+                if firstX >= 0 {
+                    for x in stride(from: w - 1, through: firstX, by: -1) {
+                        let ySample = max(0, min(h - 1, Int((topRaw[x] + v * (botRaw[x] - topRaw[x])).rounded())))
+                        if mask[ySample * w + x] != 0 {
+                            lastX = x
+                            break
+                        }
+                    }
+                    leftRaw[dstY] = Double(firstX)
+                    rightRaw[dstY] = Double(max(firstX, lastX))
+                }
+            }
+        }
+        fillMissingEnvelope(&leftRaw, defaultValue: targetLeft)
+        fillMissingEnvelope(&rightRaw, defaultValue: targetRight)
+
+        let leftSmoothed = smoothEnvelope(leftRaw, radius: radiusY)
+        let rightSmoothed = smoothEnvelope(rightRaw, radius: radiusY)
 
         var leftEnv = [Double](repeating: 0, count: h)
         var rightEnv = [Double](repeating: Double(w - 1), count: h)
         for y in 0..<h {
-            let l = max(leftSmoothed[y], leftRaw[y] + 1.0)
-            let r = min(rightSmoothed[y], rightRaw[y] - 1.0)
+            let l = willAutoCrop ? leftSmoothed[y] : max(leftSmoothed[y], leftRaw[y] + 1.0)
+            let r = willAutoCrop ? rightSmoothed[y] : min(rightSmoothed[y], rightRaw[y] - 1.0)
             if r - l >= 4.0 {
                 leftEnv[y] = max(0.0, min(Double(w - 5), l))
                 rightEnv[y] = max(leftEnv[y] + 4.0, min(Double(w - 1), r))
@@ -296,11 +507,20 @@ internal enum PanoramaBoundaryWarper {
                 rightEnv[y] = mid + 2.0
             }
         }
+        if !willAutoCrop {
+            let polishY = max(3, radiusY / 8)
+            leftEnv = smoothEnvelope(leftEnv, radius: polishY)
+            rightEnv = smoothEnvelope(rightEnv, radius: polishY)
+        }
 
         let field = PanoramaBoundaryWarpField(
             width: w,
             height: h,
             amount: amount,
+            targetLeft: targetLeft,
+            targetRight: targetRight,
+            targetTop: targetTop,
+            targetBottom: targetBottom,
             topEnv: topEnv,
             bottomEnv: botEnv,
             leftEnv: leftEnv,
@@ -335,8 +555,12 @@ internal enum PanoramaBoundaryWarper {
 
                             for x in 0..<w {
                                 let srcPt = field.inverseMap(dstX: Double(x), dstY: dstY)
-                                let sx = max(0.0, min(Double(w - 1), srcPt.x))
-                                let sy = max(0.0, min(Double(h - 1), srcPt.y))
+                                guard srcPt.x >= -0.5, srcPt.x <= maxW + 0.5,
+                                      srcPt.y >= -0.5, srcPt.y <= maxH + 0.5 else {
+                                    continue
+                                }
+                                let sx = max(0.0, min(maxW, srcPt.x))
+                                let sy = max(0.0, min(maxH, srcPt.y))
 
                                 let x0 = Int(floor(sx))
                                 let y0 = Int(floor(sy))
@@ -419,7 +643,7 @@ internal enum PanoramaBoundaryWarper {
         }
     }
 
-    /// Two-pass box filter producing a smooth C1-like boundary envelope in `O(N)`.
+    /// Three-pass box filter producing a C2-smooth cubic B-spline boundary envelope in `O(N)`.
     private static func smoothEnvelope(_ values: [Double], radius: Int) -> [Double] {
         let n = values.count
         guard n > 2, radius >= 1 else { return values }
@@ -436,6 +660,6 @@ internal enum PanoramaBoundaryWarper {
             return out
         }
 
-        return boxPass(boxPass(values))
+        return boxPass(boxPass(boxPass(values)))
     }
 }

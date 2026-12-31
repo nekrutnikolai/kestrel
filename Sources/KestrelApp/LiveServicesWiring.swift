@@ -14,6 +14,10 @@ import simd
 /// Composition-root factory wiring all live Apple Silicon Metal, Vision/BioCLIP Core ML,
 /// WAL SQLite, and PhotoKit engines into `KestrelCore`'s decoupled service contracts.
 enum LiveServicesFactory {
+    /// Periodic RAW render counter rotating `MetalContext.ciContext` every 4 multi-frame `CIRAWFilter`
+    /// decodes so Core Image's private `MTLHeap` slabs cannot accumulate across 12+ frame panoramas or 120-slice stacks.
+    private static let rawFilterRecycleCounter = OSAllocatedUnfairLock(initialState: 0)
+
     /// Asynchronously constructs all live Apple Silicon backend services and the Metal viewport provider off `@MainActor`.
     ///
     /// Returns:
@@ -249,7 +253,19 @@ enum LiveServicesFactory {
             colorSpace: displayP3
         )
         metalContext?.ciContext.clearCaches()
-        if metalContext == nil {
+        if let metalContext {
+            let shouldRecycle = rawFilterRecycleCounter.withLock { count -> Bool in
+                count += 1
+                if count >= 4 {
+                    count = 0
+                    return true
+                }
+                return false
+            }
+            if shouldRecycle {
+                metalContext.recycleCIContext()
+            }
+        } else {
             ciContext.clearCaches()
         }
         return rendered

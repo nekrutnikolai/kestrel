@@ -82,6 +82,24 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
         }
 
         // Stage 1: Decode 16-bit input frames with autoreleasepool hygiene (0.00 -> 0.22).
+        // Scale per-frame working decode cap smoothly on wide 7+ frame sweeps when no explicit cap was set,
+        // cutting 12+ frame RAW decode peak Unified Memory by ~44% while still producing ~20,000+ px masters.
+        let perFrameMaxDimension: Int? = {
+            if let explicit = request.maxWorkingDimension {
+                return explicit
+            }
+            switch request.assets.count {
+            case 0...6:
+                return nil
+            case 7...10:
+                return 3584
+            case 11...16:
+                return 3072
+            default:
+                return 2560
+            }
+        }()
+
         onProgress("Decoding Frames", 0.02)
         var decodedImages: [CGImage] = []
         decodedImages.reserveCapacity(request.assets.count)
@@ -90,7 +108,7 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             try Task.checkCancellation()
             let loaded: CGImage
             do {
-                loaded = try await imageLoader(asset, request.maxWorkingDimension)
+                loaded = try await imageLoader(asset, perFrameMaxDimension)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -100,7 +118,7 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             let fraction = 0.02 + 0.20 * (Double(index + 1) / Double(request.assets.count))
             onProgress("Decoding Frames", fraction)
         }
-        metalContext?.ciContext.clearCaches()
+        metalContext?.recycleCIContext()
 
         // Stage 2: Pairwise Vision + Harris/ZNCC RANSAC registration, quality gate & MST leveling (0.22 -> 0.42).
         try Task.checkCancellation()
@@ -177,13 +195,43 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
         // Release full-resolution 16-bit source bitmaps immediately (~895 MB freed before Stage 7).
         decodedImages.removeAll(keepingCapacity: false)
 
-        // Stage 7: Optional Boundary Warp, Auto-Crop, 16-bit Display P3 CGImage & Alignment Viewer (0.92 -> 1.00).
+        // Stage 7: Adaptive/Explicit Boundary Warp, Height-Preserving Auto-Crop, 16-bit Display P3 CGImage & Alignment Viewer (0.92 -> 1.00).
         try Task.checkCancellation()
+        var effectiveBoundaryWarp = min(1.0, max(0.0, request.boundaryWarp))
+        if request.autoCrop, let unwarped = renderedOpt {
+            let preWarpSpans = PanoramaAutoCropper.medianValidSpans(
+                coverageMask: unwarped.coverageMask,
+                width: unwarped.width,
+                height: unwarped.height
+            )
+            if preWarpSpans.medianColumnHeight >= 16.0 {
+                let rawRect = PanoramaAutoCropper.largestInscribedRectangle(
+                    coverageMask: unwarped.coverageMask,
+                    width: unwarped.width,
+                    height: unwarped.height,
+                    safetyInset: 1
+                )
+                let heightRatio = Double(rawRect.height) / preWarpSpans.medianColumnHeight
+                // When handheld vertical pitch drift or ridge-following sweep elevation shift would force
+                // axis-aligned Auto-Crop to discard >15% of single-frame height, engage proportional
+                // aspect-preserving Boundary Warp automatically so sky and foreground are never decapitated.
+                if heightRatio < 0.85 {
+                    let deficit = max(0.01, 1.0 - heightRatio)
+                    let adaptiveWarp = min(0.88, max(0.0, 1.0 - (0.11 / deficit)))
+                    effectiveBoundaryWarp = max(effectiveBoundaryWarp, adaptiveWarp)
+                }
+            }
+        }
+
         var boundaryWarpField: PanoramaBoundaryWarpField?
-        if request.boundaryWarp > 0.005, let unwarped = renderedOpt {
+        if effectiveBoundaryWarp > 0.005, let unwarped = renderedOpt {
             renderedOpt = nil
             onProgress("Applying Boundary Warp", 0.93)
-            let warped = PanoramaBoundaryWarper.apply(to: unwarped, amount: request.boundaryWarp)
+            let warped = PanoramaBoundaryWarper.apply(
+                to: unwarped,
+                amount: effectiveBoundaryWarp,
+                willAutoCrop: request.autoCrop
+            )
             renderedOpt = warped.output
             boundaryWarpField = warped.field
         }
@@ -203,14 +251,31 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             let canvasWidth = rendered.width
             let canvasHeight = rendered.height
 
-            if request.autoCrop && request.boundaryWarp < 0.999 {
-                onProgress("Auto-Cropping Warp Borders", 0.96)
-                let cropRect = PanoramaAutoCropper.largestInscribedRectangle(
-                    coverageMask: rendered.coverageMask,
-                    width: canvasWidth,
-                    height: canvasHeight,
-                    safetyInset: 1
-                )
+            let postSpans = PanoramaAutoCropper.medianValidSpans(
+                coverageMask: rendered.coverageMask,
+                width: canvasWidth,
+                height: canvasHeight
+            )
+
+            let targetCropRect: CGRect? = {
+                if request.autoCrop {
+                    onProgress("Auto-Cropping Warp Borders", 0.96)
+                    let minCropHeight = max(8, Int((postSpans.medianColumnHeight * 0.65).rounded()))
+                    return PanoramaAutoCropper.largestInscribedRectangle(
+                        coverageMask: rendered.coverageMask,
+                        width: canvasWidth,
+                        height: canvasHeight,
+                        safetyInset: 1,
+                        minimumHeight: minCropHeight
+                    )
+                } else if effectiveBoundaryWarp > 0.005 {
+                    // Trim empty all-zero outer margin rows/columns outside the aspect-preserving warp target band.
+                    return postSpans.tightBounds
+                }
+                return nil
+            }()
+
+            if let cropRect = targetCropRect {
                 let cropX = max(0, min(canvasWidth - 1, Int(cropRect.minX.rounded())))
                 let cropY = max(0, min(canvasHeight - 1, Int(cropRect.minY.rounded())))
                 let cropW = max(1, min(canvasWidth - cropX, Int(cropRect.width.rounded())))

@@ -959,11 +959,20 @@ enum KestrelUIExperienceChecks {
         harness.state.workspaceMode = .loupe
         workflow.panoramaBoundaryWarp = 0.35
         workflow.panoramaPreviewMode = .alignmentMap
+        workflow.isPanoramaAdjustPopoverPresented = true
         await harness.pumpLayout(milliseconds: 35)
         try KestrelVerifyRunner.expect(
             workflow.panoramaPreviewMode == .alignmentMap
-                && abs(workflow.panoramaBoundaryWarp - 0.35) < 0.001,
-            "Failed to toggle ContextualWorkflowController.panoramaPreviewMode = .alignmentMap in hosted Loupe window"
+                && abs(workflow.panoramaBoundaryWarp - 0.35) < 0.001
+                && workflow.hasCustomPanoramaGeometry
+                && workflow.isPanoramaAdjustPopoverPresented,
+            "Failed to toggle ContextualWorkflowController.panoramaPreviewMode / Adjust popover in hosted Loupe window"
+        )
+        workflow.isPanoramaAdjustPopoverPresented = false
+        workflow.resetPanoramaGeometry()
+        try KestrelVerifyRunner.expect(
+            !workflow.hasCustomPanoramaGeometry && workflow.panoramaAutoCrop && workflow.panoramaBoundaryWarp == 0.0,
+            "Expected resetPanoramaGeometry() to restore default Auto projection, 0° horizon, 0% warp, and Auto-Crop"
         )
         workflow.panoramaPreviewMode = .result
         await harness.pumpLayout(milliseconds: 20)

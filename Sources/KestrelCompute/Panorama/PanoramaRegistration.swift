@@ -143,8 +143,10 @@ internal enum PanoramaRegistrationEngine {
                             toIndex: i,
                             enforceQualityGate: false
                         ),
-                           loopReg.nccScore > 0.38,
-                           loopReg.overlapRatio > 0.10 {
+                           loopReg.inlierCount >= 8,
+                           loopReg.nccScore >= 0.62,
+                           loopReg.overlapRatio >= 0.15,
+                           simd_length(loopReg.translation - delta) <= max(refW, refH) * 0.28 {
                             edges.append(loopReg)
                         }
                     }
@@ -187,12 +189,41 @@ internal enum PanoramaRegistrationEngine {
             }
         }
 
-        // 6. Detect sweep geometry (single-row horizontal vs 2D grid) and compute drift leveling angle.
+        // 6. Detect sweep geometry (single-row horizontal/diagonal vs genuine 2D multi-row grid)
+        //    using vertical spread ORTHOGONAL to the linear sweep trajectory (`y - slope * x`)
+        //    so a 12-frame single-row sweep with >55% cumulative vertical pitch drift is never
+        //    misclassified as a 2D multi-row grid.
         let xs = solvedCenters.map(\.x)
         let ys = solvedCenters.map(\.y)
         let spanX = (xs.max() ?? 0) - (xs.min() ?? 0)
         let spanY = (ys.max() ?? 0) - (ys.min() ?? 0)
-        let isMultiRowGrid = (spanY > refH * 0.55) && (spanX > refW * 0.55) && (count >= 4)
+        let orthoSpanY: Double = {
+            guard count >= 4, spanX > 1.0 else { return spanY }
+            let meanX = xs.reduce(0, +) / Double(count)
+            let meanY = ys.reduce(0, +) / Double(count)
+            var sxx = 0.0
+            var sxy = 0.0
+            for idx in 0..<count {
+                let dx = xs[idx] - meanX
+                let dy = ys[idx] - meanY
+                sxx += dx * dx
+                sxy += dx * dy
+            }
+            guard sxx > 1.0 else { return spanY }
+            let slope = sxy / sxx
+            var minResid = Double.greatestFiniteMagnitude
+            var maxResid = -Double.greatestFiniteMagnitude
+            for idx in 0..<count {
+                let resid = (ys[idx] - meanY) - slope * (xs[idx] - meanX)
+                minResid = min(minResid, resid)
+                maxResid = max(maxResid, resid)
+            }
+            return maxResid - minResid
+        }()
+        let isMultiRowGrid = (spanY > refH * 0.55)
+            && (orthoSpanY > refH * 0.45)
+            && (spanX > refW * 0.55)
+            && (count >= 4)
 
         var autoLevelRadians = 0.0
         if !isMultiRowGrid && spanX > refW * 0.35 && count >= 2 {

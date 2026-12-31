@@ -399,19 +399,22 @@ struct KestrelVerifyRunner {
     /// and uniquely positioned landmarks) so translation/homography registration never aliases on periodic grids.
     static func makeNonPeriodicLandscape(sceneWidth: Int, height: Int) -> [UInt8] {
         var px = [UInt8](repeating: 0, count: sceneWidth * height * 4)
-        let landmarks: [(x: Double, h: Double, r: UInt8, g: UInt8, b: UInt8)] = [
-            (55, 42, 230, 90, 60),
-            (118, 58, 70, 200, 110),
-            (192, 48, 240, 195, 70),
-            (265, 64, 90, 150, 235),
-            (335, 44, 215, 110, 195)
-        ]
+        let landmarks: [(x: Double, h: Double, r: UInt8, g: UInt8, b: UInt8)] = sceneWidth > 500
+            ? []
+            : [
+                (55, 42, 230, 90, 60),
+                (118, 58, 70, 200, 110),
+                (192, 48, 240, 195, 70),
+                (265, 64, 90, 150, 235),
+                (335, 44, 215, 110, 195)
+            ]
         for y in 0..<height {
             let ny = Double(y) / Double(max(1, height))
             for x in 0..<sceneWidth {
                 let nx = Double(x) / Double(max(1, sceneWidth))
-                // Asymmetric multi-frequency mountain ridge:
-                let ridgeY = 0.48 + 0.14 * sin(nx * 5.3 + 0.4) + 0.08 * cos(nx * 13.7 + 1.1) + 0.04 * sin(nx * 29.0)
+                // Asymmetric multi-frequency mountain ridge (sloping downward on wide >500px descending-ridge tests):
+                let baseRidge = sceneWidth > 500 ? (0.22 + 0.30 * nx) : 0.48
+                let ridgeY = baseRidge + 0.10 * sin(nx * 5.3 + 0.4) + 0.06 * cos(nx * 13.7 + 1.1) + 0.04 * sin(nx * 29.0)
                 var r: UInt8
                 var g: UInt8
                 var b: UInt8
@@ -419,6 +422,16 @@ struct KestrelVerifyRunner {
                     r = UInt8(45 + Int(ny * 110))
                     g = UInt8(85 + Int(ny * 120))
                     b = UInt8(165 + Int((1.0 - ny) * 70))
+                } else if sceneWidth > 500 {
+                    let fx = Double(x)
+                    let fy = Double(y)
+                    let chirp = sin(fx * 0.23 + fy * 0.11)
+                        + 0.7 * cos(fx * fx * 0.0013 + fy * 0.31)
+                        + 0.5 * sin(fx * 0.53 - fy * fy * 0.0029)
+                    let tex = Int((chirp + 2.2) * 18.0)
+                    r = UInt8(min(245, max(10, 65 + tex + Int(nx * 55))))
+                    g = UInt8(min(245, max(10, 90 + tex + Int((1.0 - nx) * 45))))
+                    b = UInt8(min(245, max(10, 55 + tex)))
                 } else {
                     let tex = Int((sin(Double(x) * 0.37) * cos(Double(y) * 0.41) + 1.0) * 28.0)
                     r = UInt8(min(245, 70 + tex + Int(nx * 55)))
@@ -428,7 +441,8 @@ struct KestrelVerifyRunner {
 
                 for lm in landmarks {
                     let dx = abs(Double(x) - lm.x)
-                    let topY = Double(height) - lm.h
+                    let scaledH = height > 160 ? lm.h * (Double(height) / 130.0) : lm.h
+                    let topY = Double(height) - scaledH
                     if dx < 7.0 && Double(y) >= topY {
                         r = lm.r; g = lm.g; b = lm.b
                     }
@@ -628,7 +642,74 @@ struct KestrelVerifyRunner {
             PanoramaRequest(groupID: "pg1", assets: assets, projection: .planar, horizonAngleDegrees: 0, autoCrop: true)
         ) { _, _ in }
         try expect(res.pixelWidth >= frameW + 110 && res.pixelHeight >= 90, "Unexpected stitched dimensions \(res.pixelWidth)x\(res.pixelHeight)")
-        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight)"
+
+        // Regression test (§12.11): 12-frame telephoto (400mm) ridge-following sweep with ~60% vertical
+        // pitch drift across frames (`projection: .auto, autoCrop: true, boundaryWarp: 0.0`).
+        // Must resolve `.cylindrical` (never 6-hop `.planar`) and engage aspect-preserving Adaptive Boundary Warp
+        // so Auto-Crop preserves >= 80% of native single-frame height without vertical stretching.
+        let teleSceneW = 620, teleSceneH = 220, teleW = 140, teleH = 110
+        let teleScene = makeNonPeriodicLandscape(sceneWidth: teleSceneW, height: teleSceneH)
+        func teleFrame(dx: Int, dy: Int) -> CGImage {
+            var buf = [UInt8](repeating: 0, count: teleW * teleH * 4)
+            for y in 0..<teleH {
+                let sy = min(teleSceneH - 1, max(0, y + dy))
+                for x in 0..<teleW {
+                    let sx = min(teleSceneW - 1, max(0, x + dx))
+                    let s = (sy * teleSceneW + sx) * 4
+                    let d = (y * teleW + x) * 4
+                    buf[d] = teleScene[s]
+                    buf[d + 1] = teleScene[s + 1]
+                    buf[d + 2] = teleScene[s + 2]
+                    buf[d + 3] = 255
+                }
+            }
+            let ctx = CGContext(
+                data: &buf, width: teleW, height: teleH, bitsPerComponent: 8, bytesPerRow: teleW * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            return ctx.makeImage()!
+        }
+
+        var teleFrames: [String: CGImage] = [:]
+        var teleAssets: [PhotoAsset] = []
+        for idx in 0..<12 {
+            let id = "tele\(idx)"
+            let dx = idx * 38
+            let dy = idx * 6 // 0 -> 66 px vertical drift (60% of `teleH = 110`, naive auto-crop would collapse to ~42 px!)
+            teleFrames[id] = teleFrame(dx: dx, dy: dy)
+            teleAssets.append(
+                PhotoAsset(
+                    id: id,
+                    filename: "\(id).RAF",
+                    origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).RAF")),
+                    metadata: EXIFMetadata(focalLengthMM: 400, pixelWidth: teleW, pixelHeight: teleH, isRAW: true)
+                )
+            )
+        }
+        let teleFramesSnapshot = teleFrames
+        let teleService = MetalPanoramaService(metalContext: metalCtx) { asset, _ in
+            teleFramesSnapshot[asset.id]!
+        }
+        let teleRes = try await teleService.stitchPanorama(
+            PanoramaRequest(
+                groupID: "pg-tele12",
+                assets: teleAssets,
+                projection: .auto,
+                horizonAngleDegrees: 0.0,
+                autoCrop: true,
+                boundaryWarp: 0.0
+            )
+        ) { _, _ in }
+        try expect(
+            teleRes.resolvedProjection == .cylindrical,
+            "Expected 12-frame 400mm telephoto sweep to resolve .cylindrical instead of \(teleRes.resolvedProjection)"
+        )
+        try expect(
+            teleRes.pixelHeight >= Int(Double(teleH) * 0.84) && teleRes.pixelHeight <= teleH + 18 && teleRes.pixelWidth >= teleW + 290,
+            "Expected 12-frame diagonal sweep to preserve full horizontal width & native frame height without ribbon collapse or vertical stretch (got \(teleRes.pixelWidth)x\(teleRes.pixelHeight) vs frame \(teleW)x\(teleH))"
+        )
+
+        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight) + 12-frame tele \(teleRes.pixelWidth)x\(teleRes.pixelHeight)"
     }
 
     static func testSpeciesIDContracts() async throws -> String {

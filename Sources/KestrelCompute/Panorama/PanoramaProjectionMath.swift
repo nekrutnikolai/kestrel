@@ -86,14 +86,16 @@ internal enum PanoramaProjectionSolver {
         estimatedFOVYDeg = refinedSingleFOVYDeg * (totalSpanY / max(refH, 1.0))
 
         // 4. Resolve `.auto` projection:
-        //    - `.planar` for narrow single-row sweeps (`< 55°` estimated horizontal FOV)
-        //    - `.spherical` for genuine multi-row 2D sweeps or extreme vertical coverage
-        //    - `.cylindrical` for wider single-row horizontal sweeps (`>= 55°`)
+        //    - `.planar` ONLY for short 2–3 frame narrow architectural/document stitches (`< 45°` horizontal FOV);
+        //      never chain 8-DOF planar homographies across `>= 4` frames (even on long telephoto lenses) to
+        //      prevent multi-hop projective keystone and vertical bow accumulation.
+        //    - `.spherical` for genuine multi-row 2D sweeps or extreme vertical coverage.
+        //    - `.cylindrical` for all `>= 4`-frame single-row sweeps and wider horizontal sweeps.
         let verticalSpanFrames = totalSpanY / max(refH, 1.0)
         let resolvedProjection: PanoramaProjection
         switch request.projection {
         case .auto:
-            if estimatedFOVXDeg < 55.0 && !registration.isMultiRowGrid {
+            if count <= 3 && estimatedFOVXDeg < 45.0 && !registration.isMultiRowGrid {
                 resolvedProjection = .planar
             } else if registration.isMultiRowGrid || (verticalSpanFrames > 1.45 && estimatedFOVYDeg > 70.0) {
                 resolvedProjection = .spherical
@@ -788,24 +790,33 @@ internal enum PanoramaProjectionSolver {
         let (eigenvalues, eigenvectors) = symmetricEigen3x3(cov)
 
         // Select vertical axis `e_y` (pointing downward in top-left coordinates):
-        // Use smallest eigenvector when cameras span a well-conditioned horizontal sweep plane
-        // and the estimated up-vector stays within 40° of mean camera vertical (guards vertical sweeps).
+        // Brown & Lowe's `sum(x_i x_i^T)` is only rank-2 conditioned when the cameras span a genuinely
+        // wide azimuth arc (`lambda1 / lambda2 >= 0.16`, ~90°+ horizontal sweep). On narrower / telephoto
+        // sweeps (`15°–75°`), `sin(theta) ≈ theta` makes mild handheld wrist roll collinear with `x_z`,
+        // which would otherwise hallucinate a large forward/backward pitch tilt in `YZ` and bow the horizon.
+        // We therefore require strong rank-2 conditioning AND clamp any spurious pitch component along `meanZNorm`,
+        // defaulting cleanly to the camera-averaged gravity axis `meanYNorm` on telephoto & medium sweeps.
         var eY = meanYNorm
-        if !isMultiRowGrid && eigenvalues.z > 1e-6 && (eigenvalues.y / eigenvalues.z) > 1e-3 {
+        let conditioningRatio = eigenvalues.z > 1e-6 ? (eigenvalues.y / eigenvalues.z) : 0.0
+        let requiredConditioning = isMultiRowGrid ? 0.20 : 0.16
+        if conditioningRatio >= requiredConditioning {
             var candidate = eigenvectors.columns.0
             if simd_dot(candidate, meanYNorm) < 0 {
                 candidate = -candidate
             }
-            if simd_dot(candidate, meanYNorm) > 0.76 {
-                eY = simd_normalize(candidate)
-            }
-        } else if isMultiRowGrid && eigenvalues.z > 1e-6 && (eigenvalues.y / eigenvalues.z) > 2e-3 {
-            var candidate = eigenvectors.columns.0
-            if simd_dot(candidate, meanYNorm) < 0 {
-                candidate = -candidate
-            }
-            if simd_dot(candidate, meanYNorm) > 0.85 {
-                eY = simd_normalize(candidate)
+            if simd_dot(candidate, meanYNorm) > 0.94 {
+                // Limit forward/backward pitch deviation relative to meanYNorm to +/- ~5° so wrist-roll
+                // correlation cannot introduce artificial U-shaped horizon curvature.
+                let meanPitch = simd_dot(meanYNorm, meanZNorm)
+                let candPitch = simd_dot(candidate, meanZNorm)
+                let maxPitchDelta = 0.085
+                if abs(candPitch - meanPitch) > maxPitchDelta {
+                    let clampedPitch = meanPitch + (candPitch > meanPitch ? maxPitchDelta : -maxPitchDelta)
+                    candidate -= meanZNorm * (candPitch - clampedPitch)
+                }
+                if simd_length(candidate) > 1e-6 {
+                    eY = simd_normalize(candidate)
+                }
             }
         }
 

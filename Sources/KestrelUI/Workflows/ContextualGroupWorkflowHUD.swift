@@ -269,6 +269,8 @@ public final class ContextualWorkflowController {
     /// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
     /// to mirror Focus Stack's inline canvas preview switcher.
     public var panoramaPreviewMode: PanoramaPreviewMode = .result
+    /// Whether the compact Panorama Geometry & Warp tuning popover is currently presented.
+    public var isPanoramaAdjustPopoverPresented: Bool = false
     public var isStitchingPanorama: Bool = false
     public var activePanoramaGroupID: String?
     public var panoramaStageLabel: String = ""
@@ -277,6 +279,22 @@ public final class ContextualWorkflowController {
     public var savingMasterGroupIDs: Set<String> = []
     /// Group IDs whose current merged master has been saved to Apple Photos or disk.
     public var savedMasterGroupIDs: Set<String> = []
+
+    /// Whether any panorama projection, horizon, auto-crop, or boundary-warp control differs from defaults.
+    public var hasCustomPanoramaGeometry: Bool {
+        panoramaProjection != .auto
+            || abs(horizonAngleDegrees) > 0.05
+            || !panoramaAutoCrop
+            || panoramaBoundaryWarp > 0.005
+    }
+
+    /// Restores all panorama geometric controls (`Projection`, `Horizon`, `Auto-Crop`, `Boundary Warp`) to defaults.
+    public func resetPanoramaGeometry() {
+        panoramaProjection = .auto
+        horizonAngleDegrees = 0.0
+        panoramaAutoCrop = true
+        panoramaBoundaryWarp = 0.0
+    }
 
     // MARK: - Overlay Pinch-Zoom & Drag-Pan Gesture Baselines
 
@@ -364,6 +382,7 @@ public final class ContextualWorkflowController {
         hiddenMergedGroupIDs.removeAll()
         savingMasterGroupIDs.removeAll()
         savedMasterGroupIDs.removeAll()
+        isPanoramaAdjustPopoverPresented = false
         pinchStartZoomScale = nil
         dragStartPanOffset = nil
     }
@@ -1392,11 +1411,13 @@ public struct ContextualGroupWorkflowHUD: View {
             Label {
                 Text("Panorama · \(group.count) frames")
                     .font(.caption.monospacedDigit().weight(.medium))
+                    .lineLimit(1)
             } icon: {
                 Image(systemName: "pano")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            .fixedSize(horizontal: true, vertical: false)
 
             Divider().frame(height: 14)
 
@@ -1415,6 +1436,7 @@ public struct ContextualGroupWorkflowHUD: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             } else if let queuedJob = controller.activeOrQueuedJob(forGroupID: group.id),
                       queuedJob.state == .queued {
                 HStack(spacing: 6) {
@@ -1430,91 +1452,8 @@ public struct ContextualGroupWorkflowHUD: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+                .fixedSize(horizontal: true, vertical: false)
             } else {
-                Menu {
-                    Picker("Projection", selection: Binding(
-                        get: { controller.panoramaProjection },
-                        set: { controller.panoramaProjection = $0 }
-                    )) {
-                        ForEach(PanoramaProjection.allCases) { proj in
-                            Text(proj.rawValue).tag(proj)
-                        }
-                    }
-                } label: {
-                    Text(controller.panoramaProjection.rawValue)
-                        .font(.caption.weight(.medium))
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("Geometric panorama projection")
-
-                HStack(spacing: 5) {
-                    Text("Horizon")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .onTapGesture(count: 2) {
-                            controller.horizonAngleDegrees = 0.0
-                        }
-                    Slider(
-                        value: Binding(
-                            get: { controller.horizonAngleDegrees },
-                            set: { controller.horizonAngleDegrees = $0 }
-                        ),
-                        in: -10.0...10.0,
-                        step: 0.5
-                    )
-                    .controlSize(.mini)
-                    .frame(width: 72)
-                    .accessibilityLabel("Panorama horizon angle")
-                    Text(String(format: "%+.1f°", controller.horizonAngleDegrees))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 38, alignment: .trailing)
-                        .onTapGesture(count: 2) {
-                            controller.horizonAngleDegrees = 0.0
-                        }
-                }
-                .help("Adjust horizon leveling (-10° to +10°; double-click to reset)")
-
-                Toggle(isOn: Binding(
-                    get: { controller.panoramaAutoCrop },
-                    set: { controller.panoramaAutoCrop = $0 }
-                )) {
-                    Text("Auto-Crop")
-                        .font(.caption)
-                }
-                .toggleStyle(.checkbox)
-                .controlSize(.small)
-
-                HStack(spacing: 5) {
-                    Text("Warp")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .onTapGesture(count: 2) {
-                            controller.panoramaBoundaryWarp = 0.0
-                        }
-                    Slider(
-                        value: Binding(
-                            get: { controller.panoramaBoundaryWarp },
-                            set: { controller.panoramaBoundaryWarp = $0 }
-                        ),
-                        in: 0.0...1.0,
-                        step: 0.01
-                    )
-                    .controlSize(.mini)
-                    .frame(width: 64)
-                    .accessibilityLabel("Panorama boundary warp")
-                    .accessibilityValue("\(Int((controller.panoramaBoundaryWarp * 100.0).rounded())) percent")
-                    Text("\(Int((controller.panoramaBoundaryWarp * 100.0).rounded()))%")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 32, alignment: .trailing)
-                        .onTapGesture(count: 2) {
-                            controller.panoramaBoundaryWarp = 0.0
-                        }
-                }
-                .help("Boundary Warp (0–100%): smoothly stretches curved panorama edges to fill the frame without cropping")
-
                 if stitchedResult != nil {
                     Picker("Panorama Preview", selection: Binding(
                         get: { controller.panoramaPreviewMode },
@@ -1531,6 +1470,7 @@ public struct ContextualGroupWorkflowHUD: View {
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                     .frame(width: 138)
+                    .fixedSize(horizontal: true, vertical: false)
                     .help("Switch between stitched panorama and diagnostic Alignment, Seams & Matched Features map")
                     .accessibilityLabel("Panorama preview mode")
 
@@ -1546,6 +1486,7 @@ public struct ContextualGroupWorkflowHUD: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize()
                     .help(
                         controller.isShowingMergedOverlay(for: group.id, state: state)
                             ? "Temporarily view source frames"
@@ -1556,8 +1497,21 @@ public struct ContextualGroupWorkflowHUD: View {
                             ? "Hide stitched panorama preview"
                             : "Show stitched panorama preview"
                     )
+                }
+
+                panoramaAdjustButton(for: group, isRestitch: stitchedResult != nil)
+
+                if stitchedResult != nil {
+                    Button("Re-Stitch") {
+                        controller.startPanoramaStitch(group: group, state: state)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Re-stitch panorama with current projection, horizon, and boundary warp settings")
 
                     saveMergedMasterButton(for: group)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 Button {
@@ -1569,22 +1523,174 @@ public struct ContextualGroupWorkflowHUD: View {
                 } label: {
                     Label("Not a Pano", systemImage: "arrow.uturn.backward.circle")
                         .font(.caption.weight(.medium))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
                 .help("Flag misclassified panorama and convert to Burst")
 
+                if stitchedResult == nil {
+                    Button {
+                        controller.startPanoramaStitch(group: group, state: state)
+                    } label: {
+                        Label("Stitch", systemImage: "pano.fill")
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help("Stitch panorama sweep on Metal")
+                }
+            }
+        }
+    }
+
+    private func panoramaAdjustButton(for group: PhotoGroup, isRestitch: Bool) -> some View {
+        Button {
+            controller.isPanoramaAdjustPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.caption)
+                Text("Adjust")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                if controller.hasCustomPanoramaGeometry {
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 5, height: 5)
+                }
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("Adjust Panorama Projection, Horizon Leveling, Boundary Warp, and Auto-Crop")
+        .accessibilityLabel("Adjust panorama geometry")
+        .popover(
+            isPresented: Binding(
+                get: { controller.isPanoramaAdjustPopoverPresented },
+                set: { controller.isPanoramaAdjustPopoverPresented = $0 }
+            ),
+            arrowEdge: .top
+        ) {
+            panoramaAdjustPopover(for: group, isRestitch: isRestitch)
+        }
+    }
+
+    private func panoramaAdjustPopover(for group: PhotoGroup, isRestitch: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Panorama Geometry", systemImage: "pano")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if controller.hasCustomPanoramaGeometry {
+                    Button("Reset") {
+                        controller.resetPanoramaGeometry()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("Projection")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Picker("Projection", selection: Binding(
+                    get: { controller.panoramaProjection },
+                    set: { controller.panoramaProjection = $0 }
+                )) {
+                    ForEach(PanoramaProjection.allCases) { proj in
+                        Text(proj.rawValue).tag(proj)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Horizon Level")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(String(format: "%+.1f°", controller.horizonAngleDegrees))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .onTapGesture(count: 2) {
+                            controller.horizonAngleDegrees = 0.0
+                        }
+                }
+                Slider(
+                    value: Binding(
+                        get: { controller.horizonAngleDegrees },
+                        set: { controller.horizonAngleDegrees = $0 }
+                    ),
+                    in: -10.0...10.0,
+                    step: 0.5
+                )
+                .controlSize(.small)
+                .accessibilityLabel("Panorama horizon angle")
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Boundary Warp")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    let pct = Int((controller.panoramaBoundaryWarp * 100.0).rounded())
+                    Text(pct == 0 && controller.panoramaAutoCrop ? "Auto" : "\(pct)%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.primary)
+                        .onTapGesture(count: 2) {
+                            controller.panoramaBoundaryWarp = 0.0
+                        }
+                }
+                Slider(
+                    value: Binding(
+                        get: { controller.panoramaBoundaryWarp },
+                        set: { controller.panoramaBoundaryWarp = $0 }
+                    ),
+                    in: 0.0...1.0,
+                    step: 0.01
+                )
+                .controlSize(.small)
+                .accessibilityLabel("Panorama boundary warp")
+                .accessibilityValue("\(Int((controller.panoramaBoundaryWarp * 100.0).rounded())) percent")
+            }
+
+            Toggle(isOn: Binding(
+                get: { controller.panoramaAutoCrop },
+                set: { controller.panoramaAutoCrop = $0 }
+            )) {
+                Text("Auto-Crop Warp Borders")
+                    .font(.caption)
+            }
+            .toggleStyle(.checkbox)
+            .controlSize(.small)
+
+            Divider()
+
+            HStack {
+                Spacer()
                 Button {
+                    controller.isPanoramaAdjustPopoverPresented = false
                     controller.startPanoramaStitch(group: group, state: state)
                 } label: {
-                    Label(stitchedResult == nil ? "Stitch" : "Re-Stitch", systemImage: "pano.fill")
+                    Label(isRestitch ? "Re-Stitch" : "Stitch", systemImage: "pano.fill")
                         .font(.caption.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .help("Stitch panorama sweep on Metal")
             }
         }
+        .padding(14)
+        .frame(width: 284)
     }
 
     // MARK: - Burst / Multi-Frame Controls
