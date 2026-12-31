@@ -83,6 +83,7 @@ private final class FocusStackMetalPipelines: @unchecked Sendable {
     let warpSlice: MTLComputePipelineState
     let downsample: MTLComputePipelineState
     let computeEnergy: MTLComputePipelineState
+    let downsampleEnergy: MTLComputePipelineState
     let blurEnergyH: MTLComputePipelineState
     let blurEnergyV: MTLComputePipelineState
     let accumulateLevel: MTLComputePipelineState
@@ -123,6 +124,7 @@ private final class FocusStackMetalPipelines: @unchecked Sendable {
         self.warpSlice = try makePipeline("focusStackWarpSlice")
         self.downsample = try makePipeline("focusStackDownsample")
         self.computeEnergy = try makePipeline("focusStackComputeEnergy")
+        self.downsampleEnergy = try makePipeline("focusStackDownsampleEnergy")
         self.blurEnergyH = try makePipeline("focusStackBlurEnergyH")
         self.blurEnergyV = try makePipeline("focusStackBlurEnergyV")
         self.accumulateLevel = try makePipeline("focusStackAccumulateLevel")
@@ -473,9 +475,13 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         var accumBand: [MTLTexture] = []
         var accumWeight: [MTLTexture] = []
         var sliceGaussian: [MTLTexture] = []
+        var sliceEnergy: [MTLTexture] = []
+        var bestEnergy: [MTLTexture] = []
         accumBand.reserveCapacity(dims.count)
         accumWeight.reserveCapacity(dims.count)
         sliceGaussian.reserveCapacity(dims.count)
+        sliceEnergy.reserveCapacity(dims.count)
+        bestEnergy.reserveCapacity(dims.count)
 
         for dim in dims {
             accumBand.append(try makePrivateTexture(
@@ -490,17 +496,17 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                 device: device, format: .rgba16Float, width: dim.width, height: dim.height,
                 usage: [.shaderRead, .shaderWrite]
             ))
+            sliceEnergy.append(try makePrivateTexture(
+                device: device, format: .r32Float, width: dim.width, height: dim.height,
+                usage: [.shaderRead, .shaderWrite]
+            ))
+            bestEnergy.append(try makePrivateTexture(
+                device: device, format: .r32Float, width: dim.width, height: dim.height,
+                usage: [.shaderRead, .shaderWrite]
+            ))
         }
 
-        let scratchEnergyA = try makePrivateTexture(
-            device: device, format: .r32Float, width: workW, height: workH,
-            usage: [.shaderRead, .shaderWrite]
-        )
         let scratchEnergyB = try makePrivateTexture(
-            device: device, format: .r32Float, width: workW, height: workH,
-            usage: [.shaderRead, .shaderWrite]
-        )
-        let bestEnergy = try makePrivateTexture(
             device: device, format: .r32Float, width: workW, height: workH,
             usage: [.shaderRead, .shaderWrite]
         )
@@ -509,7 +515,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             usage: [.shaderRead, .shaderWrite]
         )
 
-        // Clear accumulators and winner buffers on isolated background GPU queue.
+        // Clear accumulators, per-level peak energy, and level-0 winner buffers on background GPU queue.
         try await encodeAndCommit(queue: context.decodeCommandQueue) { cb in
             guard let enc = cb.makeComputeCommandEncoder() else {
                 throw FocusStackError.metalPipelineError("Failed creating clear compute encoder.")
@@ -522,6 +528,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                 enc.setComputePipelineState(pipelines.clearLevel)
                 enc.setTexture(accumBand[l], index: 0)
                 enc.setTexture(accumWeight[l], index: 1)
+                enc.setTexture(bestEnergy[l], index: 2)
                 enc.setBytes(&u, length: MemoryLayout<LevelSizeUniforms>.stride, index: 0)
                 Self.dispatch2D(encoder: enc, pipeline: pipelines.clearLevel, width: dim.width, height: dim.height)
             }
@@ -530,7 +537,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                 coarseSize: .zero
             )
             enc.setComputePipelineState(pipelines.clearWinners)
-            enc.setTexture(bestEnergy, index: 0)
+            enc.setTexture(bestEnergy[0], index: 0)
             enc.setTexture(winnerIndex, index: 1)
             enc.setBytes(&u0, length: MemoryLayout<LevelSizeUniforms>.stride, index: 0)
             Self.dispatch2D(encoder: enc, pipeline: pipelines.clearWinners, width: workW, height: workH)
@@ -665,7 +672,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                     Self.dispatch2D(encoder: enc, pipeline: pipelines.downsample, width: dstDim.width, height: dstDim.height)
                 }
 
-                // 3c. Compute focus energy, separable Gaussian blur, and online pyramid accumulation per level
+                // 3c. Build fine-focus guided energy pyramid, smooth spatially, and accumulate per level
                 let totalLevels = dims.count
                 for l in 0..<totalLevels {
                     let dim = dims[l]
@@ -674,17 +681,14 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                     let coarseDim = isBase ? dim : dims[l + 1]
 
                     let power: Float
-                    let epsilon: Float
+                    let epsilon: Float = 1e-6
                     if totalLevels == 1 {
-                        power = 3.5
-                        epsilon = 1e-4
+                        power = 4.25
                     } else if isBase {
-                        power = 0.75
-                        epsilon = 0.05
+                        power = 3.5
                     } else {
                         let frac = Float(l) / Float(max(1, totalLevels - 2))
-                        power = 4.0 - 2.2 * frac
-                        epsilon = 1e-4
+                        power = 4.5 - 1.0 * frac
                     }
 
                     var accU = AccumulateUniforms(
@@ -697,36 +701,50 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                         energyEpsilon: epsilon
                     )
 
-                    enc.setComputePipelineState(pipelines.computeEnergy)
-                    enc.setTexture(sliceGaussian[l], index: 0)
-                    enc.setTexture(coarseTex, index: 1)
-                    enc.setTexture(scratchEnergyA, index: 2)
-                    enc.setBytes(&accU, length: MemoryLayout<AccumulateUniforms>.stride, index: 0)
-                    Self.dispatch2D(encoder: enc, pipeline: pipelines.computeEnergy, width: dim.width, height: dim.height)
+                    if l == 0 {
+                        enc.setComputePipelineState(pipelines.computeEnergy)
+                        enc.setTexture(sliceGaussian[0], index: 0)
+                        enc.setTexture(coarseTex, index: 1)
+                        enc.setTexture(sliceEnergy[0], index: 2)
+                        enc.setBytes(&accU, length: MemoryLayout<AccumulateUniforms>.stride, index: 0)
+                        Self.dispatch2D(encoder: enc, pipeline: pipelines.computeEnergy, width: dim.width, height: dim.height)
+                    } else {
+                        let prevDim = dims[l - 1]
+                        var dsEnergyU = LevelSizeUniforms(
+                            levelSize: SIMD2<UInt32>(UInt32(dim.width), UInt32(dim.height)),
+                            coarseSize: SIMD2<UInt32>(UInt32(prevDim.width), UInt32(prevDim.height))
+                        )
+                        enc.setComputePipelineState(pipelines.downsampleEnergy)
+                        enc.setTexture(sliceEnergy[l - 1], index: 0)
+                        enc.setTexture(sliceGaussian[l], index: 1)
+                        enc.setTexture(sliceEnergy[l], index: 2)
+                        enc.setBytes(&dsEnergyU, length: MemoryLayout<LevelSizeUniforms>.stride, index: 0)
+                        Self.dispatch2D(encoder: enc, pipeline: pipelines.downsampleEnergy, width: dim.width, height: dim.height)
+                    }
 
                     var lvlU = LevelSizeUniforms(
                         levelSize: SIMD2<UInt32>(UInt32(dim.width), UInt32(dim.height)),
                         coarseSize: .zero
                     )
                     enc.setComputePipelineState(pipelines.blurEnergyH)
-                    enc.setTexture(scratchEnergyA, index: 0)
+                    enc.setTexture(sliceEnergy[l], index: 0)
                     enc.setTexture(scratchEnergyB, index: 1)
                     enc.setBytes(&lvlU, length: MemoryLayout<LevelSizeUniforms>.stride, index: 0)
                     Self.dispatch2D(encoder: enc, pipeline: pipelines.blurEnergyH, width: dim.width, height: dim.height)
 
                     enc.setComputePipelineState(pipelines.blurEnergyV)
                     enc.setTexture(scratchEnergyB, index: 0)
-                    enc.setTexture(scratchEnergyA, index: 1)
+                    enc.setTexture(sliceEnergy[l], index: 1)
                     enc.setBytes(&lvlU, length: MemoryLayout<LevelSizeUniforms>.stride, index: 0)
                     Self.dispatch2D(encoder: enc, pipeline: pipelines.blurEnergyV, width: dim.width, height: dim.height)
 
                     enc.setComputePipelineState(pipelines.accumulateLevel)
                     enc.setTexture(sliceGaussian[l], index: 0)
                     enc.setTexture(coarseTex, index: 1)
-                    enc.setTexture(scratchEnergyA, index: 2)
+                    enc.setTexture(sliceEnergy[l], index: 2)
                     enc.setTexture(accumBand[l], index: 3)
                     enc.setTexture(accumWeight[l], index: 4)
-                    enc.setTexture(bestEnergy, index: 5)
+                    enc.setTexture(bestEnergy[l], index: 5)
                     enc.setTexture(winnerIndex, index: 6)
                     enc.setBytes(&accU, length: MemoryLayout<AccumulateUniforms>.stride, index: 0)
                     Self.dispatch2D(encoder: enc, pipeline: pipelines.accumulateLevel, width: dim.width, height: dim.height)

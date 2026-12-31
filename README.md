@@ -22,7 +22,7 @@ Traditional photo managers dump thousands of shots from a field shoot into a fla
 Kestrel flips the workflow to **group-first, hardware-accelerated triage**:
 
 1. **Burst-by-Default Smart Grouping & Persistent Overrides:** Point Kestrel at your full **Apple Photos Library** (no artificial 1,000-photo cap), an album, an SD card, or a local shoot folder. Kestrel renders immediately via fast EXIF temporal grouping and progressively refines groups in background 48-photo chunks on the Neural Engine:
-   - **Bursts (Default)** → default classification for all continuous sequences, 2-frame pairs, and telephoto wildlife panning bursts, auto-ranked by foreground-masked subject sharpness & Vision aesthetics so you pick the keeper in seconds
+   - **Bursts (Default)** → default classification for all continuous sequences, 2-frame pairs, and telephoto wildlife panning bursts, auto-ranked by foreground-masked subject sharpness & Vision aesthetics so you pick the keeper in seconds—plus **1-click Burst Culling** (**`Keep Only This`** in the Loupe Burst HUD, **`Keep Only Winner`** in 2-Up Synced Compare, **`Keep Only Current Frame (⌥⌫)`** in the `⋯` menu, or `⌥⌫`) that marks the chosen frame **Picked** and reversibly moves every other frame in the group to Apple Photos *Recently Deleted* or macOS *Trash*
    - **Focus Brackets (Strict Burst-First Gate)** → promoted only when `>= 3` locked frames (`< 1.5%` translation) show global sharpness stability and a true bidirectional spatial focus-plane sweep across depth zones → 1-click Metal GPU focus stack
    - **Panorama Sweeps (Strict Burst-First Gate)** → promoted only when `>= 3` frames at `<= 105 mm` focal length exhibit deliberate sweep cadence (`>= 0.38 s` step / `>= 0.48 s` median cadence, rejecting rapid telephoto panning bursts) and monotonic translational overlap with verified rigid scene agreement → 1-click Metal GPU panorama stitch
    - **In-App Misidentification Feedback & Persistent SQLite Overrides** → 1-click Loupe HUD **`Not a Pano`** / **`Not a Stack`** buttons, **`Convert All Panoramas in View to Bursts`**, Gallery right-click **`Flag Group Type`**, and Info Inspector **`Flag Misidentified`** / **`Correct Species Name…`** persist `groupKindOverride` locks and structured `classification_feedback` records in SQLite `SidecarCatalog` (so background refinement never reverts your correction), exportable anytime via **`Settings → Wildlife ID → Export Feedback JSON…`**
@@ -33,7 +33,7 @@ Kestrel flips the workflow to **group-first, hardware-accelerated triage**:
 3. **Biological, Vernacular & Scene Search (`⌘F`):**
    - Search natural kinds and field notes instantly—`"bird"`, `"plant"`, `"owl"`, `"raptor"`, `"flower"`, `"mountain"`, `"picked bird 600mm"`, `"favorite"`, or `"Falco sparverius"`—combining a zero-allocation taxonomic/vernacular synonym index with background Apple Vision ANE `sceneTags` persisted in SQLite.
 4. **Minimalist Apple Photos & Pixelmator Pro Ergonomics:**
-   - Clean fixed sidebar (`Apple Photos`, `Media Groups` for `Favorites` & `Rejected`, `Recent Folders`), centered **`Gallery` (`⌘1`) | `Loupe` (`⌘2`) | `Insights` (`⌘3`)** workspace switcher (entering **Gallery** automatically collapses the Info Inspector `I` to maximize grid space), top-toolbar **`Identify Wildlife`** button with determinate circular progress ring & rolling ETA (`~35s left`), click-to-highlight **Animal Bounding-Box & Species Name Callout** on the Loupe canvas from the **Info Inspector (`I`)**, live `.` / `♥` Favoriting synced to Apple Photos, reversible `⌫` / `⌘⌫` Trash/Recently Deleted removal (`⇧⌫` / `⇧⌘⌫` for all Rejected), and full `⌘Z` / `⇧⌘Z` Undo/Redo.
+   - Clean fixed sidebar (`Apple Photos`, `Media Groups` for `Favorites` & `Rejected`, `Recent Folders`), centered **`Gallery` (`⌘1`) | `Loupe` (`⌘2`) | `Insights` (`⌘3`)** workspace switcher (entering **Gallery** automatically collapses the Info Inspector `I` to maximize grid space), top-toolbar **`Identify Wildlife`** button with determinate circular progress ring & rolling ETA (`~35s left`), **non-blocking Background Merge Activity Ring & Sequential Queue** (zero idle clutter; shows live circular ring + ETA + popover queue while Focus Stacks and Panoramas run in the background, mini `10×10 pt` progress rings on merging Gallery tiles, and a floating completion **`View`** jump pill across `Gallery | Loupe | Insights`), **native macOS multi-selection** (`⌘-Click` non-contiguous toggle, `⇧-Click` / `⇧-Arrow` contiguous range, `⌘A` select all) with whisper-quiet floating batch-delete pills and multi-select context menus in both **Gallery** and the **Loupe Filmstrip**, **two-finger trackpad pan** while zoomed on both RAW and merged master canvases, click-to-highlight **Animal Bounding-Box & Species Name Callout** on the Loupe canvas from the **Info Inspector (`I`)**, live `.` / `♥` Favoriting synced to Apple Photos, reversible `⌫` / `⌘⌫` Trash/Recently Deleted removal (`⇧⌫` / `⇧⌘⌫` for all Rejected), and full `⌘Z` / `⇧⌘Z` Undo/Redo.
 
 ---
 
@@ -70,7 +70,7 @@ flowchart TD
     Workspace --> WildlifeScan["Toolbar 'Identify Wildlife' Batch / Single Scan\nPipelined 3-Ahead ANE Scan + 1-Crop Non-Wildlife Fast Gate\nCircular Determinate Ring + Rolling ETA + Popover Stop\n4-Part BioCLIP 2.5 ANE + 36,059 Taxa Prior + Subject BBox"]
     WildlifeScan -. "Updates Species, Family, BBox & Search Index" .-> Workspace
 
-    Workspace --> MergeOps["Contextual Multi-Frame GPU Merges\nFocus Stack (Streaming Metal Laplacian Pyramid)\nPanorama Stitch (RANSAC + Gain + Multi-Band Blend)\nAlways Pulls Unadjusted Original RAWs"]
+    Workspace --> MergeOps["Contextual Multi-Frame GPU Merges (Sequential Background Queue)\nFocus Stack (Streaming Metal Laplacian Pyramid)\nPanorama Stitch (RANSAC + Gain + Multi-Band Blend)\nToolbar Activity Ring + Gallery Tile Mini Ring + Completion 'View' Pill\nAlways Pulls Unadjusted Original RAWs"]
     MergeOps --> Export["⌘⇧E Export Masters & Picks\n10-Bit HEIF / 16-Bit TIFF / JPEG + IPTC/XMP Tags\nImport Cleanly into Apple Photos or Disk"]
 ```
 
@@ -86,7 +86,7 @@ flowchart TD
 | **Wildlife Species & Family ID** | **100% Neural Engine (ANE)** | Bundled 4-part FP16 **BioCLIP 2.5 Huge** (`part0..3.mlmodelc`, ~68 ms/crop on M2 ANE) running a **pipelined 3-ahead ANE wildlife scan** (overlapping preview decode 3 groups ahead of ANE inference with a 1-crop non-wildlife fast gate) + **36,059-species** US/World taxonomy & frequency prior (`0.3 * ln(1 + obs)`) + 38 negative non-wildlife prompts + cached/on-demand foreground subject bounding boxes for Loupe species callouts |
 | **Biological & Scene Search (`⌘F`)** | ANE (`VNClassifyImageRequest`) + CPU | Taxonomic hierarchy + English vernacular synonyms (`"bird"`, `"plant"`, `"raptor"`, `"owl"`) + persisted ANE `sceneTags` + optical/triage tokens (`"600mm"`, `"favorite"`) |
 | **Auto-Grouping & Burst Ranking** | ANE + Accelerate (`vDSP`/`vImage`) | Burst-by-default temporal clustering + `VNGenerateImageFeaturePrintRequest` + `VNTranslationalImageRegistrationRequest` + strict `>= 2.4×` bidirectional $16\times 16$ Laplacian focus-sweep classifier |
-| **Focus Stacking** | Metal Compute Shaders | Multi-scale affine/homography + 4-DOF focus-breathing alignment + streaming 13-kernel Laplacian pyramid fusion (`O(1)` memory w.r.t. slice count) + Focus Coverage Map |
+| **Focus Stacking** | Metal Compute Shaders | Multi-scale affine/homography + 4-DOF focus-breathing alignment + streaming 13-kernel Laplacian pyramid fusion (`O(1)` memory w.r.t. slice count) with **100+ slice contrast & color preservation** (fine-focus guided pyramid energy with peak-forgetting and sub-peak bokeh gating so deep macro stacks never wash out dark subjects against bright backgrounds) + Focus Coverage Map |
 | **Panorama Stitching** | Metal Compute + Accelerate LAPACK | Harris/ZNCC RANSAC homography + global rotation bundle adjustment + Planar/Cylindrical/Spherical warp + exposure gain solver + tiled `2048×2048` Burt–Adelson multi-band pyramid blending |
 
 ---
@@ -101,11 +101,14 @@ flowchart TD
 | `↑` / `↓` | Jump previous / next photo group |
 | `P` / `X` / `U` | Mark **Pick**, **Reject**, or **Unflag** |
 | `.` | Toggle **Favorite** (`♥`, synced live to Apple Photos `PHAsset.isFavorite`) |
-| `Space` or `Z` | Toggle **Fit ↔ 100% 1:1 Pixel Loupe** |
-| `C` | Toggle **2-Up Synced 100% Compare** (`Return` commits Pick and closes Compare; switching to another group automatically exits Compare and clears the pinned candidate so Group A never leaks into Group B) |
+| `Space` or `Z` | Toggle **Fit ↔ 100% 1:1 Pixel Loupe** (two-finger trackpad scroll pans smoothly while zoomed on both RAW and merged Focus Stack / Panorama canvases) |
+| `C` | Toggle **2-Up Synced 100% Compare** (`Return` commits Pick and closes Compare; **`Keep Only Winner`** or `⌥⌫` keeps the winning frame and reversibly moves all other burst frames to Recently Deleted / Trash; switching groups automatically exits Compare and clears the pinned candidate) |
+| `⌥⌫` (`Option+Delete`) | **Keep Only This / Keep Only Winner** — marks the current frame (or Compare winner) **Picked** and reversibly moves all other frames in the active group to **Apple Photos Recently Deleted** or **macOS Finder Trash** |
 | `F` | Toggle **Metal Sobel Focus-Peaking Overlay** |
 | `I` or `⌥⌘I` | Toggle collapsible **Info Inspector** (click the identified **Wildlife Species** card in Loupe to toggle the zoom/pan-locked **Animal Bounding-Box & Species Name Callout** directly on the photo; `Esc` dismisses) |
-| `⌫` (`Delete`) or `⌘⌫` | Move selected photo (Loupe) or group (Gallery) to **Apple Photos Recently Deleted** or **macOS Finder Trash** (`⇧⌫` / `⇧⌘⌫` deletes all Rejected; safely guarded while `⌘F` search or modals hold focus) |
+| `⌘-Click` / `⇧-Click` / `⇧-Arrow` | Multi-select non-contiguous (`⌘-Click`) or contiguous range (`⇧-Click` / `⇧-Arrow`) photos in **Gallery** or **Loupe Filmstrip** (shows accent checkmarks, multi-select context menu, and a whisper-quiet floating batch **Delete** pill only when `> 1` items are selected) |
+| `⌘A` | Select all visible groups in **Gallery** or all frames in the active **Loupe Filmstrip** (`Esc` or empty-canvas click clears multi-selection) |
+| `⌫` (`Delete`) or `⌘⌫` | Move selected photo(s) (Loupe / Filmstrip multi-selection) or group(s) (Gallery multi-selection) to **Apple Photos Recently Deleted** or **macOS Finder Trash** (`⇧⌫` / `⇧⌘⌫` deletes all Rejected; safely guarded while `⌘F` search or modals hold focus) |
 | `⌘⇧E` | **Send Picks & Merged Masters** to Apple Photos or Disk (`10-bit HEIF`, `16-bit TIFF`, `JPEG`) |
 | `⌘Z` / `⇧⌘Z` | Full **Undo / Redo** across picks, favorites, group edits, and species tags |
 

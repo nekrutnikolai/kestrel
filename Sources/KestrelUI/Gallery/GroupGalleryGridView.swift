@@ -55,10 +55,14 @@ private final class GalleryInteractionModel {
 
 /// Zoomed-out, group-first photography grid (`G` / `⌘1`) rendering one calm tile per `PhotoGroup`.
 ///
-/// Implements the audited Apple Photos / Pixelmator Pro minimalist contract:
+/// Implements the audited Apple Photos / Pixelmator Pro minimalist contract per Apple's Human Interface
+/// Guidelines (https://developer.apple.com/design/human-interface-guidelines):
 /// - Singles appear as clean rounded thumbnails with zero type-badge or EXIF text clutter.
 /// - Multi-frame groups (`Burst`, `Focus Stack`, `Panorama`) show a subtle 2-layer stacked-card top edge
 ///   and a single `.ultraThinMaterial` top-left type+count capsule (tinted subtly when a merged master exists).
+/// - Standard macOS `⌘-Click` (non-contiguous toggle), `⇧-Click` / `⇧-Arrow` (contiguous range), and `⌘A`
+///   multi-selection reveal top-right accent checkmarks and a quiet bottom-leading batch action pill only
+///   while `> 1` groups are selected.
 /// - Horizontal hover-skimming previews member frames in place without leaving the grid.
 /// - Trackpad pinch (`MagnifyGesture`) and a quiet bottom-right floating HUD control grid density and aspect mode.
 public struct GroupGalleryGridView: View {
@@ -106,6 +110,13 @@ public struct GroupGalleryGridView: View {
             if !visibleGroups.isEmpty {
                 floatingDensityHUD
                     .padding(.trailing, 16)
+                    .padding(.bottom, 16)
+            }
+        }
+        .overlay(alignment: .bottomLeading) {
+            if !visibleGroups.isEmpty && state.selectedGalleryGroupCount > 1 {
+                floatingMultiSelectPill
+                    .padding(.leading, 18)
                     .padding(.bottom, 16)
             }
         }
@@ -265,6 +276,7 @@ public struct GroupGalleryGridView: View {
                         .contentShape(Rectangle())
                         .onTapGesture {
                             state.selectedGroupID = nil
+                            state.clearMultiSelection()
                         }
                 )
             }
@@ -274,6 +286,7 @@ public struct GroupGalleryGridView: View {
                         .contentShape(Rectangle())
                         .onTapGesture {
                             state.selectedGroupID = nil
+                            state.clearMultiSelection()
                         }
                     GallerySelectionScrollObserver(state: state, proxy: proxy)
                 }
@@ -286,7 +299,66 @@ public struct GroupGalleryGridView: View {
         }
     }
 
-    // MARK: - Floating Bottom-Right HUD & Pinch Gesture
+    // MARK: - Floating Bottom-Leading Multi-Selection Pill & Bottom-Right Density HUD
+
+    /// Whisper-quiet `.ultraThinMaterial` batch action pill mounted at the bottom-leading corner
+    /// opposite `floatingDensityHUD` exclusively while multiple groups are selected (`> 1`), aligned with
+    /// Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    private var floatingMultiSelectPill: some View {
+        let selectedGroupCount = state.selectedGalleryGroupCount
+        let photoCount = state.selectedGalleryPhotoAssetIDs.count
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .accessibilityHidden(true)
+
+                Text("\(selectedGroupCount) Selected · \(photoCount) \(photoCount == 1 ? "Photo" : "Photos")")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+            }
+
+            Divider()
+                .frame(height: 14)
+
+            Button(role: .destructive) {
+                state.deleteSelectedPhotoOrGroup(confirmLocalTrash: state.confirmLocalTrashWithDialog)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Move selected photos to Trash (⌫)")
+            .accessibilityLabel("Delete \(photoCount) Selected \(photoCount == 1 ? "Photo" : "Photos")")
+
+            Button {
+                state.clearMultiSelection()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 20)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Clear multi-selection (Esc)")
+            .accessibilityLabel("Clear Multi-Selection")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 8)
+        .padding(.vertical, 6)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Gallery Multi-Selection Actions")
+    }
 
     private var floatingDensityHUD: some View {
         HStack(spacing: 10) {
@@ -511,7 +583,8 @@ private struct GroupGalleryTile: View {
     let isSquareAspect: Bool
 
     var body: some View {
-        let isSelected = (state.selectedGroupID == group.id)
+        let isSelected = state.isGroupSelected(group.id)
+        let isMultiSelecting = state.selectedGalleryGroupCount > 1
         let isMultiFrame = group.count > 1
         let isHovered = interaction.hoveredGroupID == group.id
         let primaryAsset = resolvedPrimaryAsset
@@ -536,6 +609,7 @@ private struct GroupGalleryTile: View {
                                 size: geo.size,
                                 thumbnail: displayedThumbnail,
                                 isSelected: isSelected,
+                                isMultiSelected: isMultiSelecting && isSelected,
                                 isMultiFrame: isMultiFrame,
                                 isHovered: isHovered,
                                 hasPickedKeeper: hasPickedKeeper,
@@ -553,98 +627,127 @@ private struct GroupGalleryTile: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 1) {
             state.releaseTextFocusForCanvasNavigation()
-            state.selectGroup(group)
+            let modifiers = NSEvent.modifierFlags.intersection([.command, .shift, .option, .control])
+            state.handleGalleryGroupClick(group, modifiers: modifiers)
         }
         .simultaneousGesture(
             TapGesture(count: 2).onEnded {
+                guard NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty else { return }
                 state.releaseTextFocusForCanvasNavigation()
                 state.selectGroup(group)
                 state.workspaceMode = .loupe
             }
         )
         .contextMenu {
-            if let primaryAsset {
+            if state.isGroupSelected(group.id) && state.selectedGalleryGroupCount > 1 {
+                let batchIDs = state.selectedGalleryPhotoAssetIDs
+                let groupCount = state.selectedGalleryGroupCount
+
                 Button {
-                    state.toggleFavorite(forAssetID: primaryAsset.id)
+                    state.clearMultiSelection()
                 } label: {
-                    Label(
-                        primaryAsset.isFavorite ? "Unfavorite" : "Favorite",
-                        systemImage: primaryAsset.isFavorite ? "heart.slash" : "heart"
-                    )
+                    Label("Deselect All", systemImage: "xmark.circle")
                 }
-            }
 
-            Button {
-                state.identifyWildlife(inGroup: group)
-            } label: {
-                Label("Identify Wildlife", systemImage: "bird")
-            }
-
-            if group.count > 1 {
                 Divider()
 
-                if group.kind == .panorama {
-                    Button {
-                        state.flagGroupMisclassification(
-                            group,
-                            correctedKind: .burst,
-                            note: "Flagged Not a Panorama from Gallery context menu"
+                Button(role: .destructive) {
+                    Task {
+                        _ = await state.deleteAssets(
+                            ids: batchIDs,
+                            confirmLocalTrash: state.confirmLocalTrashWithDialog
                         )
-                    } label: {
-                        Label("Not a Panorama → Convert to Burst", systemImage: "arrow.uturn.backward.circle")
                     }
-                }
-
-                Menu("Flag Group Type") {
-                    Button {
-                        state.flagGroupMisclassification(
-                            group,
-                            correctedKind: .burst,
-                            note: "Flagged group type as Burst from Gallery context menu"
-                        )
-                    } label: {
-                        Label("Set as Burst", systemImage: GroupKind.burst.systemImage)
-                    }
-                    .disabled(group.kind == .burst)
-
-                    Button {
-                        state.flagGroupMisclassification(
-                            group,
-                            correctedKind: .focusBracket,
-                            note: "Flagged group type as Focus Stack from Gallery context menu"
-                        )
-                    } label: {
-                        Label("Set as Focus Stack", systemImage: GroupKind.focusBracket.systemImage)
-                    }
-                    .disabled(group.kind == .focusBracket)
-
-                    Button {
-                        state.flagGroupMisclassification(
-                            group,
-                            correctedKind: .panorama,
-                            note: "Flagged group type as Panorama from Gallery context menu"
-                        )
-                    } label: {
-                        Label("Set as Panorama", systemImage: GroupKind.panorama.systemImage)
-                    }
-                    .disabled(group.kind == .panorama)
-                }
-            }
-
-            Divider()
-
-            Button(role: .destructive) {
-                Task {
-                    _ = await state.deleteAssets(
-                        ids: group.assetIDs,
-                        confirmLocalTrash: state.confirmLocalTrashWithDialog
+                } label: {
+                    Label(
+                        "Delete \(batchIDs.count) Selected Photos (\(groupCount) Items)…",
+                        systemImage: "trash"
                     )
                 }
-            } label: {
-                Label(
-                    group.count > 1 ? "Delete Group (\(group.count) Photos)…" : "Delete…",
-                    systemImage: "trash"
-                )
+            } else {
+                if let primaryAsset {
+                    Button {
+                        state.toggleFavorite(forAssetID: primaryAsset.id)
+                    } label: {
+                        Label(
+                            primaryAsset.isFavorite ? "Unfavorite" : "Favorite",
+                            systemImage: primaryAsset.isFavorite ? "heart.slash" : "heart"
+                        )
+                    }
+                }
+
+                Button {
+                    state.identifyWildlife(inGroup: group)
+                } label: {
+                    Label("Identify Wildlife", systemImage: "bird")
+                }
+
+                if group.count > 1 {
+                    Divider()
+
+                    if group.kind == .panorama {
+                        Button {
+                            state.flagGroupMisclassification(
+                                group,
+                                correctedKind: .burst,
+                                note: "Flagged Not a Panorama from Gallery context menu"
+                            )
+                        } label: {
+                            Label("Not a Panorama → Convert to Burst", systemImage: "arrow.uturn.backward.circle")
+                        }
+                    }
+
+                    Menu("Flag Group Type") {
+                        Button {
+                            state.flagGroupMisclassification(
+                                group,
+                                correctedKind: .burst,
+                                note: "Flagged group type as Burst from Gallery context menu"
+                            )
+                        } label: {
+                            Label("Set as Burst", systemImage: GroupKind.burst.systemImage)
+                        }
+                        .disabled(group.kind == .burst)
+
+                        Button {
+                            state.flagGroupMisclassification(
+                                group,
+                                correctedKind: .focusBracket,
+                                note: "Flagged group type as Focus Stack from Gallery context menu"
+                            )
+                        } label: {
+                            Label("Set as Focus Stack", systemImage: GroupKind.focusBracket.systemImage)
+                        }
+                        .disabled(group.kind == .focusBracket)
+
+                        Button {
+                            state.flagGroupMisclassification(
+                                group,
+                                correctedKind: .panorama,
+                                note: "Flagged group type as Panorama from Gallery context menu"
+                            )
+                        } label: {
+                            Label("Set as Panorama", systemImage: GroupKind.panorama.systemImage)
+                        }
+                        .disabled(group.kind == .panorama)
+                    }
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    Task {
+                        _ = await state.deleteAssets(
+                            ids: group.assetIDs,
+                            confirmLocalTrash: state.confirmLocalTrashWithDialog
+                        )
+                    }
+                } label: {
+                    Label(
+                        group.count > 1 ? "Delete Group (\(group.count) Photos)…" : "Delete…",
+                        systemImage: "trash"
+                    )
+                }
             }
         }
         .onAppear {
@@ -660,7 +763,7 @@ private struct GroupGalleryTile: View {
                 isAllRejected: isAllRejected
             )
         )
-        .accessibilityHint("Click to select, double-click or press Return to open in Loupe")
+        .accessibilityHint("Click to select, Command-click or Shift-click to multi-select, double-click or press Return to open in Loupe")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
         .accessibilityAction(named: "Open in Loupe") {
             state.selectGroup(group)
@@ -699,6 +802,7 @@ private struct GroupGalleryTile: View {
         size: CGSize,
         thumbnail: CGImage?,
         isSelected: Bool,
+        isMultiSelected: Bool,
         isMultiFrame: Bool,
         isHovered: Bool,
         hasPickedKeeper: Bool,
@@ -737,6 +841,22 @@ private struct GroupGalleryTile: View {
                     Spacer(minLength: 0)
                 }
                 .padding(8)
+            }
+
+            // Top-right selection badge ONLY during multi-selection (> 1 tiles selected).
+            if isMultiSelected {
+                VStack {
+                    HStack {
+                        Spacer(minLength: 0)
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Color.accentColor)
+                            .background(Circle().fill(Color.black.opacity(0.76)).padding(1.5))
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(8)
+                .allowsHitTesting(false)
             }
 
             // Bottom indicators: subtle pink heart on bottom-left when favorited; quiet green keeper dot on bottom-right.
@@ -782,15 +902,64 @@ private struct GroupGalleryTile: View {
         .shadow(color: .black.opacity(isSelected ? 0.40 : 0.22), radius: isSelected ? 8 : 4, y: 2)
     }
 
+    /// Compact translucent top-left badge for multi-frame groups (`Burst`, `Focus Stack`, `Panorama`)
+    /// that upgrades in place to a `10×10 pt` circular progress ring or queued clock indicator while a
+    /// background merge job is active or queued for this group.
+    ///
+    /// Aligned with Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    /// to convey live background progress without adding badge confetti to idle tiles.
     private var multiFrameCapsule: some View {
-        HStack(spacing: 4) {
-            Image(systemName: group.kind.systemImage)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(hasMergedMaster ? Color.accentColor : Color.primary)
+        let mergeJob = ContextualWorkflowController.shared(for: state).activeOrQueuedJob(forGroupID: group.id)
+        let isHighlighted = hasMergedMaster || mergeJob != nil
 
-            Text("\(group.count)")
-                .font(.caption2.monospacedDigit().weight(.semibold))
-                .foregroundStyle(.primary)
+        return HStack(spacing: 4) {
+            if let mergeJob {
+                switch mergeJob.state {
+                case let .running(_, progress):
+                    ZStack {
+                        Circle()
+                            .stroke(Color.primary.opacity(0.22), lineWidth: 1.8)
+                        Circle()
+                            .trim(from: 0, to: max(0.08, progress))
+                            .stroke(
+                                Color.accentColor,
+                                style: StrokeStyle(lineWidth: 1.8, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-90))
+                    }
+                    .frame(width: 10, height: 10)
+
+                    Text("\(group.count) · \(Int((progress * 100.0).rounded()))%")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                case .queued:
+                    Image(systemName: "clock.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+
+                    Text("\(group.count) · Queued")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                case .completed, .failed:
+                    Image(systemName: group.kind.systemImage)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(hasMergedMaster ? Color.accentColor : Color.primary)
+
+                    Text("\(group.count)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(.primary)
+                }
+            } else {
+                Image(systemName: group.kind.systemImage)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(hasMergedMaster ? Color.accentColor : Color.primary)
+
+                Text("\(group.count)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.primary)
+            }
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3.5)
@@ -798,7 +967,7 @@ private struct GroupGalleryTile: View {
             Capsule()
                 .fill(.ultraThinMaterial)
                 .overlay {
-                    if hasMergedMaster {
+                    if isHighlighted {
                         Capsule()
                             .fill(Color.accentColor.opacity(0.24))
                     }
@@ -807,7 +976,7 @@ private struct GroupGalleryTile: View {
         .overlay(
             Capsule()
                 .strokeBorder(
-                    hasMergedMaster ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.14),
+                    isHighlighted ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.14),
                     lineWidth: 0.75
                 )
         )
@@ -908,7 +1077,16 @@ private struct GroupGalleryTile: View {
         } else {
             parts.append("Unflagged")
         }
-        if hasMergedMaster {
+        if let mergeJob = ContextualWorkflowController.shared(for: state).activeOrQueuedJob(forGroupID: group.id) {
+            switch mergeJob.state {
+            case let .running(_, progress):
+                parts.append("Merging \(Int((progress * 100.0).rounded())) percent")
+            case .queued:
+                parts.append("Merge queued")
+            case .completed, .failed:
+                break
+            }
+        } else if hasMergedMaster {
             parts.append("Merged master ready")
         }
         if let date = group.startDate {

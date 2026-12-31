@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import KestrelCompute
 import KestrelCore
 import KestrelML
 import KestrelPhotos
@@ -347,26 +348,81 @@ enum KestrelUIExperienceChecks {
 
     // MARK: - Check 3: Contextual Merge Workflows + Burst Species Apply & Undo/Redo
 
-    /// Exercises Focus Stack fusion, Panorama stitching, and Inspector burst-wide species propagation
-    /// with full `UndoManager` undo/redo and `SidecarCatalog` SQLite persistence using `MockKestrelServices`.
+    /// Exercises sequential background Focus Stack fusion & Panorama stitching (toolbar activity ring,
+    /// queued Gallery badge, off-focus completion `"View"` jump banner), two-finger trackpad panning on
+    /// zoomed merged masters, and Inspector burst-wide species propagation with full `UndoManager`
+    /// undo/redo and `SidecarCatalog` SQLite persistence.
     ///
     /// Returns:
-    ///   Concise diagnostic summary of the merge workflows and undoable burst species round-trip.
+    ///   Concise diagnostic summary of the background merge queue, trackpad pan, and undoable burst species round-trip.
     ///
     /// Throws:
-    ///   `KestrelVerifyRunner.CheckFailure` if focus-stack/panorama results fail to populate, or if
-    ///   burst species propagation, undo, or redo diverges between memory and `SidecarCatalog`.
+    ///   `KestrelVerifyRunner.CheckFailure` if sequential background merge queueing, completion banner jump,
+    ///   merged-master two-finger trackpad pan, or burst species undo/redo diverges from expectations.
     ///
     /// Note:
-    ///   Verifies forgiving, reversible batch metadata actions with `UndoManager` in accordance with
-    ///   Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    ///   Verifies non-blocking background activity, smooth trackpad canvas navigation, and forgiving,
+    ///   reversible batch metadata actions with `UndoManager` in accordance with Apple's Human Interface
+    ///   Guidelines (https://developer.apple.com/design/human-interface-guidelines).
     static func testContextualMergesAndBurstSpeciesUndoRedo() async throws -> String {
+        struct PacedFocusStacker: FocusStackService {
+            let stageDelayMilliseconds: Int
+
+            func mergeFocusStack(
+                _ request: FocusStackRequest,
+                onProgress: @Sendable (FocusStackStage, Double) -> Void
+            ) async throws -> FocusStackResult {
+                onProgress(.decoding, 0.25)
+                try await Task.sleep(for: .milliseconds(stageDelayMilliseconds))
+                onProgress(.aligning, 0.60)
+                try await Task.sleep(for: .milliseconds(stageDelayMilliseconds))
+                onProgress(.fusing, 0.90)
+                try await Task.sleep(for: .milliseconds(stageDelayMilliseconds))
+                onProgress(.fusing, 1.0)
+                let img = MockKestrelServices.makePlaceholderImage(width: 640, height: 480, gray: 160)
+                return FocusStackResult(
+                    groupID: request.groupID,
+                    fusedImage: img,
+                    coverageMapImage: img,
+                    referencePreviewImage: img,
+                    fusedSliceCount: max(1, request.assets.count - request.excludedAssetIDs.count),
+                    elapsedSeconds: Double(stageDelayMilliseconds * 3) / 1000.0
+                )
+            }
+        }
+
+        struct PacedPanoramaStitcher: PanoramaService {
+            let stageDelayMilliseconds: Int
+
+            func stitchPanorama(
+                _ request: PanoramaRequest,
+                onProgress: @Sendable (String, Double) -> Void
+            ) async throws -> PanoramaResult {
+                onProgress("Aligning Frames", 0.40)
+                try await Task.sleep(for: .milliseconds(stageDelayMilliseconds))
+                onProgress("Blending", 0.85)
+                try await Task.sleep(for: .milliseconds(stageDelayMilliseconds))
+                onProgress("Blending", 1.0)
+                let img = MockKestrelServices.makePlaceholderImage(width: 960, height: 320, gray: 150)
+                return PanoramaResult(
+                    groupID: request.groupID,
+                    stitchedImage: img,
+                    resolvedProjection: request.projection == .auto ? .cylindrical : request.projection,
+                    pixelWidth: 960,
+                    pixelHeight: 320,
+                    elapsedSeconds: Double(stageDelayMilliseconds * 2) / 1000.0
+                )
+            }
+        }
+
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("kestrel-ui-check3-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let catalogURL = tempDir.appendingPathComponent("catalog.sqlite")
 
         var services = MockKestrelServices.make()
+        services.focusStacker = PacedFocusStacker(stageDelayMilliseconds: 35)
+        services.panoramaStitcher = PacedPanoramaStitcher(stageDelayMilliseconds: 25)
         services.catalogProvider = {
             try SidecarCatalog(databaseURL: catalogURL)
         }
@@ -407,36 +463,106 @@ enum KestrelUIExperienceChecks {
 
         let workflow = ContextualWorkflowController.shared(for: harness.state)
 
-        // 1. Select .focusBracket group, exclude 0 slices -> merge via hosted HUD button (or controller) & verify overlay.
+        // 1. Background Merge Activity Ring, Sequential Queue & Off-Focus Completion Jump:
+        //    Start Focus Stack merge in Loupe, immediately exit to Gallery, and enqueue Panorama
+        //    while Focus Stack is still running.
         harness.state.selectGroup(focusGroup)
-        await harness.pumpLayout(milliseconds: 40)
-        if !harness.pressAccessibilityButton(matching: "Merge Stack") {
+        await harness.pumpLayout(milliseconds: 30)
+        if !harness.pressAccessibilityButton(matching: "Merge Stack") || workflow.activeJob == nil {
             workflow.startFocusStackMerge(group: focusGroup, state: harness.state)
         }
-        try await harness.waitUntil(timeoutSeconds: 2.0, stage: "focus stack merge") {
-            harness.state.focusStackResults["grp-focus"] != nil && !workflow.isMergingFocusStack
+
+        harness.state.workspaceMode = .gallery
+        workflow.panoramaProjection = .planar
+        workflow.startPanoramaStitch(group: panoGroup, state: harness.state)
+
+        try KestrelVerifyRunner.expect(
+            workflow.activeJob != nil
+                && workflow.activeJob?.groupID == "grp-focus"
+                && workflow.queuedJobCount == 1
+                && workflow.hasVisibleToolbarPill,
+            "Expected active Focus Stack + 1 queued Panorama with visible toolbar pill while in Gallery (active=\(String(describing: workflow.activeJob?.groupID)), queued=\(workflow.queuedJobCount), pill=\(workflow.hasVisibleToolbarPill))"
+        )
+        await harness.pumpLayout(milliseconds: 15)
+
+        // Wait for both sequential jobs to finish in the background while still browsing Gallery.
+        try await harness.waitUntil(timeoutSeconds: 3.0, stage: "sequential background merges") {
+            harness.state.focusStackResults["grp-focus"] != nil
+                && harness.state.panoramaResults["grp-pano"] != nil
+                && !workflow.hasActiveOrQueuedJobs
         }
+
         let focusRes = try unwrap(harness.state.focusStackResults["grp-focus"], "Missing FocusStackResult for grp-focus")
         try KestrelVerifyRunner.expect(
-            focusRes.fusedSliceCount == 3 && workflow.isShowingMergedOverlay(for: "grp-focus", state: harness.state),
-            "Expected 3-slice focus stack master visible on canvas"
+            focusRes.fusedSliceCount == 3,
+            "Expected 3-slice focus stack master after background queue drain"
         )
-
-        // 2. Select .panorama group, configure planar projection -> stitch & verify stitched master.
-        harness.state.selectGroup(panoGroup)
-        await harness.pumpLayout(milliseconds: 40)
-        workflow.panoramaProjection = .planar
-        if !harness.pressAccessibilityButton(matching: "Stitch") {
-            workflow.startPanoramaStitch(group: panoGroup, state: harness.state)
-        }
-        try await harness.waitUntil(timeoutSeconds: 2.0, stage: "panorama stitch") {
-            harness.state.panoramaResults["grp-pano"] != nil && !workflow.isStitchingPanorama
-        }
         let panoRes = try unwrap(harness.state.panoramaResults["grp-pano"], "Missing PanoramaResult for grp-pano")
         try KestrelVerifyRunner.expect(
             panoRes.resolvedProjection == .planar && panoRes.pixelWidth == 960,
             "Unexpected stitched panorama result: \(panoRes.resolvedProjection) \(panoRes.pixelWidth)x\(panoRes.pixelHeight)"
         )
+        try KestrelVerifyRunner.expect(
+            harness.state.workspaceMode == .gallery,
+            "Expected workspaceMode to stay in .gallery while background merges completed"
+        )
+
+        let banner = try unwrap(
+            harness.state.completedMergeBanner,
+            "Expected completedMergeBanner to appear after background merges finished while in Gallery"
+        )
+        await harness.pumpLayout(milliseconds: 25)
+
+        // Clicking 'View' (jumpToMergedGroup) switches straight back to .loupe on the merged group and clears the banner.
+        harness.state.jumpToMergedGroup(groupID: banner.groupID, primaryAssetID: banner.primaryAssetID)
+        await harness.pumpLayout(milliseconds: 40)
+        try KestrelVerifyRunner.expect(
+            harness.state.workspaceMode == .loupe
+                && harness.state.selectedGroupID == banner.groupID
+                && harness.state.completedMergeBanner == nil
+                && workflow.isShowingMergedOverlay(for: banner.groupID, state: harness.state),
+            "jumpToMergedGroup failed to open merged group in Loupe and clear banner (mode=\(harness.state.workspaceMode), group=\(String(describing: harness.state.selectedGroupID)), banner=\(String(describing: harness.state.completedMergeBanner)))"
+        )
+
+        // 2. Two-Finger Trackpad Pan Gesture on Merged Master Canvas:
+        //    Zoom to 2.4x on the mounted merged master in Loupe and dispatch a real pixel scrollWheel CGEvent.
+        harness.state.zoomScale = 2.4
+        harness.state.panOffset = .zero
+        await harness.pumpLayout(milliseconds: 40)
+
+        guard let cgScroll = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: -18,
+            wheel2: -24,
+            wheel3: 0
+        ), let nsScroll = NSEvent(cgEvent: cgScroll) else {
+            throw KestrelVerifyRunner.CheckFailure(
+                description: "Failed to construct pixel scrollWheel NSEvent for trackpad pan test"
+            )
+        }
+
+        let canvasLocalPoint = NSPoint(
+            x: harness.hostingView.bounds.width * 0.62,
+            y: harness.hostingView.bounds.height * 0.56
+        )
+        let canvasHitPoint = harness.hostingView.superview != nil
+            ? harness.hostingView.convert(canvasLocalPoint, to: harness.hostingView.superview)
+            : canvasLocalPoint
+        let hitView = try unwrap(
+            harness.hostingView.hitTest(canvasHitPoint),
+            "hitTest(\(canvasHitPoint)) returned nil over mounted Loupe merged master canvas"
+        )
+        hitView.scrollWheel(with: nsScroll)
+        await harness.pumpLayout(milliseconds: 25)
+
+        try KestrelVerifyRunner.expect(
+            harness.state.panOffset != .zero,
+            "Two-finger trackpad scrollWheel on zoomed (2.4x) merged master canvas failed to pan (panOffset=\(harness.state.panOffset), hitView=\(type(of: hitView)))"
+        )
+        let pannedOffset = harness.state.panOffset
+        harness.state.resetViewportTransform()
 
         // 3. Select .burst group, open Inspector, and apply offline Wildlife Species ID across the entire burst!
         harness.state.selectGroup(burstGroup)
@@ -528,7 +654,81 @@ enum KestrelUIExperienceChecks {
             "Expected UndoManager.redo() to restore .picked on br-1"
         )
 
-        return "FocusStack(3 slices) + Pano(960x320) + Burst Species Undo/Redo + SQLite verified"
+        // 6. High-Slice (36-Slice) Dark-Subject-on-Bright-Sand Focus Stack Contrast & Color Preservation:
+        //    Synthesize an in-memory 36-slice stack (160x160 px via custom sliceLoader, zero disk I/O)
+        //    where only slices 16, 17, 18 render a sharp dark olive-green textured plant over bright
+        //    desert sand while the other 33 slices simulate heavy pale out-of-focus sand bokeh bleeding
+        //    across the center. Verify the fused master stays dark, green-dominant, and retains >= 70%
+        //    of the sharp anchor's local luminance contrast.
+        let p3Space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let sharpPlantSlice = Self.makeDarkPlantFocusSliceImage(width: 160, height: 160, isSharp: true, colorSpace: p3Space)
+        let bokehPlantSlice = Self.makeDarkPlantFocusSliceImage(width: 160, height: 160, isSharp: false, colorSpace: p3Space)
+        let sharpSliceIDs: Set<String> = ["fs36-16", "fs36-17", "fs36-18"]
+        let deepStackAssets: [PhotoAsset] = (0..<36).map { idx in
+            let id = "fs36-\(idx)"
+            return PhotoAsset(
+                id: id,
+                filename: String(format: "MACRO_PLANT_%03d.ARW", idx + 1),
+                origin: .photoLibrary(localIdentifier: id),
+                metadata: EXIFMetadata(
+                    captureDate: t0.addingTimeInterval(Double(idx) * 0.25),
+                    cameraModel: "ILCE-7RM5",
+                    focalLengthMM: 90,
+                    pixelWidth: 160,
+                    pixelHeight: 160,
+                    isRAW: true
+                )
+            )
+        }
+        let deepStacker = MetalFocusStackService(sliceLoader: { asset, _ in
+            sharpSliceIDs.contains(asset.id) ? sharpPlantSlice : bokehPlantSlice
+        })
+        let deepStackRequest = FocusStackRequest(
+            groupID: "grp-fs36-dark-plant",
+            assets: deepStackAssets,
+            excludedAssetIDs: [],
+            referenceAssetID: "fs36-17"
+        )
+        let deepStackResult = try await deepStacker.mergeFocusStack(deepStackRequest) { _, _ in }
+        try KestrelVerifyRunner.expect(
+            deepStackResult.fusedSliceCount == 36,
+            "Expected 36-slice dark-plant focus stack to fuse all 36 slices, got \(deepStackResult.fusedSliceCount)"
+        )
+
+        let anchorStats = Self.sampleCenterPatchStats(image: sharpPlantSlice, colorSpace: p3Space)
+        let fusedStats = Self.sampleCenterPatchStats(image: deepStackResult.fusedImage, colorSpace: p3Space)
+        let contrastRatio = anchorStats.lumaStdDev > 1e-6 ? (fusedStats.lumaStdDev / anchorStats.lumaStdDev) : 0.0
+
+        try KestrelVerifyRunner.expect(
+            fusedStats.meanLuma < 0.34,
+            String(
+                format: "36-slice dark-plant focus stack washed out center luminance (meanLuma=%.3f >= 0.34, RGB=%.3f/%.3f/%.3f)",
+                fusedStats.meanLuma, fusedStats.meanR, fusedStats.meanG, fusedStats.meanB
+            )
+        )
+        try KestrelVerifyRunner.expect(
+            fusedStats.meanG > fusedStats.meanR + 0.05 && fusedStats.meanG > fusedStats.meanB + 0.05,
+            String(
+                format: "36-slice dark-plant focus stack lost olive-green hue dominance (R=%.3f, G=%.3f, B=%.3f)",
+                fusedStats.meanR, fusedStats.meanG, fusedStats.meanB
+            )
+        )
+        try KestrelVerifyRunner.expect(
+            contrastRatio >= 0.70,
+            String(
+                format: "36-slice dark-plant focus stack lost local contrast (fusedStd=%.4f vs anchorStd=%.4f, ratio=%.1f%% < 70%%)",
+                fusedStats.lumaStdDev, anchorStats.lumaStdDev, contrastRatio * 100.0
+            )
+        )
+
+        return String(
+            format: "BgQueue(FocusStack 3 slices + Pano 960x320) + CompletionJump + TrackpadPan(%.2f, %.2f) + Burst Species Undo/Redo + 36-slice stack(luma=%.2f, G-R=+%.2f, contrast=%.0f%%) verified",
+            pannedOffset.x,
+            pannedOffset.y,
+            fusedStats.meanLuma,
+            fusedStats.meanG - fusedStats.meanR,
+            contrastRatio * 100.0
+        )
     }
 
     // MARK: - Check 4: Insights Drill-Down -> Filtered Gallery -> Clear + Keyboard Guards
@@ -2219,6 +2419,268 @@ enum KestrelUIExperienceChecks {
                 && !FileManager.default.fileExists(atPath: disposableFileURL.path)
         }
 
+        // --- F2. 1-Click Burst Cull ("Keep Only This") ---
+        // Create a 3-frame burst backed by temp files, select a favorite winner while Compare Mode is active,
+        // and verify `keepOnlyAssetInGroup` marks the winner Picked, trashes the other 2 frames, keeps the
+        // winner selected, and exits Compare Mode cleanly.
+        let burstCullNames = [
+            "KESTREL_C20_KEEP_\(trashTag)_0.JPG",
+            "KESTREL_C20_KEEP_\(trashTag)_1.JPG",
+            "KESTREL_C20_KEEP_\(trashTag)_2.JPG"
+        ]
+        let burstCullURLs = burstCullNames.map { tempDir.appendingPathComponent($0) }
+        defer {
+            var candidateTrashes: [URL] = [
+                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+            ]
+            candidateTrashes.append(contentsOf: FileManager.default.urls(for: .trashDirectory, in: .userDomainMask))
+            if let envHome = ProcessInfo.processInfo.environment["HOME"] {
+                candidateTrashes.append(
+                    URL(fileURLWithPath: envHome, isDirectory: true).appendingPathComponent(".Trash", isDirectory: true)
+                )
+            }
+            for trashDir in candidateTrashes {
+                for name in burstCullNames {
+                    try? FileManager.default.removeItem(at: trashDir.appendingPathComponent(name))
+                }
+            }
+        }
+        for url in burstCullURLs {
+            try Data("jpeg-placeholder".utf8).write(to: url)
+        }
+
+        let burstCullIDs = ["c20-keep-0", "c20-keep-1", "c20-keep-2"]
+        let burstCullAssets = zip(burstCullIDs, zip(burstCullNames, burstCullURLs)).enumerated().map { idx, entry in
+            PhotoAsset(
+                id: entry.0,
+                filename: entry.1.0,
+                origin: .localFile(entry.1.1),
+                metadata: EXIFMetadata(
+                    captureDate: t0.addingTimeInterval(920 + Double(idx) * 0.15),
+                    cameraMake: "SONY",
+                    cameraModel: "ILCE-1",
+                    focalLengthMM: 600,
+                    isRAW: false
+                ),
+                wildlifeScanCompleted: true
+            )
+        }
+        let burstCullGroup = PhotoGroup(
+            id: "g20-burst-cull",
+            kind: .burst,
+            assetIDs: burstCullIDs,
+            recommendedAssetID: "c20-keep-1"
+        )
+        harness.state.assets.append(contentsOf: burstCullAssets)
+        harness.state.groups.append(burstCullGroup)
+        harness.state.workspaceMode = .loupe
+        harness.state.selectGroup(burstCullGroup)
+        let winnerID = "c20-keep-1"
+        harness.state.selectAsset(id: winnerID)
+        harness.state.isCompareModeActive = true
+        await harness.pumpLayout(milliseconds: 25)
+
+        let culledCount = await harness.state.keepOnlyAssetInGroup(
+            winnerAssetID: winnerID,
+            inGroupID: burstCullGroup.id,
+            confirmLocalTrash: false
+        )
+        await harness.pumpLayout(milliseconds: 25)
+
+        try KestrelVerifyRunner.expect(
+            culledCount == burstCullGroup.count - 1,
+            "keepOnlyAssetInGroup expected to cull \(burstCullGroup.count - 1) frames, culled \(culledCount)"
+        )
+        let remainingBurstIDs = burstCullIDs.filter { harness.state.asset(forID: $0) != nil }
+        try KestrelVerifyRunner.expect(
+            remainingBurstIDs == [winnerID]
+                && FileManager.default.fileExists(atPath: burstCullURLs[1].path)
+                && !FileManager.default.fileExists(atPath: burstCullURLs[0].path)
+                && !FileManager.default.fileExists(atPath: burstCullURLs[2].path),
+            "Expected only winner \(winnerID) to remain in state.assets and on disk (remaining=\(remainingBurstIDs))"
+        )
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: winnerID)?.pickState == .picked,
+            "Expected winner \(winnerID) pickState == .picked after Keep Only This, got \(String(describing: harness.state.asset(forID: winnerID)?.pickState))"
+        )
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedAssetID == winnerID,
+            "Expected selectedAssetID == \(winnerID) after Keep Only This, got \(String(describing: harness.state.selectedAssetID))"
+        )
+        try KestrelVerifyRunner.expect(
+            harness.state.isCompareModeActive == false,
+            "Expected Keep Only This to exit 2-Up Compare Mode cleanly"
+        )
+
+        // --- F3. Multi-Selection Batch Delete (`⌘-Click` + `⇧-Click` -> `Delete`) in Filmstrip & Gallery ---
+        // 1. Loupe Filmstrip 4-frame burst: plain-select f1, ⇧-Click f2, ⌘-Click f4 -> Delete trashes f1, f2, f4 and keeps only f3!
+        let multiFSNames = (1...4).map { "KESTREL_C20_MFS_\(trashTag)_\($0).JPG" }
+        let multiFSURLs = multiFSNames.map { tempDir.appendingPathComponent($0) }
+        let multiGalNames = (1...4).map { "KESTREL_C20_MGAL_\(trashTag)_\($0).JPG" }
+        let multiGalURLs = multiGalNames.map { tempDir.appendingPathComponent($0) }
+        defer {
+            var candidateTrashes: [URL] = [
+                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
+            ]
+            candidateTrashes.append(contentsOf: FileManager.default.urls(for: .trashDirectory, in: .userDomainMask))
+            if let envHome = ProcessInfo.processInfo.environment["HOME"] {
+                candidateTrashes.append(
+                    URL(fileURLWithPath: envHome, isDirectory: true).appendingPathComponent(".Trash", isDirectory: true)
+                )
+            }
+            for trashDir in candidateTrashes {
+                for name in multiFSNames + multiGalNames {
+                    try? FileManager.default.removeItem(at: trashDir.appendingPathComponent(name))
+                }
+            }
+        }
+        for url in multiFSURLs + multiGalURLs {
+            try Data("jpeg-placeholder".utf8).write(to: url)
+        }
+
+        let multiFSAssets: [PhotoAsset] = (0..<4).map { idx in
+            PhotoAsset(
+                id: "c20-mfs-\(idx + 1)",
+                filename: multiFSNames[idx],
+                origin: .localFile(multiFSURLs[idx]),
+                metadata: EXIFMetadata(
+                    captureDate: t0.addingTimeInterval(930 + Double(idx) * 0.12),
+                    cameraMake: "SONY",
+                    cameraModel: "ILCE-1",
+                    focalLengthMM: 600,
+                    isRAW: false
+                ),
+                wildlifeScanCompleted: true
+            )
+        }
+        let multiFSGroup = PhotoGroup(
+            id: "g20-multi-fs",
+            kind: .burst,
+            assetIDs: multiFSAssets.map(\.id),
+            recommendedAssetID: multiFSAssets[0].id
+        )
+        harness.state.assets.append(contentsOf: multiFSAssets)
+        harness.state.groups.append(multiFSGroup)
+        _ = harness.window.makeFirstResponder(harness.hostingView)
+        harness.state.isSearchFieldFocused = false
+        harness.state.confirmLocalTrashWithDialog = false
+        harness.state.workspaceMode = .loupe
+        harness.state.selectGroup(multiFSGroup)
+        harness.state.handleFilmstripAssetClick(multiFSAssets[0], modifiers: [])
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedFilmstripPhotoCount == 1
+                && harness.state.isAssetSelected(multiFSAssets[0].id),
+            "Expected plain-select on f1 to yield selectedFilmstripPhotoCount == 1, got \(harness.state.selectedFilmstripPhotoCount)"
+        )
+
+        harness.state.handleFilmstripAssetClick(multiFSAssets[1], modifiers: [.shift])
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedFilmstripPhotoCount == 2
+                && harness.state.isAssetSelected(multiFSAssets[0].id)
+                && harness.state.isAssetSelected(multiFSAssets[1].id)
+                && !harness.state.isAssetSelected(multiFSAssets[2].id)
+                && !harness.state.isAssetSelected(multiFSAssets[3].id),
+            "Expected ⇧-Click f2 to select [f1, f2], got \(harness.state.effectiveSelectedAssetIDs)"
+        )
+
+        harness.state.handleFilmstripAssetClick(multiFSAssets[3], modifiers: [.command])
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedFilmstripPhotoCount == 3
+                && Set(harness.state.effectiveSelectedAssetIDs) == Set([multiFSAssets[0].id, multiFSAssets[1].id, multiFSAssets[3].id])
+                && !harness.state.isAssetSelected(multiFSAssets[2].id),
+            "Expected ⌘-Click f4 to select [f1, f2, f4] (excluding f3), got \(harness.state.effectiveSelectedAssetIDs)"
+        )
+
+        await harness.pumpLayout(milliseconds: 30)
+        await harness.sendKey(characters: "\u{7F}", keyCode: 51, modifiers: [])
+        try await harness.waitUntil(timeoutSeconds: 2.0, stage: "Loupe Filmstrip multi-select Delete") {
+            harness.state.asset(forID: multiFSAssets[0].id) == nil
+                && harness.state.asset(forID: multiFSAssets[1].id) == nil
+                && harness.state.asset(forID: multiFSAssets[3].id) == nil
+                && !FileManager.default.fileExists(atPath: multiFSURLs[0].path)
+                && !FileManager.default.fileExists(atPath: multiFSURLs[1].path)
+                && !FileManager.default.fileExists(atPath: multiFSURLs[3].path)
+        }
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: multiFSAssets[2].id) != nil
+                && FileManager.default.fileExists(atPath: multiFSURLs[2].path),
+            "Expected ONLY f3 to survive Filmstrip multi-select batch Delete!"
+        )
+
+        // 2. Gallery Grid 4 groups: plain-click g1, ⇧-Click g3 (3 selected), ⌘-Click g2 off (2 selected: g1 & g3) -> Delete trashes g1 & g3 while g2 & g4 survive!
+        let multiGalAssets: [PhotoAsset] = (0..<4).map { idx in
+            PhotoAsset(
+                id: "c20-mgal-\(idx + 1)",
+                filename: multiGalNames[idx],
+                origin: .localFile(multiGalURLs[idx]),
+                metadata: EXIFMetadata(
+                    captureDate: t0.addingTimeInterval(940 + Double(idx) * 2.0),
+                    cameraMake: "SONY",
+                    cameraModel: "ILCE-1",
+                    focalLengthMM: 600,
+                    isRAW: false
+                ),
+                wildlifeScanCompleted: true
+            )
+        }
+        let multiGalGroups: [PhotoGroup] = multiGalAssets.enumerated().map { idx, asset in
+            PhotoGroup(id: "g20-mgal-\(idx + 1)", kind: .single, assetIDs: [asset.id])
+        }
+        harness.state.assets.append(contentsOf: multiGalAssets)
+        harness.state.groups.append(contentsOf: multiGalGroups)
+        harness.state.workspaceMode = .gallery
+        harness.state.isSearchFieldFocused = false
+        _ = harness.window.makeFirstResponder(harness.hostingView)
+        await harness.pumpLayout(milliseconds: 25)
+
+        harness.state.handleGalleryGroupClick(multiGalGroups[0], modifiers: [])
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedGalleryGroupCount == 1
+                && harness.state.isGroupSelected(multiGalGroups[0].id),
+            "Expected plain-click g1 in Gallery to yield selectedGalleryGroupCount == 1, got \(harness.state.selectedGalleryGroupCount)"
+        )
+
+        harness.state.handleGalleryGroupClick(multiGalGroups[2], modifiers: [.shift])
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedGalleryGroupCount == 3
+                && harness.state.isGroupSelected(multiGalGroups[0].id)
+                && harness.state.isGroupSelected(multiGalGroups[1].id)
+                && harness.state.isGroupSelected(multiGalGroups[2].id)
+                && !harness.state.isGroupSelected(multiGalGroups[3].id),
+            "Expected ⇧-Click g3 in Gallery to select [g1, g2, g3], got \(harness.state.effectiveSelectedGroupIDs)"
+        )
+
+        harness.state.handleGalleryGroupClick(multiGalGroups[1], modifiers: [.command])
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedGalleryGroupCount == 2
+                && harness.state.isGroupSelected(multiGalGroups[0].id)
+                && harness.state.isGroupSelected(multiGalGroups[2].id)
+                && !harness.state.isGroupSelected(multiGalGroups[1].id)
+                && !harness.state.isGroupSelected(multiGalGroups[3].id)
+                && Set(harness.state.selectedGalleryPhotoAssetIDs) == Set([multiGalAssets[0].id, multiGalAssets[2].id]),
+            "Expected ⌘-Click g2 toggle-off to leave [g1, g3] selected, got \(harness.state.effectiveSelectedGroupIDs)"
+        )
+
+        await harness.pumpLayout(milliseconds: 30)
+        await harness.sendKey(characters: "\u{7F}", keyCode: 51, modifiers: [])
+        try await harness.waitUntil(timeoutSeconds: 2.0, stage: "Gallery Grid multi-select Delete") {
+            harness.state.asset(forID: multiGalAssets[0].id) == nil
+                && harness.state.asset(forID: multiGalAssets[2].id) == nil
+                && harness.state.group(forID: multiGalGroups[0].id) == nil
+                && harness.state.group(forID: multiGalGroups[2].id) == nil
+                && !FileManager.default.fileExists(atPath: multiGalURLs[0].path)
+                && !FileManager.default.fileExists(atPath: multiGalURLs[2].path)
+        }
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: multiGalAssets[1].id) != nil
+                && harness.state.asset(forID: multiGalAssets[3].id) != nil
+                && harness.state.group(forID: multiGalGroups[1].id) != nil
+                && harness.state.group(forID: multiGalGroups[3].id) != nil
+                && FileManager.default.fileExists(atPath: multiGalURLs[1].path)
+                && FileManager.default.fileExists(atPath: multiGalURLs[3].path),
+            "Expected g2 and g4 to remain intact after Gallery multi-select batch Delete of g1 & g3!"
+        )
+
         // --- G. `I` Info Inspector -> Click Animal Species -> Loupe Animal Bounding Box & Label Overlay ---
         let wildlifeBoxAsset = PhotoAsset(
             id: "c20-kestrel-box",
@@ -2470,7 +2932,163 @@ enum KestrelUIExperienceChecks {
                 && opticsHarness.state.savedFeedbackCount >= 2
         }
 
-        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Loupe species box, whole-gallery EXIF Insights & SQLite feedback/overrides verified"
+        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights & SQLite feedback/overrides verified"
+    }
+
+    /// RGB & luminance summary computed over a centered image patch.
+    private struct PatchColorStats: Sendable {
+        let meanR: Double
+        let meanG: Double
+        let meanB: Double
+        let meanLuma: Double
+        let lumaStdDev: Double
+    }
+
+    /// Synthesizes an in-memory `160 × 160` Display P3 slice depicting either a sharp high-frequency
+    /// dark olive-green plant patch (`52..<108 × 52..<108`) against bright desert sand (`0.86, 0.82, 0.74`),
+    /// or an out-of-focus sand-bokeh slice (`0.68, 0.68, 0.58`) with zero high-frequency texture.
+    ///
+    /// Args:
+    ///   width: Output pixel width.
+    ///   height: Output pixel height.
+    ///   isSharp: `true` for the 3 in-focus slices; `false` for the 33 out-of-focus bokeh slices.
+    ///   colorSpace: Target `CGColorSpace` (Display P3).
+    ///
+    /// Returns:
+    ///   Synthesized `CGImage` ready for `MetalFocusStackService` `sliceLoader`.
+    private static func makeDarkPlantFocusSliceImage(
+        width: Int,
+        height: Int,
+        isSharp: Bool,
+        colorSpace: CGColorSpace
+    ) -> CGImage {
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+
+        func byte(_ v: Double) -> UInt8 {
+            UInt8(max(0, min(255, Int((v * 255.0).rounded()))))
+        }
+
+        let sandR = byte(0.86)
+        let sandG = byte(0.82)
+        let sandB = byte(0.74)
+
+        let darkLeafR = byte(0.10)
+        let darkLeafG = byte(0.19)
+        let darkLeafB = byte(0.08)
+
+        let lightLeafR = byte(0.20)
+        let lightLeafG = byte(0.31)
+        let lightLeafB = byte(0.15)
+
+        // 75% bright sand (0.86, 0.82, 0.74) + 25% blurred flat green (0.15, 0.25, 0.12) -> (0.68, 0.68, 0.58)
+        let bokehR = byte(0.68)
+        let bokehG = byte(0.68)
+        let bokehB = byte(0.58)
+
+        for y in 0..<height {
+            let inCenterY = (y >= 52 && y < 108)
+            for x in 0..<width {
+                let inCenter = inCenterY && (x >= 52 && x < 108)
+                let idx = (y * width + x) * 4
+                if !inCenter {
+                    pixels[idx] = sandR
+                    pixels[idx + 1] = sandG
+                    pixels[idx + 2] = sandB
+                } else if isSharp {
+                    let isLightLeaf = (((x / 2) + (y / 2)) % 2 == 0)
+                    pixels[idx] = isLightLeaf ? lightLeafR : darkLeafR
+                    pixels[idx + 1] = isLightLeaf ? lightLeafG : darkLeafG
+                    pixels[idx + 2] = isLightLeaf ? lightLeafB : darkLeafB
+                } else {
+                    pixels[idx] = bokehR
+                    pixels[idx + 1] = bokehG
+                    pixels[idx + 2] = bokehB
+                }
+                pixels[idx + 3] = 255
+            }
+        }
+
+        let ctx = CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        return ctx.makeImage()!
+    }
+
+    /// Samples normalized RGB means, mean Rec. 709 luminance, and local luminance standard deviation
+    /// across the centered `24 × 24` pixel patch (`68..<92 × 68..<92`) of `image`.
+    ///
+    /// Args:
+    ///   image: Source `CGImage` (`160 × 160` sharp anchor or fused focus stack master).
+    ///   colorSpace: `CGColorSpace` used for normalized raster readback.
+    ///
+    /// Returns:
+    ///   `PatchColorStats` summarizing brightness, green hue dominance, and local contrast.
+    private static func sampleCenterPatchStats(
+        image: CGImage,
+        colorSpace: CGColorSpace
+    ) -> PatchColorStats {
+        let width = image.width
+        let height = image.height
+        var rgba = [UInt8](repeating: 0, count: width * height * 4)
+        let ctx = CGContext(
+            data: &rgba,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        )!
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        let patchSize = 24
+        let startX = max(0, (width - patchSize) / 2)
+        let startY = max(0, (height - patchSize) / 2)
+        let endX = min(width, startX + patchSize)
+        let endY = min(height, startY + patchSize)
+
+        var sumR = 0.0
+        var sumG = 0.0
+        var sumB = 0.0
+        var lumas: [Double] = []
+        lumas.reserveCapacity((endX - startX) * (endY - startY))
+
+        for y in startY..<endY {
+            for x in startX..<endX {
+                let idx = (y * width + x) * 4
+                let r = Double(rgba[idx]) / 255.0
+                let g = Double(rgba[idx + 1]) / 255.0
+                let b = Double(rgba[idx + 2]) / 255.0
+                sumR += r
+                sumG += g
+                sumB += b
+                lumas.append(0.2126 * r + 0.7152 * g + 0.0722 * b)
+            }
+        }
+
+        let count = Double(max(1, lumas.count))
+        let meanR = sumR / count
+        let meanG = sumG / count
+        let meanB = sumB / count
+        let meanLuma = lumas.reduce(0.0, +) / count
+        let variance = lumas.reduce(0.0) { acc, l in
+            let diff = l - meanLuma
+            return acc + diff * diff
+        } / count
+
+        return PatchColorStats(
+            meanR: meanR,
+            meanG: meanG,
+            meanB: meanB,
+            meanLuma: meanLuma,
+            lumaStdDev: sqrt(variance)
+        )
     }
 
     /// Synthesizes a deterministic non-periodic scene frame for Check #20D where either the entire frame is

@@ -24,15 +24,22 @@ public struct KestrelRootView: View {
             KestrelSidebarView(state: state)
                 .navigationSplitViewColumnWidth(min: 225, ideal: 255, max: 320)
         } detail: {
-            detailWorkspace
-                .transaction { tx in
-                    tx.disablesAnimations = true
-                    tx.animation = nil
+            ZStack(alignment: .bottom) {
+                detailWorkspace
+
+                if let banner = state.completedMergeBanner {
+                    completedMergeBannerCapsule(banner)
+                        .padding(.bottom, state.workspaceMode == .loupe ? 92 : 18)
                 }
-                .inspector(isPresented: $state.showInspector) {
-                    InspectorView(state: state)
-                        .inspectorColumnWidth(min: 255, ideal: 280, max: 350)
-                }
+            }
+            .transaction { tx in
+                tx.disablesAnimations = true
+                tx.animation = nil
+            }
+            .inspector(isPresented: $state.showInspector) {
+                InspectorView(state: state)
+                    .inspectorColumnWidth(min: 255, ideal: 280, max: 350)
+            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -68,6 +75,12 @@ public struct KestrelRootView: View {
             }
 
             if !state.assets.isEmpty {
+                if ContextualWorkflowController.shared(for: state).hasVisibleToolbarPill {
+                    ToolbarItem(id: "kestrel.backgroundMerges", placement: .primaryAction) {
+                        BackgroundMergeToolbarStatusView(state: state)
+                    }
+                }
+
                 ToolbarItem(id: "kestrel.wildlifeIdentify", placement: .primaryAction) {
                     WildlifeToolbarStatusView(state: state)
                 }
@@ -139,6 +152,63 @@ public struct KestrelRootView: View {
         }
     }
 
+    /// Floating completion jump capsule surfaced over `Gallery`, `Loupe`, and `Insights` when a
+    /// background Focus Stack or Panorama job finishes while the user is working elsewhere.
+    ///
+    /// Designed per Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    /// to remain non-modal, brief, and directly actionable without colliding with the Loupe filmstrip
+    /// or Gallery density HUD.
+    ///
+    /// Args:
+    ///   banner: Active `CompletedMergeBanner` payload identifying the finished group and summary.
+    ///
+    /// Returns:
+    ///   A floating `.ultraThinMaterial` capsule with one-click `View` navigation and dismiss action.
+    private func completedMergeBannerCapsule(_ banner: CompletedMergeBanner) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.green)
+
+            Text(banner.message)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Button("View") {
+                state.jumpToMergedGroup(
+                    groupID: banner.groupID,
+                    primaryAssetID: banner.primaryAssetID
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+            .help("Jump directly to the completed merge in Loupe")
+            .accessibilityLabel("View \(banner.message)")
+
+            Button {
+                state.dismissCompletedMergeBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss completion banner")
+            .accessibilityLabel("Dismiss completed merge banner")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Completed merge: \(banner.message)")
+    }
+
     private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
         guard let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) else {
             return false
@@ -197,6 +267,317 @@ private struct LoupeToolbarItemsView: View {
                 .labelStyle(.iconOnly)
                 .help("Toggle Fit / Actual Size 1:1 (Space or Z)")
             }
+        }
+    }
+}
+
+// MARK: - Top-Toolbar Background Merge Activity Ring, Queue & Popover
+
+/// Non-blocking top-toolbar activity pill surfacing active, queued, and recently finished
+/// Focus Stack and Panorama background merges with zero idle clutter.
+///
+/// Matches `WildlifeToolbarStatusView`'s native macOS Liquid Glass capsule geometry and popover
+/// disclosure pattern per Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines).
+private struct BackgroundMergeToolbarStatusView: View {
+    @Bindable var state: KestrelAppState
+
+    var body: some View {
+        let workflow = ContextualWorkflowController.shared(for: state)
+        let statusText = workflow.toolbarStatusText
+        let hasActiveOrQueued = workflow.hasActiveOrQueuedJobs
+        let hasFinished = !workflow.finishedJobs.isEmpty
+        let allFinishedFailed = hasFinished && workflow.finishedJobs.allSatisfy { job in
+            if case .failed = job.state {
+                return true
+            }
+            return false
+        }
+
+        // Match `WildlifeToolbarStatusView`'s single-root `HStack` without `.buttonStyle(.plain)`
+        // on the trailing dismiss/cancel control so macOS Liquid Glass renders both buttons cleanly
+        // inside one shared capsule without border overlap.
+        HStack(spacing: 6) {
+            Button {
+                state.showBackgroundMergesPopover.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    if let active = workflow.activeJob {
+                        activeProgressRing(fraction: active.progressFraction)
+                    } else if hasActiveOrQueued {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 16, height: 16)
+                    } else {
+                        Image(systemName: allFinishedFailed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(allFinishedFailed ? Color.orange : Color.green)
+                    }
+
+                    Text(statusText)
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 4)
+            }
+            .help("Click to inspect active, queued, and completed background merges")
+            .accessibilityLabel("Background merges: \(statusText)")
+
+            if hasActiveOrQueued {
+                Button {
+                    workflow.cancelAllActiveAndQueuedJobs(state: state)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .help("Cancel all active and queued background merges")
+                .accessibilityLabel("Cancel background merges")
+            } else if hasFinished {
+                Button {
+                    workflow.clearFinishedJobs()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .help("Dismiss completed merge status")
+                .accessibilityLabel("Dismiss completed merge status")
+            }
+        }
+        .popover(isPresented: $state.showBackgroundMergesPopover, arrowEdge: .bottom) {
+            backgroundMergesPopoverContent(workflow: workflow)
+        }
+    }
+
+    private func activeProgressRing(fraction: Double) -> some View {
+        ZStack {
+            Circle()
+                .stroke(Color.primary.opacity(0.18), lineWidth: 2.2)
+            Circle()
+                .trim(from: 0, to: max(0.05, fraction))
+                .stroke(
+                    Color.accentColor,
+                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
+                )
+                .rotationEffect(.degrees(-90))
+        }
+        .frame(width: 16, height: 16)
+    }
+
+    private func backgroundMergesPopoverContent(workflow: ContextualWorkflowController) -> some View {
+        let activeJob = workflow.activeJob
+        let queuedJobs = workflow.queuedJobs
+        let finishedJobs = workflow.finishedJobs
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Background Merges", systemImage: "square.stack.3d.up")
+                    .font(.headline)
+                Spacer()
+                if !finishedJobs.isEmpty {
+                    Button("Clear Done") {
+                        workflow.clearFinishedJobs()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if let active = activeJob {
+                activeJobCard(active, workflow: workflow)
+            }
+
+            if !queuedJobs.isEmpty {
+                if activeJob != nil {
+                    Divider()
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Queued (\(queuedJobs.count))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    ForEach(queuedJobs, id: \.id) { job in
+                        queuedJobRow(job, workflow: workflow)
+                    }
+                }
+            }
+
+            if !finishedJobs.isEmpty {
+                if activeJob != nil || !queuedJobs.isEmpty {
+                    Divider()
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Completed")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    ForEach(finishedJobs, id: \.id) { job in
+                        finishedJobRow(job)
+                    }
+                }
+            }
+
+            if activeJob == nil && queuedJobs.isEmpty && finishedJobs.isEmpty {
+                Text("No active or recent background merges.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(14)
+        .frame(width: 330)
+    }
+
+    private func activeJobCard(
+        _ job: BackgroundMergeJob,
+        workflow: ContextualWorkflowController
+    ) -> some View {
+        let thumbnail = job.primaryAssetID.flatMap { state.thumbnails[$0] }
+        let percent = Int((job.progressFraction * 100.0).rounded())
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Group {
+                    if let thumbnail {
+                        Image(decorative: thumbnail, scale: 1.0)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    } else {
+                        ZStack {
+                            Color.primary.opacity(0.08)
+                            Image(systemName: job.kind.systemImage)
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(job.title)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+
+                    HStack(spacing: 5) {
+                        Text("\(percent)%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if let eta = workflow.formattedActiveETA {
+                            Text("· \(eta)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            ProgressView(value: job.progressFraction)
+                .progressViewStyle(.linear)
+
+            HStack(spacing: 8) {
+                Text(job.stageSummary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 4)
+
+                Button("View") {
+                    state.jumpToMergedGroup(
+                        groupID: job.groupID,
+                        primaryAssetID: job.primaryAssetID
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+
+                Button("Cancel") {
+                    workflow.cancelJob(id: job.id, state: state)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+    }
+
+    private func queuedJobRow(
+        _ job: BackgroundMergeJob,
+        workflow: ContextualWorkflowController
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: job.kind.systemImage)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(width: 14)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(job.title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Text("Queued")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("View") {
+                state.jumpToMergedGroup(
+                    groupID: job.groupID,
+                    primaryAssetID: job.primaryAssetID
+                )
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+            Button {
+                workflow.cancelJob(id: job.id, state: state)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.borderless)
+            .help("Remove \(job.title) from queue")
+            .accessibilityLabel("Cancel queued \(job.title)")
+        }
+    }
+
+    private func finishedJobRow(_ job: BackgroundMergeJob) -> some View {
+        let isFailed: Bool = {
+            if case .failed = job.state { return true }
+            return false
+        }()
+
+        return HStack(spacing: 8) {
+            Image(systemName: isFailed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(isFailed ? Color.orange : Color.green)
+                .frame(width: 14)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(job.title)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+                Text(job.stageSummary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("View Result") {
+                state.jumpToMergedGroup(
+                    groupID: job.groupID,
+                    primaryAssetID: job.primaryAssetID
+                )
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
         }
     }
 }

@@ -1,18 +1,136 @@
 import AppKit
 import CoreGraphics
+import Foundation
 import KestrelCore
 import SwiftUI
 import simd
 
-/// Shared `@MainActor` observable controller coordinating `ContextualGroupWorkflowHUD`
-/// and `MergedMasterCanvasOverlay` without `@State` macros.
+/// Category of background image-fusion operation managed by `ContextualWorkflowController`.
 ///
-/// Tracks in-flight focus-stacking and panorama-stitching tasks (with live stage labels
-/// and cancellation), interactive split-wipe state, and manual group reclassify/split undo.
+/// Designed per Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+/// to surface calm, recognizable iconography and terminology across the Loupe HUD and toolbar queue.
+public enum MergeJobKind: String, Equatable, Sendable {
+    case focusStack = "Focus Stack"
+    case panorama = "Panorama"
+
+    /// SF Symbol name representing this merge operation kind.
+    public var systemImage: String {
+        switch self {
+        case .focusStack: return "camera.metering.multispot"
+        case .panorama: return "pano.fill"
+        }
+    }
+}
+
+/// Lifecycle state of an individual queued, active, completed, or failed background merge job.
+public enum MergeJobState: Equatable, Sendable {
+    case queued
+    case running(stage: String, progress: Double)
+    case completed(summary: String)
+    case failed(message: String)
+
+    /// Whether the job is currently executing or waiting in the sequential queue.
+    public var isActiveOrQueued: Bool {
+        switch self {
+        case .queued, .running: return true
+        case .completed, .failed: return false
+        }
+    }
+}
+
+/// Immutable-snapshot job descriptor tracked by `ContextualWorkflowController`'s sequential merge queue.
+///
+/// Captures group identity, slice/frame count, start time, and smoothed ETA so merges continue
+/// undisturbed while the user navigates Gallery, Insights, filters, or other Apple Photos albums.
+public struct BackgroundMergeJob: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let kind: MergeJobKind
+    public let groupID: String
+    public let primaryAssetID: String?
+    public let title: String
+    public let itemCount: Int
+    public let enqueuedAt: Date
+    public var startedAt: Date?
+    public var estimatedSecondsRemaining: Double?
+    public var state: MergeJobState
+
+    /// Creates a `BackgroundMergeJob` record.
+    ///
+    /// Args:
+    ///   id: Unique identifier for this job instance.
+    ///   kind: Operation kind (`.focusStack` or `.panorama`).
+    ///   groupID: Owning `PhotoGroup.id` at enqueue time.
+    ///   primaryAssetID: Optional primary `PhotoAsset.id` fallback if groups re-partition.
+    ///   title: User-facing title displayed in the background merges popover.
+    ///   itemCount: Number of included slices or panorama frames captured in the job snapshot.
+    ///   enqueuedAt: Timestamp when the job was added to the sequential queue.
+    ///   startedAt: Timestamp when sequential execution began, or `nil` while queued.
+    ///   estimatedSecondsRemaining: Rolling smoothed ETA in seconds, or `nil` before measurable.
+    ///   state: Current `MergeJobState`.
+    public init(
+        id: UUID = UUID(),
+        kind: MergeJobKind,
+        groupID: String,
+        primaryAssetID: String?,
+        title: String,
+        itemCount: Int,
+        enqueuedAt: Date = Date(),
+        startedAt: Date? = nil,
+        estimatedSecondsRemaining: Double? = nil,
+        state: MergeJobState
+    ) {
+        self.id = id
+        self.kind = kind
+        self.groupID = groupID
+        self.primaryAssetID = primaryAssetID
+        self.title = title
+        self.itemCount = itemCount
+        self.enqueuedAt = enqueuedAt
+        self.startedAt = startedAt
+        self.estimatedSecondsRemaining = estimatedSecondsRemaining
+        self.state = state
+    }
+
+    /// Normalized completion fraction clamped to `0.0 ... 1.0`.
+    public var progressFraction: Double {
+        switch state {
+        case .queued: return 0.0
+        case let .running(_, p): return min(1.0, max(0.0, p))
+        case .completed: return 1.0
+        case .failed: return 0.0
+        }
+    }
+
+    /// Concise human-readable status label for toolbar pills and popover rows.
+    public var stageSummary: String {
+        switch state {
+        case .queued: return "Queued"
+        case let .running(stage, _): return stage
+        case let .completed(summary): return summary
+        case let .failed(message): return message
+        }
+    }
+}
+
+/// Shared `@MainActor` observable controller coordinating `ContextualGroupWorkflowHUD`,
+/// `MergedMasterCanvasOverlay`, and the sequential background Focus Stack / Panorama merge queue
+/// without `@State` macros.
+///
+/// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines):
+/// executes heavy compute jobs sequentially off the main actor across workspace/filter/album
+/// transitions, reports live smoothed ETAs and cancellation, and registers Undo/Redo for manual
+/// group reclassification and splitting.
 @MainActor
 @Observable
 public final class ContextualWorkflowController {
     private static let store = NSMapTable<KestrelAppState, ContextualWorkflowController>.weakToStrongObjects()
+
+    private enum MergeJobPayload: Sendable {
+        case focusStack(FocusStackRequest)
+        case panorama(PanoramaRequest)
+    }
+
+    private let maxFinishedJobHistory = 8
 
     /// Returns the per-window contextual workflow controller scoped to `state`.
     ///
@@ -28,6 +146,99 @@ public final class ContextualWorkflowController {
         let created = ContextualWorkflowController()
         store.setObject(created, forKey: state)
         return created
+    }
+
+    // MARK: - Sequential Background Merge Queue State
+
+    /// Ordered list of queued, running, and recently finished background merge jobs.
+    public private(set) var jobs: [BackgroundMergeJob] = []
+
+    /// Currently executing background merge job, if any.
+    public var activeJob: BackgroundMergeJob? {
+        jobs.first {
+            if case .running = $0.state { return true }
+            return false
+        }
+    }
+
+    /// Pending jobs waiting behind the currently executing merge job, in FIFO order.
+    public var queuedJobs: [BackgroundMergeJob] {
+        jobs.filter { $0.state == .queued }
+    }
+
+    /// Completed and failed background merge jobs, ordered newest-first.
+    public var finishedJobs: [BackgroundMergeJob] {
+        jobs
+            .filter { !$0.state.isActiveOrQueued }
+            .sorted { lhs, rhs in
+                let leftSeq = completionSequenceByJobID[lhs.id] ?? 0
+                let rightSeq = completionSequenceByJobID[rhs.id] ?? 0
+                if leftSeq != rightSeq {
+                    return leftSeq > rightSeq
+                }
+                return lhs.enqueuedAt > rhs.enqueuedAt
+            }
+    }
+
+    /// Number of merge jobs waiting in the queue behind any active job.
+    public var queuedJobCount: Int { queuedJobs.count }
+
+    /// Whether at least one merge job is currently running or queued.
+    public var hasActiveOrQueuedJobs: Bool { activeJob != nil || !queuedJobs.isEmpty }
+
+    /// Whether the quiet toolbar background-merge status pill should be visible.
+    public var hasVisibleToolbarPill: Bool { hasActiveOrQueuedJobs || !finishedJobs.isEmpty }
+
+    /// Human-readable rolling ETA for the currently active job (e.g., `"~24s left"`), or `nil`
+    /// until enough progress has elapsed for a stable estimate.
+    public var formattedActiveETA: String? {
+        guard let remaining = activeJob?.estimatedSecondsRemaining,
+              remaining.isFinite,
+              remaining >= 0 else {
+            return nil
+        }
+        if remaining < 5.0 {
+            return "< 5s left"
+        }
+        let roundedSeconds = Int(remaining.rounded())
+        if roundedSeconds < 60 {
+            return "~\(roundedSeconds)s left"
+        }
+        let minutes = roundedSeconds / 60
+        let secs = roundedSeconds % 60
+        if secs == 0 {
+            return "~\(minutes)m left"
+        }
+        return "~\(minutes)m \(secs)s left"
+    }
+
+    /// Concise status string rendered inside the toolbar background-merge pill.
+    public var toolbarStatusText: String {
+        if let active = activeJob {
+            let verb = active.kind == .focusStack
+                ? "Stacking \(active.itemCount)"
+                : "Stitching \(active.itemCount)"
+            let percent = "\(Int((active.progressFraction * 100.0).rounded()))%"
+            if queuedJobCount > 0 {
+                return "\(verb) · \(percent) · +\(queuedJobCount)"
+            }
+            if let eta = formattedActiveETA {
+                return "\(verb) · \(percent) · \(eta)"
+            }
+            return "\(verb) · \(percent)"
+        }
+        if let nextQueued = queuedJobs.first {
+            return "Starting \(nextQueued.kind.rawValue)…"
+        }
+        let completedCount = finishedJobs.reduce(into: 0) { count, job in
+            if case .completed = job.state {
+                count += 1
+            }
+        }
+        if completedCount > 0 {
+            return "\(completedCount) Merged"
+        }
+        return "Merge Failed"
     }
 
     // MARK: - Focus Stack Preview & Task State
@@ -55,18 +266,84 @@ public final class ContextualWorkflowController {
     public var pinchStartZoomScale: Float?
     public var dragStartPanOffset: SIMD2<Float>?
 
-    private var activeFocusTask: Task<Void, Never>?
-    private var activeFocusTaskID: UUID?
-    private var activePanoramaTask: Task<Void, Never>?
-    private var activePanoramaTaskID: UUID?
+    @ObservationIgnored private var activeWorkerTask: Task<Void, Never>?
+    @ObservationIgnored private var activeWorkerJobID: UUID?
+    @ObservationIgnored private var queuedPayloads: [UUID: MergeJobPayload] = [:]
+    @ObservationIgnored private var completionSequenceByJobID: [UUID: UInt64] = [:]
+    @ObservationIgnored private var nextCompletionSequence: UInt64 = 0
 
-    /// Cancels all in-flight focus-stack and panorama tasks and clears transient overlay state.
+    /// Returns any `.running` or `.queued` background merge job associated with `groupID`.
+    ///
+    /// Args:
+    ///   groupID: Target `PhotoGroup.id`.
+    ///
+    /// Returns:
+    ///   The active or queued `BackgroundMergeJob` for `groupID`, or `nil` if none exists.
+    public func activeOrQueuedJob(forGroupID groupID: String) -> BackgroundMergeJob? {
+        jobs.first { $0.groupID == groupID && $0.state.isActiveOrQueued }
+    }
+
+    /// Cancels a single queued or currently running background merge job by identifier.
+    ///
+    /// If the cancelled job was running, the underlying async task is cancelled immediately and
+    /// the next queued job (if any) is pumped automatically.
+    ///
+    /// Args:
+    ///   id: Target `BackgroundMergeJob.id` to cancel.
+    ///   state: Shared `KestrelAppState` coordinator.
+    public func cancelJob(id: UUID, state: KestrelAppState) {
+        guard let index = jobs.firstIndex(where: { $0.id == id }) else { return }
+        let job = jobs[index]
+        switch job.state {
+        case .queued:
+            jobs.remove(at: index)
+            queuedPayloads.removeValue(forKey: id)
+        case .running:
+            jobs.remove(at: index)
+            queuedPayloads.removeValue(forKey: id)
+            let taskToCancel = activeWorkerTask
+            activeWorkerJobID = nil
+            activeWorkerTask = nil
+            syncLegacyActiveState(for: nil)
+            taskToCancel?.cancel()
+            pumpQueueIfNeeded(state: state)
+        case .completed, .failed:
+            break
+        }
+    }
+
+    /// Cancels any currently running merge job and clears all pending queued jobs while preserving
+    /// completed/failed history entries.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    public func cancelAllActiveAndQueuedJobs(state: KestrelAppState) {
+        _ = state
+        let taskToCancel = activeWorkerTask
+        activeWorkerJobID = nil
+        activeWorkerTask = nil
+        queuedPayloads.removeAll()
+        jobs.removeAll { $0.state.isActiveOrQueued }
+        syncLegacyActiveState(for: nil)
+        taskToCancel?.cancel()
+    }
+
+    /// Removes all `.completed` and `.failed` jobs from the background merge history.
+    public func clearFinishedJobs() {
+        let removedIDs = Set(jobs.filter { !$0.state.isActiveOrQueued }.map(\.id))
+        jobs.removeAll { !$0.state.isActiveOrQueued }
+        for id in removedIDs {
+            completionSequenceByJobID.removeValue(forKey: id)
+        }
+    }
+
+    /// Cancels all in-flight and queued focus-stack and panorama tasks and clears transient overlay state.
     ///
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     public func cancelAllOperations(state: KestrelAppState) {
-        cancelFocusStackMerge(state: state)
-        cancelPanoramaStitch(state: state)
+        cancelAllActiveAndQueuedJobs(state: state)
+        clearFinishedJobs()
         hiddenMergedGroupIDs.removeAll()
         pinchStartZoomScale = nil
         dragStartPanOffset = nil
@@ -117,14 +394,13 @@ public final class ContextualWorkflowController {
         state.excludedFocusSliceIDs[groupID] = excluded
     }
 
-    /// Runs `state.services.focusStacker.mergeFocusStack` asynchronously with live stage reporting.
+    /// Enqueues `state.services.focusStacker.mergeFocusStack` on the sequential background merge
+    /// queue using an immutable snapshot of the group's current `PhotoAsset` slices.
     ///
     /// Args:
     ///   group: Active focus-bracket `PhotoGroup`.
     ///   state: Shared `KestrelAppState` coordinator.
     public func startFocusStackMerge(group: PhotoGroup, state: KestrelAppState) {
-        activeFocusTask?.cancel()
-
         let assetLookup = state.assetsByIDSnapshot
         let memberAssets = group.assetIDs.compactMap { assetLookup[$0] }
         let excluded = state.excludedFocusSliceIDs[group.id] ?? []
@@ -135,100 +411,53 @@ public final class ContextualWorkflowController {
             return
         }
 
-        let taskID = UUID()
-        let gen = state.sourceGeneration
-        activeFocusTaskID = taskID
-        isMergingFocusStack = true
-        activeFocusGroupID = group.id
-        focusStackStageLabel = FocusStackStage.decoding.rawValue
-        focusStackProgress = 0.0
-
         let request = FocusStackRequest(
             groupID: group.id,
             assets: memberAssets,
             excludedAssetIDs: excluded,
             referenceAssetID: group.primaryAssetID
         )
-        let focusStacker = state.services.focusStacker
+        let primaryAsset = group.primaryAssetID.flatMap { assetLookup[$0] } ?? memberAssets.first
+        let title = makeJobTitle(kind: .focusStack, primaryAsset: primaryAsset, itemCount: includedCount)
 
-        activeFocusTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await focusStacker.mergeFocusStack(request) { stage, progress in
-                    Task { @MainActor in
-                        guard self.activeFocusTaskID == taskID else { return }
-                        self.focusStackStageLabel = stage.rawValue
-                        self.focusStackProgress = progress
-                    }
-                }
-                try Task.checkCancellation()
-                guard self.activeFocusTaskID == taskID, state.sourceGeneration == gen else { return }
-                state.storeFocusStackResult(result, for: group.id)
-                self.hiddenMergedGroupIDs.remove(group.id)
-                self.focusPreviewMode = .result
-                self.isMergingFocusStack = false
-                self.activeFocusGroupID = nil
-                self.activeFocusTaskID = nil
-                state.showTransientHUD("Merged \(result.fusedSliceCount) Slices")
-            } catch is CancellationError {
-                if self.activeFocusTaskID == taskID {
-                    self.isMergingFocusStack = false
-                    self.activeFocusGroupID = nil
-                    self.activeFocusTaskID = nil
-                    if state.sourceGeneration == gen {
-                        state.showTransientHUD("Focus Stack Cancelled")
-                    }
-                }
-            } catch {
-                if self.activeFocusTaskID == taskID {
-                    self.isMergingFocusStack = false
-                    self.activeFocusGroupID = nil
-                    self.activeFocusTaskID = nil
-                    if state.sourceGeneration == gen {
-                        state.errorMessage = "Focus stack failed: \(error.localizedDescription)"
-                    }
-                }
-            }
-        }
+        enqueueJob(
+            kind: .focusStack,
+            group: group,
+            title: title,
+            itemCount: includedCount,
+            payload: .focusStack(request),
+            state: state
+        )
     }
 
-    /// Cancels any active focus-stack merge operation.
+    /// Cancels the currently active focus-stack merge operation, if one is running.
     ///
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     public func cancelFocusStackMerge(state: KestrelAppState) {
-        _ = state
-        activeFocusTaskID = nil
-        activeFocusTask?.cancel()
-        activeFocusTask = nil
-        isMergingFocusStack = false
-        activeFocusGroupID = nil
+        if let active = activeJob, active.kind == .focusStack {
+            cancelJob(id: active.id, state: state)
+        } else {
+            isMergingFocusStack = false
+            activeFocusGroupID = nil
+        }
     }
 
     // MARK: - Panorama Actions
 
-    /// Runs `state.services.panoramaStitcher.stitchPanorama` asynchronously with live progress.
+    /// Enqueues `state.services.panoramaStitcher.stitchPanorama` on the sequential background merge
+    /// queue using an immutable snapshot of the group's current `PhotoAsset` frames.
     ///
     /// Args:
     ///   group: Active panorama `PhotoGroup`.
     ///   state: Shared `KestrelAppState` coordinator.
     public func startPanoramaStitch(group: PhotoGroup, state: KestrelAppState) {
-        activePanoramaTask?.cancel()
-
         let assetLookup = state.assetsByIDSnapshot
         let memberAssets = group.assetIDs.compactMap { assetLookup[$0] }
         guard memberAssets.count >= 2 else {
             state.errorMessage = "A panorama requires at least 2 frames."
             return
         }
-
-        let taskID = UUID()
-        let gen = state.sourceGeneration
-        activePanoramaTaskID = taskID
-        isStitchingPanorama = true
-        activePanoramaGroupID = group.id
-        panoramaStageLabel = "Aligning Frames"
-        panoramaProgress = 0.0
 
         let request = PanoramaRequest(
             groupID: group.id,
@@ -237,59 +466,352 @@ public final class ContextualWorkflowController {
             horizonAngleDegrees: horizonAngleDegrees,
             autoCrop: panoramaAutoCrop
         )
-        let stitcher = state.services.panoramaStitcher
+        let primaryAsset = group.primaryAssetID.flatMap { assetLookup[$0] } ?? memberAssets.first
+        let title = makeJobTitle(kind: .panorama, primaryAsset: primaryAsset, itemCount: memberAssets.count)
 
-        activePanoramaTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await stitcher.stitchPanorama(request) { stage, progress in
-                    Task { @MainActor in
-                        guard self.activePanoramaTaskID == taskID else { return }
-                        self.panoramaStageLabel = stage
-                        self.panoramaProgress = progress
-                    }
-                }
-                try Task.checkCancellation()
-                guard self.activePanoramaTaskID == taskID, state.sourceGeneration == gen else { return }
-                state.storePanoramaResult(result, for: group.id)
-                self.hiddenMergedGroupIDs.remove(group.id)
-                self.isStitchingPanorama = false
-                self.activePanoramaGroupID = nil
-                self.activePanoramaTaskID = nil
-                state.showTransientHUD("Panorama Stitched (\(result.resolvedProjection.rawValue))")
-            } catch is CancellationError {
-                if self.activePanoramaTaskID == taskID {
-                    self.isStitchingPanorama = false
-                    self.activePanoramaGroupID = nil
-                    self.activePanoramaTaskID = nil
-                    if state.sourceGeneration == gen {
-                        state.showTransientHUD("Panorama Cancelled")
-                    }
-                }
-            } catch {
-                if self.activePanoramaTaskID == taskID {
-                    self.isStitchingPanorama = false
-                    self.activePanoramaGroupID = nil
-                    self.activePanoramaTaskID = nil
-                    if state.sourceGeneration == gen {
-                        state.errorMessage = "Panorama stitch failed: \(error.localizedDescription)"
-                    }
-                }
-            }
-        }
+        enqueueJob(
+            kind: .panorama,
+            group: group,
+            title: title,
+            itemCount: memberAssets.count,
+            payload: .panorama(request),
+            state: state
+        )
     }
 
-    /// Cancels any in-flight panorama stitching operation.
+    /// Cancels the currently active panorama stitching operation, if one is running.
     ///
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     public func cancelPanoramaStitch(state: KestrelAppState) {
-        _ = state
-        activePanoramaTaskID = nil
-        activePanoramaTask?.cancel()
-        activePanoramaTask = nil
-        isStitchingPanorama = false
-        activePanoramaGroupID = nil
+        if let active = activeJob, active.kind == .panorama {
+            cancelJob(id: active.id, state: state)
+        } else {
+            isStitchingPanorama = false
+            activePanoramaGroupID = nil
+        }
+    }
+
+    // MARK: - Sequential Background Queue Runner
+
+    private func makeJobTitle(
+        kind: MergeJobKind,
+        primaryAsset: PhotoAsset?,
+        itemCount: Int
+    ) -> String {
+        if let species = primaryAsset?.speciesLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !species.isEmpty {
+            return species
+        }
+        if let filename = primaryAsset?.filename.trimmingCharacters(in: .whitespacesAndNewlines),
+           !filename.isEmpty {
+            return filename
+        }
+        return "\(kind.rawValue) (\(itemCount))"
+    }
+
+    private func enqueueJob(
+        kind: MergeJobKind,
+        group: PhotoGroup,
+        title: String,
+        itemCount: Int,
+        payload: MergeJobPayload,
+        state: KestrelAppState
+    ) {
+        // Ignore duplicate requests for a group that is currently executing.
+        if let active = activeJob, active.groupID == group.id {
+            return
+        }
+
+        // Replace payload in-place if the same group & kind is already waiting in the queue.
+        if let existingIdx = jobs.firstIndex(where: {
+            $0.groupID == group.id && $0.kind == kind && $0.state == .queued
+        }) {
+            let existingID = jobs[existingIdx].id
+            queuedPayloads[existingID] = payload
+            jobs[existingIdx] = BackgroundMergeJob(
+                id: existingID,
+                kind: kind,
+                groupID: group.id,
+                primaryAssetID: group.primaryAssetID,
+                title: title,
+                itemCount: itemCount,
+                enqueuedAt: jobs[existingIdx].enqueuedAt,
+                startedAt: nil,
+                estimatedSecondsRemaining: nil,
+                state: .queued
+            )
+            state.showTransientHUD("Queued \(kind.rawValue) (\(itemCount))")
+            pumpQueueIfNeeded(state: state)
+            return
+        }
+
+        // Remove any prior completed/failed history entry for this group before appending.
+        let staleHistoryIDs = Set(
+            jobs.filter { $0.groupID == group.id && !$0.state.isActiveOrQueued }.map(\.id)
+        )
+        if !staleHistoryIDs.isEmpty {
+            jobs.removeAll { staleHistoryIDs.contains($0.id) }
+            for id in staleHistoryIDs {
+                completionSequenceByJobID.removeValue(forKey: id)
+            }
+        }
+        pruneFinishedJobHistoryIfNeeded()
+
+        let job = BackgroundMergeJob(
+            id: UUID(),
+            kind: kind,
+            groupID: group.id,
+            primaryAssetID: group.primaryAssetID,
+            title: title,
+            itemCount: itemCount,
+            enqueuedAt: Date(),
+            startedAt: nil,
+            estimatedSecondsRemaining: nil,
+            state: .queued
+        )
+        let anotherJobIsRunning = (activeJob != nil)
+        queuedPayloads[job.id] = payload
+        jobs.append(job)
+
+        if anotherJobIsRunning {
+            state.showTransientHUD("Queued \(kind.rawValue) (\(itemCount))")
+        } else {
+            pumpQueueIfNeeded(state: state)
+        }
+    }
+
+    private func pumpQueueIfNeeded(state: KestrelAppState) {
+        guard activeWorkerTask == nil, activeWorkerJobID == nil else { return }
+        guard let nextIndex = jobs.firstIndex(where: { $0.state == .queued }) else {
+            syncLegacyActiveState(for: nil)
+            return
+        }
+
+        let jobSnapshot = jobs[nextIndex]
+        guard let payload = queuedPayloads.removeValue(forKey: jobSnapshot.id) else {
+            jobs.remove(at: nextIndex)
+            pumpQueueIfNeeded(state: state)
+            return
+        }
+
+        let startedAt = Date()
+        let initialStage: String = {
+            switch payload {
+            case .focusStack: return FocusStackStage.decoding.rawValue
+            case .panorama: return "Aligning Frames"
+            }
+        }()
+
+        jobs[nextIndex].startedAt = startedAt
+        jobs[nextIndex].estimatedSecondsRemaining = nil
+        jobs[nextIndex].state = .running(stage: initialStage, progress: 0.0)
+        activeWorkerJobID = jobSnapshot.id
+        syncLegacyActiveState(for: jobs[nextIndex])
+
+        let jobID = jobSnapshot.id
+        let focusStacker = state.services.focusStacker
+        let panoramaStitcher = state.services.panoramaStitcher
+
+        activeWorkerTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                switch payload {
+                case let .focusStack(request):
+                    let result = try await focusStacker.mergeFocusStack(request) { stage, progress in
+                        Task { @MainActor [weak self] in
+                            self?.updateRunningJob(
+                                id: jobID,
+                                stage: stage.rawValue,
+                                progress: progress,
+                                startedAt: startedAt
+                            )
+                        }
+                    }
+                    try Task.checkCancellation()
+                    guard self.activeWorkerJobID == jobID else { return }
+
+                    let targetGroupID = self.resolveTargetGroupID(for: jobSnapshot, in: state)
+                    state.storeFocusStackResult(result, for: targetGroupID)
+                    self.hiddenMergedGroupIDs.remove(targetGroupID)
+                    self.hiddenMergedGroupIDs.remove(jobSnapshot.groupID)
+                    self.focusPreviewMode = .result
+
+                    let summary = "Merged \(result.fusedSliceCount) Slices"
+                    self.finishRunningJob(
+                        id: jobID,
+                        state: .completed(summary: summary)
+                    )
+                    if state.workspaceMode == .loupe && state.selectedGroupID == targetGroupID {
+                        state.showTransientHUD(summary)
+                    } else {
+                        state.showCompletedMergeBanner(
+                            groupID: targetGroupID,
+                            primaryAssetID: jobSnapshot.primaryAssetID,
+                            message: summary
+                        )
+                    }
+
+                case let .panorama(request):
+                    let result = try await panoramaStitcher.stitchPanorama(request) { stage, progress in
+                        Task { @MainActor [weak self] in
+                            self?.updateRunningJob(
+                                id: jobID,
+                                stage: stage,
+                                progress: progress,
+                                startedAt: startedAt
+                            )
+                        }
+                    }
+                    try Task.checkCancellation()
+                    guard self.activeWorkerJobID == jobID else { return }
+
+                    let targetGroupID = self.resolveTargetGroupID(for: jobSnapshot, in: state)
+                    state.storePanoramaResult(result, for: targetGroupID)
+                    self.hiddenMergedGroupIDs.remove(targetGroupID)
+                    self.hiddenMergedGroupIDs.remove(jobSnapshot.groupID)
+
+                    let summary = "Panorama (\(result.resolvedProjection.rawValue))"
+                    self.finishRunningJob(
+                        id: jobID,
+                        state: .completed(summary: summary)
+                    )
+                    if state.workspaceMode == .loupe && state.selectedGroupID == targetGroupID {
+                        state.showTransientHUD("Panorama Stitched (\(result.resolvedProjection.rawValue))")
+                    } else {
+                        state.showCompletedMergeBanner(
+                            groupID: targetGroupID,
+                            primaryAssetID: jobSnapshot.primaryAssetID,
+                            message: summary
+                        )
+                    }
+                }
+                self.pumpQueueIfNeeded(state: state)
+            } catch is CancellationError {
+                guard self.activeWorkerJobID == jobID else { return }
+                self.jobs.removeAll { $0.id == jobID }
+                self.activeWorkerJobID = nil
+                self.activeWorkerTask = nil
+                self.syncLegacyActiveState(for: nil)
+                self.pumpQueueIfNeeded(state: state)
+            } catch {
+                guard self.activeWorkerJobID == jobID else { return }
+                let message = error.localizedDescription
+                self.finishRunningJob(id: jobID, state: .failed(message: message))
+                let targetGroupID = self.resolveTargetGroupID(for: jobSnapshot, in: state)
+                if state.workspaceMode == .loupe && state.selectedGroupID == targetGroupID {
+                    let prefix = jobSnapshot.kind == .focusStack ? "Focus stack" : "Panorama stitch"
+                    state.errorMessage = "\(prefix) failed: \(message)"
+                }
+                self.pumpQueueIfNeeded(state: state)
+            }
+        }
+    }
+
+    private func updateRunningJob(
+        id jobID: UUID,
+        stage: String,
+        progress: Double,
+        startedAt: Date
+    ) {
+        guard activeWorkerJobID == jobID,
+              let index = jobs.firstIndex(where: { $0.id == jobID }) else {
+            return
+        }
+        let clampedProgress = min(1.0, max(0.0, progress))
+        jobs[index].state = .running(stage: stage, progress: clampedProgress)
+
+        let elapsed = Date().timeIntervalSince(startedAt)
+        if clampedProgress >= 0.06 && elapsed >= 0.25 {
+            let instantRemaining = elapsed * (1.0 - clampedProgress) / clampedProgress
+            if instantRemaining.isFinite && instantRemaining >= 0.0 {
+                if let previous = jobs[index].estimatedSecondsRemaining {
+                    jobs[index].estimatedSecondsRemaining = 0.35 * instantRemaining + 0.65 * previous
+                } else {
+                    jobs[index].estimatedSecondsRemaining = instantRemaining
+                }
+            }
+        }
+
+        switch jobs[index].kind {
+        case .focusStack:
+            focusStackStageLabel = stage
+            focusStackProgress = clampedProgress
+        case .panorama:
+            panoramaStageLabel = stage
+            panoramaProgress = clampedProgress
+        }
+    }
+
+    private func finishRunningJob(id jobID: UUID, state finalState: MergeJobState) {
+        if let index = jobs.firstIndex(where: { $0.id == jobID }) {
+            jobs[index].state = finalState
+            jobs[index].estimatedSecondsRemaining = nil
+            nextCompletionSequence &+= 1
+            completionSequenceByJobID[jobID] = nextCompletionSequence
+        }
+        activeWorkerJobID = nil
+        activeWorkerTask = nil
+        syncLegacyActiveState(for: nil)
+        pruneFinishedJobHistoryIfNeeded()
+    }
+
+    private func pruneFinishedJobHistoryIfNeeded() {
+        let finished = finishedJobs
+        guard finished.count > maxFinishedJobHistory else { return }
+        let evictedIDs = Set(finished.dropFirst(maxFinishedJobHistory).map(\.id))
+        jobs.removeAll { evictedIDs.contains($0.id) }
+        for id in evictedIDs {
+            completionSequenceByJobID.removeValue(forKey: id)
+        }
+    }
+
+    private func resolveTargetGroupID(
+        for job: BackgroundMergeJob,
+        in state: KestrelAppState
+    ) -> String {
+        if state.group(forID: job.groupID) != nil {
+            return job.groupID
+        }
+        if let primaryID = job.primaryAssetID,
+           let currentGroup = state.groups.first(where: { $0.assetIDs.contains(primaryID) }) {
+            return currentGroup.id
+        }
+        return job.groupID
+    }
+
+    private func syncLegacyActiveState(for activeJob: BackgroundMergeJob?) {
+        guard let activeJob, case let .running(stage, progress) = activeJob.state else {
+            isMergingFocusStack = false
+            activeFocusGroupID = nil
+            focusStackStageLabel = ""
+            focusStackProgress = 0.0
+            isStitchingPanorama = false
+            activePanoramaGroupID = nil
+            panoramaStageLabel = ""
+            panoramaProgress = 0.0
+            return
+        }
+        switch activeJob.kind {
+        case .focusStack:
+            isMergingFocusStack = true
+            activeFocusGroupID = activeJob.groupID
+            focusStackStageLabel = stage
+            focusStackProgress = progress
+            isStitchingPanorama = false
+            activePanoramaGroupID = nil
+            panoramaStageLabel = ""
+            panoramaProgress = 0.0
+        case .panorama:
+            isStitchingPanorama = true
+            activePanoramaGroupID = activeJob.groupID
+            panoramaStageLabel = stage
+            panoramaProgress = progress
+            isMergingFocusStack = false
+            activeFocusGroupID = nil
+            focusStackStageLabel = ""
+            focusStackProgress = 0.0
+        }
     }
 
     // MARK: - Group Reclassification & Splitting with Full Undo/Redo
@@ -533,6 +1055,23 @@ public struct ContextualGroupWorkflowHUD: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+            } else if let queuedJob = controller.activeOrQueuedJob(forGroupID: group.id),
+                      queuedJob.state == .queued {
+                Divider().frame(height: 14)
+
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Queued in Background")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Button("Cancel") {
+                        controller.cancelJob(id: queuedJob.id, state: state)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             } else if mergedResult != nil {
                 Divider().frame(height: 14)
 
@@ -677,6 +1216,21 @@ public struct ContextualGroupWorkflowHUD: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+            } else if let queuedJob = controller.activeOrQueuedJob(forGroupID: group.id),
+                      queuedJob.state == .queued {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("Queued in Background")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Button("Cancel") {
+                        controller.cancelJob(id: queuedJob.id, state: state)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             } else {
                 Menu {
                     Picker("Projection", selection: Binding(
@@ -812,6 +1366,24 @@ public struct ContextualGroupWorkflowHUD: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .help("Toggle 2-Up Synced 100% Compare (C)")
+
+            if let selectedID = state.selectedAssetID, group.assetIDs.contains(selectedID), group.count > 1 {
+                let deleteCount = group.count - 1
+                Button {
+                    state.triggerKeepOnlySelectedInGroup(
+                        winnerAssetID: selectedID,
+                        inGroupID: group.id,
+                        confirmLocalTrash: state.confirmLocalTrashWithDialog
+                    )
+                } label: {
+                    Label("Keep Only This", systemImage: "checkmark.circle.badge.xmark")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .help("Keep this photo as Picked and move the other \(deleteCount) \(deleteCount == 1 ? "frame" : "frames") to Recently Deleted / Trash (⌥⌫)")
+                .accessibilityLabel("Keep only this photo and delete \(deleteCount) other burst frames")
+            }
         }
     }
 
@@ -830,6 +1402,13 @@ public struct ContextualGroupWorkflowHUD: View {
                 return false
             }
             return idx + 1 < state.groups.count
+        }()
+        let canKeepOnlyCurrent: Bool = {
+            guard group.count > 1,
+                  let selectedID = state.selectedAssetID else {
+                return false
+            }
+            return group.assetIDs.contains(selectedID)
         }()
 
         return Menu {
@@ -881,6 +1460,21 @@ public struct ContextualGroupWorkflowHUD: View {
                 Label("Merge with Next Group", systemImage: "rectangle.stack.badge.plus")
             }
             .disabled(!canMergeWithNext)
+
+            Divider()
+
+            Button {
+                if let selectedID = state.selectedAssetID, group.assetIDs.contains(selectedID) {
+                    state.triggerKeepOnlySelectedInGroup(
+                        winnerAssetID: selectedID,
+                        inGroupID: group.id,
+                        confirmLocalTrash: state.confirmLocalTrashWithDialog
+                    )
+                }
+            } label: {
+                Label("Keep Only Current Frame (⌥⌫)", systemImage: "checkmark.circle.badge.xmark")
+            }
+            .disabled(!canKeepOnlyCurrent)
         } label: {
             Image(systemName: "ellipsis")
                 .font(.caption.weight(.semibold))
@@ -962,15 +1556,31 @@ public struct MergedMasterCanvasOverlay: View {
             let width = max(geo.size.width, 1)
             let clamped = max(0.05, min(0.95, controller.splitPosition))
             let dividerX = width * clamped
+            let handleExcludedRect = CGRect(
+                x: dividerX - 20,
+                y: (geo.size.height * 0.5) - 20,
+                width: 40,
+                height: 40
+            )
 
             ZStack {
-                zoomableImage(after, accessibilityLabel: "Merged focus stack (after)")
+                zoomableImage(
+                    after,
+                    accessibilityLabel: "Merged focus stack (after)",
+                    interactive: true,
+                    excludedHitRect: handleExcludedRect
+                )
 
-                zoomableImage(before, accessibilityLabel: "Reference slice (before)")
-                    .mask(alignment: .leading) {
-                        Rectangle()
-                            .frame(width: dividerX, height: geo.size.height)
-                    }
+                zoomableImage(
+                    before,
+                    accessibilityLabel: "Reference slice (before)",
+                    interactive: false
+                )
+                .mask(alignment: .leading) {
+                    Rectangle()
+                        .frame(width: dividerX, height: geo.size.height)
+                }
+                .allowsHitTesting(false)
 
                 // Vertical split hairline & interactive drag handle.
                 Rectangle()
@@ -1044,80 +1654,322 @@ public struct MergedMasterCanvasOverlay: View {
         .environment(\.colorScheme, .dark)
     }
 
-    private func zoomableImage(_ cgImage: CGImage, accessibilityLabel: String) -> some View {
+    private func zoomableImage(
+        _ cgImage: CGImage,
+        accessibilityLabel: String,
+        interactive: Bool = true,
+        excludedHitRect: CGRect? = nil
+    ) -> some View {
         GeometryReader { geo in
             let viewW = max(geo.size.width, 1)
             let viewH = max(geo.size.height, 1)
 
-            Image(decorative: cgImage, scale: 1.0)
-                .resizable()
-                .aspectRatio(contentMode: .fit)
-                .scaleEffect(CGFloat(state.zoomScale))
-                .offset(
-                    x: CGFloat(state.panOffset.x) * viewW * 0.5,
-                    y: CGFloat(-state.panOffset.y) * viewH * 0.5
-                )
-                .frame(width: geo.size.width, height: geo.size.height)
-                .clipped()
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    state.toggleZoom100()
+            ZStack {
+                Image(decorative: cgImage, scale: 1.0)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .scaleEffect(CGFloat(state.zoomScale))
+                    .offset(
+                        x: CGFloat(state.panOffset.x) * viewW * 0.5,
+                        y: CGFloat(-state.panOffset.y) * viewH * 0.5
+                    )
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .clipped()
+                    .accessibilityLabel(accessibilityLabel)
+
+                if interactive {
+                    MergedCanvasTrackpadOverlay(
+                        state: state,
+                        imageWidth: cgImage.width,
+                        imageHeight: cgImage.height,
+                        excludedHitRect: excludedHitRect
+                    )
+                    .frame(width: geo.size.width, height: geo.size.height)
                 }
-                .gesture(
-                    dragPanGesture(viewportSize: geo.size),
-                    including: state.zoomScale > 1.01 ? .all : .none
-                )
-                .simultaneousGesture(pinchZoomGesture)
-                .accessibilityLabel(accessibilityLabel)
+            }
+            .contentShape(Rectangle())
+        }
+    }
+}
+
+/// Transparent AppKit gesture surface hosting `MergedCanvasTrackpadNSView` over merged Focus Stack
+/// and Panorama canvases for 120 Hz two-finger trackpad pan, Option/Command scroll-zoom, pinch-zoom,
+/// click-and-drag pan, and double-click 1:1 inspection.
+///
+/// Designed per Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+/// to match `MetalImageViewport`'s inertial trackpad ergonomics and resign active search-field focus
+/// on canvas interaction.
+private struct MergedCanvasTrackpadOverlay: NSViewRepresentable {
+    let state: KestrelAppState
+    let imageWidth: Int
+    let imageHeight: Int
+    let excludedHitRect: CGRect?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(parent: self)
+    }
+
+    func makeNSView(context: Context) -> MergedCanvasTrackpadNSView {
+        let view = MergedCanvasTrackpadNSView(frame: .zero)
+        view.coordinator = context.coordinator
+        view.excludedHitRectInTopLeftCoordinates = excludedHitRect
+        return view
+    }
+
+    func updateNSView(_ nsView: MergedCanvasTrackpadNSView, context: Context) {
+        context.coordinator.parent = self
+        nsView.coordinator = context.coordinator
+        nsView.excludedHitRectInTopLeftCoordinates = excludedHitRect
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var parent: MergedCanvasTrackpadOverlay
+
+        init(parent: MergedCanvasTrackpadOverlay) {
+            self.parent = parent
+        }
+
+        var currentZoomScale: Float {
+            parent.state.zoomScale
+        }
+
+        func clearSearchFocusFlagIfNeeded() {
+            if parent.state.isSearchFieldFocused {
+                parent.state.isSearchFieldFocused = false
+            }
+        }
+
+        func applyExponentialZoom(exponentDelta: Float, in view: MergedCanvasTrackpadNSView) {
+            let clampedStep = max(-1.2, min(1.2, exponentDelta))
+            let nextZoom = max(1.0, min(16.0, parent.state.zoomScale * exp(clampedStep)))
+            parent.state.zoomScale = nextZoom
+            parent.state.panOffset = MergedCanvasTrackpadNSView.clampPan(
+                parent.state.panOffset,
+                zoom: nextZoom,
+                imageWidth: parent.imageWidth,
+                imageHeight: parent.imageHeight,
+                viewSize: view.bounds.size
+            )
+        }
+
+        func applyPanDelta(dx: Float, dy: Float, in view: MergedCanvasTrackpadNSView) {
+            guard parent.state.zoomScale > 1.005 else {
+                if parent.state.panOffset != .zero {
+                    parent.state.panOffset = .zero
+                }
+                return
+            }
+            let candidate = SIMD2<Float>(
+                parent.state.panOffset.x + dx,
+                parent.state.panOffset.y + dy
+            )
+            parent.state.panOffset = MergedCanvasTrackpadNSView.clampPan(
+                candidate,
+                zoom: parent.state.zoomScale,
+                imageWidth: parent.imageWidth,
+                imageHeight: parent.imageHeight,
+                viewSize: view.bounds.size
+            )
+        }
+
+        func handleDoubleClick() {
+            parent.state.toggleZoom100()
+        }
+    }
+}
+
+/// Transparent AppKit `NSView` handling two-finger trackpad panning (`scrollWheel`), Option/Command
+/// scroll-zoom, trackpad pinch magnification (`magnify`), click-and-drag panning, and double-click
+/// `1:1` loupe toggling for `MergedMasterCanvasOverlay`.
+///
+/// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+/// by resigning active `NSText` / `NSTextView` first responder focus before processing canvas gestures
+/// and clamping pan bounds smoothly per axis.
+public final class MergedCanvasTrackpadNSView: NSView {
+    fileprivate weak var coordinator: MergedCanvasTrackpadOverlay.Coordinator?
+    var excludedHitRectInTopLeftCoordinates: CGRect?
+    private var lastDragPoint: NSPoint?
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is unavailable for MergedCanvasTrackpadNSView")
+    }
+
+    public override var acceptsFirstResponder: Bool { false }
+
+    /// Computes normalized aspect-fit scale `(fitX, fitY)` for an image inside `viewSize`.
+    ///
+    /// Args:
+    ///   imageWidth: Source image pixel width.
+    ///   imageHeight: Source image pixel height.
+    ///   viewSize: Destination canvas size in points.
+    ///
+    /// Returns:
+    ///   Aspect-fit NDC scale vector where the fitted dimension equals `1.0`.
+    public static func computeAspectFitScale(
+        imageWidth: Int,
+        imageHeight: Int,
+        viewSize: CGSize
+    ) -> SIMD2<Float> {
+        let viewW = max(Float(viewSize.width), 1.0)
+        let viewH = max(Float(viewSize.height), 1.0)
+        let viewAspect = viewW / viewH
+        let imgAspect = Float(max(imageWidth, 1)) / Float(max(imageHeight, 1))
+
+        var fitScale = SIMD2<Float>(1.0, 1.0)
+        if imgAspect > viewAspect {
+            fitScale.y = viewAspect / imgAspect
+        } else {
+            fitScale.x = imgAspect / viewAspect
+        }
+        return fitScale
+    }
+
+    /// Clamps a candidate normalized pan vector smoothly per axis using aspect-fit bounds,
+    /// falling back to `max(0, zoom - 1.0)` on an axis whose fitted extent is still `<= 1.0`.
+    ///
+    /// Args:
+    ///   pan: Candidate normalized `[-maxPan, maxPan]` pan offset.
+    ///   zoom: Active canvas magnification factor (`1.0` = Fit).
+    ///   imageWidth: Source image pixel width.
+    ///   imageHeight: Source image pixel height.
+    ///   viewSize: Destination canvas size in points.
+    ///
+    /// Returns:
+    ///   Clamped `SIMD2<Float>` pan offset (`.zero` when `zoom <= 1.005`).
+    public static func clampPan(
+        _ pan: SIMD2<Float>,
+        zoom: Float,
+        imageWidth: Int,
+        imageHeight: Int,
+        viewSize: CGSize
+    ) -> SIMD2<Float> {
+        guard zoom > 1.005 else { return .zero }
+        let fitScale = computeAspectFitScale(
+            imageWidth: imageWidth,
+            imageHeight: imageHeight,
+            viewSize: viewSize
+        )
+        let extentX = fitScale.x * zoom
+        let extentY = fitScale.y * zoom
+        let fallbackMaxPan = max(0.0, zoom - 1.0)
+        let maxPanX = extentX > 1.0 ? max(0.0, extentX - 1.0) : fallbackMaxPan
+        let maxPanY = extentY > 1.0 ? max(0.0, extentY - 1.0) : fallbackMaxPan
+        return SIMD2<Float>(
+            max(-maxPanX, min(maxPanX, pan.x)),
+            max(-maxPanY, min(maxPanY, pan.y))
+        )
+    }
+
+    /// Excludes the interactive Before/After split-wipe handle region from AppKit hit-testing so
+    /// dragging the SwiftUI split divider remains unobstructed.
+    ///
+    /// Args:
+    ///   point: Point in the superview's coordinate system.
+    ///
+    /// Returns:
+    ///   `nil` inside the excluded split-handle rect; otherwise `super.hitTest(point)`.
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        if let excluded = excludedHitRectInTopLeftCoordinates {
+            let local = convert(point, from: superview)
+            let appKitExcluded = NSRect(
+                x: excluded.origin.x,
+                y: bounds.height - excluded.maxY,
+                width: excluded.width,
+                height: excluded.height
+            )
+            if appKitExcluded.contains(local) {
+                return nil
+            }
+        }
+        return super.hitTest(point)
+    }
+
+    private func resignTextFirstResponderIfNeeded() {
+        if let responder = window?.firstResponder,
+           responder is NSText || responder is NSTextView {
+            window?.makeFirstResponder(nil)
+        }
+        coordinator?.clearSearchFocusFlagIfNeeded()
+    }
+
+    /// Handles trackpad pinch magnification with aspect-aware pan clamping.
+    ///
+    /// Args:
+    ///   event: AppKit magnification gesture event.
+    public override func magnify(with event: NSEvent) {
+        resignTextFirstResponderIfNeeded()
+        coordinator?.applyExponentialZoom(exponentDelta: Float(event.magnification), in: self)
+    }
+
+    /// Handles Option/Command scroll-wheel exponential zoom and zoomed two-finger trackpad panning
+    /// with native macOS inertial momentum at 120 Hz.
+    ///
+    /// Args:
+    ///   event: AppKit scroll-wheel event.
+    public override func scrollWheel(with event: NSEvent) {
+        if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
+            resignTextFirstResponderIfNeeded()
+            let step = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06)
+            coordinator?.applyExponentialZoom(exponentDelta: step, in: self)
+        } else if (coordinator?.currentZoomScale ?? 1.0) > 1.005 {
+            resignTextFirstResponderIfNeeded()
+            let scale: Float = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
+            let w = max(Float(bounds.width), 1.0)
+            let h = max(Float(bounds.height), 1.0)
+            let dx = Float(event.scrollingDeltaX) * scale * 2.0 / w
+            let dy = -Float(event.scrollingDeltaY) * scale * 2.0 / h
+            coordinator?.applyPanDelta(dx: dx, dy: dy, in: self)
+        } else {
+            super.scrollWheel(with: event)
         }
     }
 
-    private var pinchZoomGesture: some Gesture {
-        MagnifyGesture()
-            .onChanged { value in
-                let baseZoom = controller.pinchStartZoomScale ?? state.zoomScale
-                if controller.pinchStartZoomScale == nil {
-                    controller.pinchStartZoomScale = baseZoom
-                }
-                let clampedZoom = max(1.0, min(16.0, baseZoom * Float(value.magnification)))
-                state.zoomScale = clampedZoom
-
-                let maxPan = max(0.0, clampedZoom - 1.0)
-                if maxPan <= 0.001 {
-                    state.panOffset = .zero
-                } else {
-                    state.panOffset = SIMD2<Float>(
-                        max(-maxPan, min(maxPan, state.panOffset.x)),
-                        max(-maxPan, min(maxPan, state.panOffset.y))
-                    )
-                }
-            }
-            .onEnded { _ in
-                controller.pinchStartZoomScale = nil
-            }
+    /// Handles primary clicks: resigns active text focus, toggles `1:1` zoom on double-click,
+    /// and initializes click-and-drag pan tracking.
+    ///
+    /// Args:
+    ///   event: AppKit primary mouse-down event.
+    public override func mouseDown(with event: NSEvent) {
+        resignTextFirstResponderIfNeeded()
+        if event.clickCount == 2 {
+            coordinator?.handleDoubleClick()
+            lastDragPoint = nil
+        } else {
+            lastDragPoint = convert(event.locationInWindow, from: nil)
+        }
     }
 
-    private func dragPanGesture(viewportSize: CGSize) -> some Gesture {
-        DragGesture(minimumDistance: 2)
-            .onChanged { value in
-                guard state.zoomScale > 1.01 else { return }
-                let basePan = controller.dragStartPanOffset ?? state.panOffset
-                if controller.dragStartPanOffset == nil {
-                    controller.dragStartPanOffset = basePan
-                }
-                let halfW = max(Float(viewportSize.width) * 0.5, 1.0)
-                let halfH = max(Float(viewportSize.height) * 0.5, 1.0)
-                let deltaX = Float(value.translation.width) / halfW
-                let deltaY = Float(-value.translation.height) / halfH
-                let maxPan = max(0.0, state.zoomScale - 1.0)
+    /// Handles click-and-drag panning while zoomed beyond `1.005x`.
+    ///
+    /// Args:
+    ///   event: AppKit primary mouse-dragged event.
+    public override func mouseDragged(with event: NSEvent) {
+        let current = convert(event.locationInWindow, from: nil)
+        if let prev = lastDragPoint, (coordinator?.currentZoomScale ?? 1.0) > 1.005 {
+            let w = max(Float(bounds.width), 1.0)
+            let h = max(Float(bounds.height), 1.0)
+            coordinator?.applyPanDelta(
+                dx: Float(current.x - prev.x) * 2.0 / w,
+                dy: Float(current.y - prev.y) * 2.0 / h,
+                in: self
+            )
+        }
+        lastDragPoint = current
+    }
 
-                state.panOffset = SIMD2<Float>(
-                    max(-maxPan, min(maxPan, basePan.x + deltaX)),
-                    max(-maxPan, min(maxPan, basePan.y + deltaY))
-                )
-            }
-            .onEnded { _ in
-                controller.dragStartPanOffset = nil
-            }
+    /// Ends click-and-drag pan tracking on mouse release.
+    ///
+    /// Args:
+    ///   event: AppKit primary mouse-up event.
+    public override func mouseUp(with event: NSEvent) {
+        lastDragPoint = nil
     }
 }

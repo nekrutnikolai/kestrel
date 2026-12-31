@@ -6,10 +6,11 @@ import simd
 /// Streaming CPU/Accelerate multi-scale Laplacian pyramid focus-fusion fallback engine.
 ///
 /// Mirrors the exact mathematical formulation of `FocusStackShaders` (warping with feathered border
-/// masks, symmetric 4-tap Gaussian downsampling, Modified-Laplacian + Tenengrad focus energy,
-/// separable 9-tap spatial smoothing, online weighted pyramid accumulation, and pyramid collapse)
-/// so headless CI environments without a Metal GPU produce identical focus-stacked masters and
-/// color-coded Source Coverage Maps.
+/// masks, symmetric 4-tap Gaussian downsampling, level-0 Modified-Laplacian + Tenengrad focus energy
+/// with max-preserving fine-to-coarse propagation, separable 9-tap spatial smoothing, peak-forgetting
+/// and bokeh-gated online weighted pyramid accumulation, and pyramid collapse) so headless CI
+/// environments without a Metal GPU produce identical focus-stacked masters and color-coded
+/// Source Coverage Maps.
 internal final class FocusStackCPUAccumulator {
     struct LevelSpec {
         let width: Int
@@ -23,12 +24,12 @@ internal final class FocusStackCPUAccumulator {
     // Running online weighted-mean pyramid accumulators (allocated once; O(1) w.r.t. slice count).
     private var accumBand: [[Float]]     // RGBA float per level (RGB holds fused band/base)
     private var accumWeight: [[Float]]   // R float per level
-    private var bestEnergy: [Float]      // Level 0 running max smoothed focus energy
+    private var bestEnergy: [[Float]]    // Per-level running peak smoothed focus energy
     private var winnerIndex: [UInt16]    // Level 0 winning slice index for Coverage Map
 
     // Reusable per-slice scratch buffers (reused across every slice).
     private var sliceGaussian: [[Float]]
-    private var scratchEnergyA: [Float]
+    private var sliceEnergy: [[Float]]
     private var scratchEnergyB: [Float]
 
     init(width: Int, height: Int) {
@@ -48,10 +49,10 @@ internal final class FocusStackCPUAccumulator {
 
         self.accumBand = specs.map { [Float](repeating: 0, count: $0.width * $0.height * 4) }
         self.accumWeight = specs.map { [Float](repeating: 0, count: $0.width * $0.height) }
-        self.bestEnergy = [Float](repeating: -1.0, count: width * height)
+        self.bestEnergy = specs.map { [Float](repeating: -1.0, count: $0.width * $0.height) }
         self.winnerIndex = [UInt16](repeating: 0, count: width * height)
         self.sliceGaussian = specs.map { [Float](repeating: 0, count: $0.width * $0.height * 4) }
-        self.scratchEnergyA = [Float](repeating: 0, count: width * height)
+        self.sliceEnergy = specs.map { [Float](repeating: 0, count: $0.width * $0.height) }
         self.scratchEnergyB = [Float](repeating: 0, count: width * height)
     }
 
@@ -82,34 +83,43 @@ internal final class FocusStackCPUAccumulator {
             )
         }
 
-        // 3. For each level, compute focus energy, spatially smooth it, and online-accumulate.
+        // 3. Build fine-focus guided energy pyramid, smooth spatially, and online-accumulate.
         let totalLevels = levels.count
         for l in 0..<totalLevels {
             let spec = levels[l]
             let isBase = (l == totalLevels - 1)
             let power: Float
-            let epsilon: Float
+            let epsilon: Float = 1e-6
             if totalLevels == 1 {
-                power = 3.5
-                epsilon = 1e-4
+                power = 4.25
             } else if isBase {
-                power = 0.75
-                epsilon = 0.05
+                power = 3.5
             } else {
                 let frac = Float(l) / Float(max(1, totalLevels - 2))
-                power = 4.0 - 2.2 * frac
-                epsilon = 1e-4
+                power = 4.5 - 1.0 * frac
             }
 
-            computeEnergy(
-                curr: sliceGaussian[l],
-                currSpec: spec,
-                coarse: isBase ? nil : sliceGaussian[l + 1],
-                coarseSpec: isBase ? nil : levels[l + 1],
-                outEnergy: &scratchEnergyA
-            )
-            blurEnergyH(src: scratchEnergyA, spec: spec, dst: &scratchEnergyB)
-            blurEnergyV(src: scratchEnergyB, spec: spec, dst: &scratchEnergyA)
+            if l == 0 {
+                computeEnergy(
+                    curr: sliceGaussian[0],
+                    currSpec: spec,
+                    coarse: isBase ? nil : sliceGaussian[1],
+                    coarseSpec: isBase ? nil : levels[1],
+                    outEnergy: &sliceEnergy[0]
+                )
+            } else {
+                let prevEnergy = sliceEnergy[l - 1]
+                downsampleEnergy(
+                    srcEnergy: prevEnergy,
+                    srcSpec: levels[l - 1],
+                    currLevel: sliceGaussian[l],
+                    dstSpec: spec,
+                    dstEnergy: &sliceEnergy[l]
+                )
+            }
+
+            blurEnergyH(src: sliceEnergy[l], spec: spec, dst: &scratchEnergyB)
+            blurEnergyV(src: scratchEnergyB, spec: spec, dst: &sliceEnergy[l])
 
             accumulateLevel(
                 levelIndex: l,
@@ -338,6 +348,56 @@ internal final class FocusStackCPUAccumulator {
         }
     }
 
+    private func downsampleEnergy(
+        srcEnergy: [Float],
+        srcSpec: LevelSpec,
+        currLevel: [Float],
+        dstSpec: LevelSpec,
+        dstEnergy: inout [Float]
+    ) {
+        let weights: [Float] = [0.125, 0.375, 0.375, 0.125]
+        let scaleX = Float(srcSpec.width) / Float(dstSpec.width)
+        let scaleY = Float(srcSpec.height) / Float(dstSpec.height)
+        let maxX = srcSpec.width - 1
+        let maxY = srcSpec.height - 1
+
+        for y in 0..<dstSpec.height {
+            let centerY = (Float(y) + 0.5) * scaleY - 0.5
+            let baseY = Int(floor(centerY)) - 1
+            let dstRowOff = y * dstSpec.width
+            for x in 0..<dstSpec.width {
+                let valid = max(0, min(1, currLevel[(dstRowOff + x) * 4 + 3]))
+                if valid <= 1e-5 {
+                    dstEnergy[dstRowOff + x] = 0
+                    continue
+                }
+
+                let centerX = (Float(x) + 0.5) * scaleX - 0.5
+                let baseX = Int(floor(centerX)) - 1
+
+                var avgE: Float = 0
+                var maxE: Float = 0
+                for dy in 0..<4 {
+                    let sy = max(0, min(maxY, baseY + dy))
+                    let wy = weights[dy]
+                    let srcRowOff = sy * srcSpec.width
+                    var rowAvg: Float = 0
+                    for dx in 0..<4 {
+                        let sx = max(0, min(maxX, baseX + dx))
+                        let e = max(0, srcEnergy[srcRowOff + sx])
+                        rowAvg += e * weights[dx]
+                        if (dx == 1 || dx == 2) && (dy == 1 || dy == 2) {
+                            maxE = max(maxE, e)
+                        }
+                    }
+                    avgE += rowAvg * wy
+                }
+
+                dstEnergy[dstRowOff + x] = max(0, (0.55 * maxE + 0.45 * avgE) * valid)
+            }
+        }
+    }
+
     private func blurEnergyH(src: [Float], spec: LevelSpec, dst: inout [Float]) {
         let k: [Float] = [
             0.028532, 0.067234, 0.124009, 0.179044, 0.202360,
@@ -395,6 +455,7 @@ internal final class FocusStackCPUAccumulator {
         let curr = sliceGaussian[l]
         let coarse = isBase ? nil : sliceGaussian[l + 1]
         let coarseSpec = isBase ? nil : levels[l + 1]
+        let smoothed = sliceEnergy[l]
         let updateWinner = (l == 0)
 
         for y in 0..<h {
@@ -417,26 +478,51 @@ internal final class FocusStackCPUAccumulator {
                 }
 
                 let flatIdx = rowOff + x
-                let e = max(0, scratchEnergyA[flatIdx])
-                let weight = valid * pow(e + energyEpsilon, weightPower)
+                let e = max(0, smoothed[flatIdx])
+                let best = bestEnergy[l][flatIdx]
+                var oldW = accumWeight[l][flatIdx]
+                // Scale (e + epsilon) by 1000.0 to match FocusStackShaders Float32 dynamic range;
+                // the constant factor cancels identically in the weighted average.
+                var weight = valid * pow((e + energyEpsilon) * 1000.0, weightPower)
 
-                let oldW = accumWeight[l][flatIdx]
-                let newW = oldW + weight
-                let alpha = weight / max(newW, 1e-30)
-
-                accumBand[l][pxOff]     += alpha * (br - accumBand[l][pxOff])
-                accumBand[l][pxOff + 1] += alpha * (bg - accumBand[l][pxOff + 1])
-                accumBand[l][pxOff + 2] += alpha * (bb - accumBand[l][pxOff + 2])
-                accumBand[l][pxOff + 3] = 1.0
-                accumWeight[l][flatIdx] = newW
-
-                if updateWinner && valid > 0.5 {
-                    let score = e * valid
-                    if score > bestEnergy[flatIdx] || bestEnergy[flatIdx] < 0 {
-                        bestEnergy[flatIdx] = score
+                if best < 0 {
+                    bestEnergy[l][flatIdx] = (valid > 0.5) ? e : (e * valid)
+                    if updateWinner {
                         winnerIndex[flatIdx] = sliceIndex
                     }
+                    oldW = 0
+                } else if e > best && valid > 0.5 {
+                    let ratio = max(0, min(1, (best + energyEpsilon) / (e + energyEpsilon)))
+                    let r2 = ratio * ratio
+                    let decay = r2 * r2 * r2
+                    oldW *= decay
+                    bestEnergy[l][flatIdx] = e
+                    if updateWinner {
+                        winnerIndex[flatIdx] = sliceIndex
+                    }
+                } else {
+                    let ratio = max(0, min(1, (e + energyEpsilon) / (best + energyEpsilon)))
+                    let gate = smoothstep(0.22, 0.50, ratio)
+                    weight *= gate
                 }
+
+                if weight <= 1e-20 && oldW > 0 {
+                    continue
+                }
+
+                let newW = oldW + weight
+                let alpha: Float = (newW > 1e-25) ? (weight / newW) : 0
+                if oldW <= 1e-25 {
+                    accumBand[l][pxOff]     = br
+                    accumBand[l][pxOff + 1] = bg
+                    accumBand[l][pxOff + 2] = bb
+                } else {
+                    accumBand[l][pxOff]     += alpha * (br - accumBand[l][pxOff])
+                    accumBand[l][pxOff + 1] += alpha * (bg - accumBand[l][pxOff + 1])
+                    accumBand[l][pxOff + 2] += alpha * (bb - accumBand[l][pxOff + 2])
+                }
+                accumBand[l][pxOff + 3] = 1.0
+                accumWeight[l][flatIdx] = newW
             }
         }
     }

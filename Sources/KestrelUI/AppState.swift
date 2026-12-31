@@ -7,6 +7,23 @@ import UniformTypeIdentifiers
 import os
 import simd
 
+/// Quiet completion banner payload surfaced for 4.5 seconds when a background Focus Stack or
+/// Panorama job finishes while the user is browsing another photo, Gallery, or Insights.
+public struct CompletedMergeBanner: Equatable, Sendable {
+    public let id: UUID
+    public let groupID: String
+    public let primaryAssetID: String?
+    public let message: String
+
+    /// Creates a completed background-merge banner record.
+    public init(id: UUID = UUID(), groupID: String, primaryAssetID: String?, message: String) {
+        self.id = id
+        self.groupID = groupID
+        self.primaryAssetID = primaryAssetID
+        self.message = message
+    }
+}
+
 /// Represents the active photo source selected in the Kestrel sidebar.
 public enum SidebarSource: Hashable, Sendable {
     /// An album inside the user's Apple Photos Library.
@@ -158,6 +175,10 @@ public final class KestrelAppState {
     }
     public var selectedGroupID: String? {
         didSet {
+            if !isUpdatingMultiSelectionInternally && selectedGroupID == nil {
+                selectedGroupIDs.removeAll()
+                groupSelectionAnchorID = nil
+            }
             guard selectedGroupID != oldValue else { return }
             if oldValue != nil {
                 if isCompareModeActive {
@@ -170,6 +191,15 @@ public final class KestrelAppState {
         }
     }
     public var selectedAssetID: String?
+    /// Currently multi-selected `PhotoGroup.id` values in `Gallery` mode.
+    public var selectedGroupIDs: Set<String> = []
+    /// Anchor `PhotoGroup.id` for `⇧-Click` and `⇧-Arrow` contiguous range selection in `Gallery`.
+    public var groupSelectionAnchorID: String?
+    /// Currently multi-selected `PhotoAsset.id` values in `Loupe` / `FilmstripView`.
+    public var selectedAssetIDs: Set<String> = []
+    /// Anchor `PhotoAsset.id` for `⇧-Click` and `⇧-Arrow` contiguous range selection in `Loupe`.
+    public var assetSelectionAnchorID: String?
+    @ObservationIgnored private var isUpdatingMultiSelectionInternally: Bool = false
 
     // MARK: - Workflow & Compute Results State (Used by Wave 1 UI Agents)
 
@@ -280,6 +310,7 @@ public final class KestrelAppState {
     public var opticalMetadataTotalCount: Int = 0
     public var downloadProgress: Double?
     public var transientHUDMessage: String?
+    public var completedMergeBanner: CompletedMergeBanner?
     public var errorMessage: String?
 
     // MARK: - Viewport & Inspector State (Canvas-First: Inspector Hidden on Cold Launch)
@@ -300,11 +331,17 @@ public final class KestrelAppState {
             refreshModalPopoverState()
         }
     }
+    public var showBackgroundMergesPopover: Bool = false {
+        didSet {
+            refreshModalPopoverState()
+        }
+    }
     public var isAnyModalPopoverOpen: Bool = false
 
     func refreshModalPopoverState() {
         isAnyModalPopoverOpen = showExportPopover
             || showWildlifeProgressPopover
+            || showBackgroundMergesPopover
             || InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented
     }
 
@@ -427,6 +464,7 @@ public final class KestrelAppState {
     @ObservationIgnored private var refinedSubjectBoxAssetIDs: Set<String> = []
     private var decodeTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
+    private var mergeBannerDismissTask: Task<Void, Never>?
     private var keyMonitor: Any?
     private var thumbnailTasks: [String: Task<Void, Never>] = [:]
     private var thumbnailLRUOrder: [String] = []
@@ -780,15 +818,68 @@ public final class KestrelAppState {
         guard !assets.isEmpty else { return false }
 
         // Bare Delete (`⌫` = 51 / Forward Delete `⌦` = 117), Command+Delete (`⌘⌫`),
-        // and Shift/Shift+Command+Delete (`⇧⌫` / `⇧⌘⌫`) safe reversible deletion shortcuts.
+        // Option+Delete (`⌥⌫` / `⌥⌦` keep only winner in multi-frame group), and
+        // Shift/Shift+Command+Delete (`⇧⌫` / `⇧⌘⌫`) safe reversible deletion shortcuts.
         if event.keyCode == 51 || event.keyCode == 117 {
             let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+            if modifiers == [.option] {
+                if workspaceMode == .loupe, (selectedGroup?.count ?? 0) > 1 {
+                    if isCompareModeActive {
+                        LoupeCompareController.shared(for: self).keepWinnerAndDeleteRest(
+                            state: self,
+                            confirmLocalTrash: confirmLocalTrashWithDialog
+                        )
+                    } else {
+                        triggerKeepOnlySelectedInGroup(confirmLocalTrash: confirmLocalTrashWithDialog)
+                    }
+                    return true
+                }
+                return false
+            }
             if modifiers == [.shift] || modifiers == [.command, .shift] {
                 deleteAllRejectedAssets(confirmLocalTrash: confirmLocalTrashWithDialog)
                 return true
             }
             if modifiers.isEmpty || modifiers == [.command] {
                 deleteSelectedPhotoOrGroup(confirmLocalTrash: confirmLocalTrashWithDialog)
+                return true
+            }
+        }
+
+        let cleanModifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if cleanModifiers == [.command],
+           event.charactersIgnoringModifiers?.lowercased() == "a",
+           workspaceMode == .gallery || workspaceMode == .loupe {
+            selectAllVisibleInActiveWorkspace()
+            return true
+        }
+
+        if cleanModifiers == [.shift],
+           (event.keyCode == 123 || event.keyCode == 124 || event.keyCode == 125 || event.keyCode == 126) {
+            let delta = (event.keyCode == 123 || event.keyCode == 126) ? -1 : 1
+            if workspaceMode == .gallery {
+                let visible = filteredGroups
+                guard !visible.isEmpty else { return true }
+                let currentFocusIdx = selectedGroupID.flatMap { id in
+                    visible.firstIndex(where: { $0.id == id })
+                } ?? 0
+                let nextIdx = max(0, min(visible.count - 1, currentFocusIdx + delta))
+                if groupSelectionAnchorID == nil {
+                    groupSelectionAnchorID = selectedGroupID ?? visible[currentFocusIdx].id
+                }
+                handleGalleryGroupClick(visible[nextIdx], modifiers: [.shift])
+                return true
+            } else if workspaceMode == .loupe, (event.keyCode == 123 || event.keyCode == 124) {
+                let items = displayedFilmstripAssets
+                guard !items.isEmpty else { return true }
+                let currentFocusIdx = selectedAssetID.flatMap { id in
+                    items.firstIndex(where: { $0.id == id })
+                } ?? 0
+                let nextIdx = max(0, min(items.count - 1, currentFocusIdx + delta))
+                if assetSelectionAnchorID == nil {
+                    assetSelectionAnchorID = selectedAssetID ?? items[currentFocusIdx].id
+                }
+                handleFilmstripAssetClick(items[nextIdx], modifiers: [.shift])
                 return true
             }
         }
@@ -839,7 +930,7 @@ public final class KestrelAppState {
                 return true
             }
             return false
-        case 53:  // Escape -> Exit Compare, dismiss Subject Highlight, return from Loupe to Gallery, or clear Gallery filters/selection
+        case 53:  // Escape -> Exit Compare, dismiss Subject Highlight, collapse multi-selection, return from Loupe to Gallery, or clear Gallery filters/selection
             if isCompareModeActive {
                 isCompareModeActive = false
                 return true
@@ -849,10 +940,18 @@ public final class KestrelAppState {
                 return true
             }
             if workspaceMode == .loupe {
+                if selectedFilmstripPhotoCount > 1 {
+                    clearMultiSelection()
+                    return true
+                }
                 workspaceMode = .gallery
                 return true
             }
             if workspaceMode == .gallery {
+                if selectedGalleryGroupCount > 1 {
+                    clearMultiSelection()
+                    return true
+                }
                 if groupFilter != .all
                     || speciesFilterLabel != nil
                     || speciesFamilyFilterLabel != nil
@@ -1320,6 +1419,131 @@ public final class KestrelAppState {
         return assets
     }
 
+    /// Returns whether the given `PhotoGroup.id` is currently selected in `Gallery` mode,
+    /// consulting multi-selection (`selectedGroupIDs`) when non-empty and falling back to `selectedGroupID`.
+    ///
+    /// Args:
+    ///   groupID: Target `PhotoGroup.id` to test.
+    ///
+    /// Returns:
+    ///   `true` if `groupID` is selected in the active gallery selection.
+    public func isGroupSelected(_ groupID: String) -> Bool {
+        if !selectedGroupIDs.isEmpty {
+            return selectedGroupIDs.contains(groupID)
+        }
+        return selectedGroupID == groupID
+    }
+
+    /// Returns whether the given `PhotoAsset.id` is currently selected in `Loupe` / `FilmstripView`,
+    /// consulting multi-selection (`selectedAssetIDs`) when non-empty and falling back to `selectedAssetID`.
+    ///
+    /// Args:
+    ///   assetID: Target `PhotoAsset.id` to test.
+    ///
+    /// Returns:
+    ///   `true` if `assetID` is selected in the active filmstrip selection.
+    public func isAssetSelected(_ assetID: String) -> Bool {
+        if !selectedAssetIDs.isEmpty {
+            return selectedAssetIDs.contains(assetID)
+        }
+        return selectedAssetID == assetID
+    }
+
+    /// Ordered list of valid, currently selected `PhotoGroup.id` values, sorted by `filteredGroups`
+    /// display order first and followed by any remaining valid selected groups in `groups` order.
+    ///
+    /// Returns:
+    ///   Deduplicated valid `PhotoGroup.id` identifiers representing the active gallery selection.
+    public var effectiveSelectedGroupIDs: [String] {
+        let validMulti = selectedGroupIDs.filter { group(forID: $0) != nil }
+        let rawSet: Set<String>
+        if !validMulti.isEmpty {
+            rawSet = validMulti
+        } else if let gid = selectedGroupID, group(forID: gid) != nil {
+            rawSet = [gid]
+        } else {
+            return []
+        }
+
+        var ordered: [String] = []
+        ordered.reserveCapacity(rawSet.count)
+        var seen = Set<String>()
+        for grp in filteredGroups where rawSet.contains(grp.id) {
+            if seen.insert(grp.id).inserted {
+                ordered.append(grp.id)
+            }
+        }
+        if ordered.count < rawSet.count {
+            for grp in groups where rawSet.contains(grp.id) {
+                if seen.insert(grp.id).inserted {
+                    ordered.append(grp.id)
+                }
+            }
+        }
+        return ordered
+    }
+
+    /// Ordered list of valid, currently selected `PhotoAsset.id` values, sorted by `displayedFilmstripAssets`
+    /// display order first and followed by any remaining valid selected assets in `assets` order.
+    ///
+    /// Returns:
+    ///   Deduplicated valid `PhotoAsset.id` identifiers representing the active filmstrip selection.
+    public var effectiveSelectedAssetIDs: [String] {
+        let validMulti = selectedAssetIDs.filter { asset(forID: $0) != nil }
+        let rawSet: Set<String>
+        if !validMulti.isEmpty {
+            rawSet = validMulti
+        } else if let aid = selectedAssetID, asset(forID: aid) != nil {
+            rawSet = [aid]
+        } else {
+            return []
+        }
+
+        var ordered: [String] = []
+        ordered.reserveCapacity(rawSet.count)
+        var seen = Set<String>()
+        for item in displayedFilmstripAssets where rawSet.contains(item.id) {
+            if seen.insert(item.id).inserted {
+                ordered.append(item.id)
+            }
+        }
+        if ordered.count < rawSet.count {
+            for item in assets where rawSet.contains(item.id) {
+                if seen.insert(item.id).inserted {
+                    ordered.append(item.id)
+                }
+            }
+        }
+        return ordered
+    }
+
+    /// Flattened, deduplicated list of all `PhotoAsset.id` values contained across `effectiveSelectedGroupIDs`,
+    /// preserving group and member order.
+    ///
+    /// Returns:
+    ///   Ordered member `PhotoAsset.id` identifiers across all selected gallery groups.
+    public var selectedGalleryPhotoAssetIDs: [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for groupID in effectiveSelectedGroupIDs {
+            guard let grp = group(forID: groupID) else { continue }
+            for assetID in grp.assetIDs where seen.insert(assetID).inserted {
+                result.append(assetID)
+            }
+        }
+        return result
+    }
+
+    /// Number of valid `PhotoGroup` tiles currently selected in `Gallery` mode.
+    public var selectedGalleryGroupCount: Int {
+        effectiveSelectedGroupIDs.count
+    }
+
+    /// Number of valid `PhotoAsset` frames currently selected in `Loupe` / `FilmstripView`.
+    public var selectedFilmstripPhotoCount: Int {
+        effectiveSelectedAssetIDs.count
+    }
+
     public func asset(forID id: String?) -> PhotoAsset? {
         guard let id else { return nil }
         _ = assets.count
@@ -1355,6 +1579,67 @@ public final class KestrelAppState {
                 self.transientHUDMessage = nil
             }
         }
+    }
+
+    /// Surfaces a quiet 4.5-second actionable completion capsule when a background Focus Stack or
+    /// Panorama job finishes while the user is browsing another group or workspace mode.
+    ///
+    /// Args:
+    ///   groupID: Completed `PhotoGroup.id`.
+    ///   primaryAssetID: Optional primary member `PhotoAsset.id` fallback if group IDs re-partitioned.
+    ///   message: Concise completion label (e.g., `"Merged 120 Slices"`).
+    public func showCompletedMergeBanner(groupID: String, primaryAssetID: String?, message: String) {
+        mergeBannerDismissTask?.cancel()
+        let banner = CompletedMergeBanner(groupID: groupID, primaryAssetID: primaryAssetID, message: message)
+        completedMergeBanner = banner
+        mergeBannerDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(4500))
+            guard let self, !Task.isCancelled else { return }
+            if self.completedMergeBanner?.id == banner.id {
+                self.completedMergeBanner = nil
+            }
+        }
+    }
+
+    /// Dismisses any visible background-merge completion banner.
+    public func dismissCompletedMergeBanner() {
+        mergeBannerDismissTask?.cancel()
+        mergeBannerDismissTask = nil
+        completedMergeBanner = nil
+    }
+
+    /// Navigates directly to a running, queued, or completed Focus Stack / Panorama group in `Loupe`,
+    /// clearing conflicting view filters if the target group is currently filtered out and unhiding its merged master.
+    ///
+    /// Args:
+    ///   groupID: Target `PhotoGroup.id`.
+    ///   primaryAssetID: Fallback member `PhotoAsset.id` used to locate the group if re-partitioned.
+    public func jumpToMergedGroup(groupID: String, primaryAssetID: String?) {
+        dismissCompletedMergeBanner()
+        showBackgroundMergesPopover = false
+
+        var resolvedGroup = group(forID: groupID)
+        if resolvedGroup == nil, let primaryAssetID, let ownerID = owningGroupIDByAssetID[primaryAssetID] {
+            resolvedGroup = group(forID: ownerID)
+            // Re-associate cached result under the current owning group ID if needed.
+            if ownerID != groupID {
+                if let fs = focusStackResults[groupID], focusStackResults[ownerID] == nil {
+                    storeFocusStackResult(fs, for: ownerID)
+                }
+                if let pano = panoramaResults[groupID], panoramaResults[ownerID] == nil {
+                    storePanoramaResult(pano, for: ownerID)
+                }
+            }
+        }
+
+        guard let targetGroup = resolvedGroup else { return }
+        if !filteredGroups.contains(where: { $0.id == targetGroup.id }) {
+            clearAllFilters()
+        }
+        ContextualWorkflowController.shared(for: self).hiddenMergedGroupIDs.remove(targetGroup.id)
+        isCompareModeActive = false
+        selectGroup(targetGroup)
+        workspaceMode = .loupe
     }
 
     public func dismissError() {
@@ -1526,9 +1811,230 @@ public final class KestrelAppState {
     /// Args:
     ///   group: Target `PhotoGroup` to select, or `nil` to clear group selection.
     public func selectGroup(_ group: PhotoGroup?) {
+        if !isUpdatingMultiSelectionInternally {
+            selectedGroupIDs = group.map { [$0.id] } ?? []
+            groupSelectionAnchorID = group?.id
+        }
         selectedGroupID = group?.id
         if let targetID = group?.primaryAssetID {
             selectAsset(id: targetID, forceReload: false)
+        }
+    }
+
+    /// Handles a mouse click or `⇧-Arrow` range extension on a `Gallery` group tile using standard
+    /// macOS Finder / Apple Photos multi-selection semantics (`⌘-Click` disjoint toggle, `⇧-Click`
+    /// contiguous range, `⇧⌘-Click` additive range, or plain click single selection).
+    ///
+    /// Args:
+    ///   group: Clicked or keyboard-targeted `PhotoGroup`.
+    ///   modifiers: Active `NSEvent.ModifierFlags` captured from the click or keyboard event.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for macOS collection multi-selection interactions.
+    public func handleGalleryGroupClick(_ group: PhotoGroup, modifiers: NSEvent.ModifierFlags) {
+        releaseTextFocusForCanvasNavigation()
+        let cleanMods = modifiers.intersection([.command, .shift])
+
+        if cleanMods.contains(.shift) {
+            let visible = filteredGroups
+            let anchorID = groupSelectionAnchorID ?? selectedGroupID ?? group.id
+            if let aIdx = visible.firstIndex(where: { $0.id == anchorID }),
+               let tIdx = visible.firstIndex(where: { $0.id == group.id }) {
+                let rangeIDs = visible[min(aIdx, tIdx)...max(aIdx, tIdx)].map(\.id)
+                isUpdatingMultiSelectionInternally = true
+                defer { isUpdatingMultiSelectionInternally = false }
+                if cleanMods.contains(.command) {
+                    var base = selectedGroupIDs.isEmpty
+                        ? (selectedGroupID.map { Set([$0]) } ?? [])
+                        : selectedGroupIDs
+                    base.formUnion(rangeIDs)
+                    selectedGroupIDs = base
+                } else {
+                    selectedGroupIDs = Set(rangeIDs)
+                }
+                groupSelectionAnchorID = anchorID
+                selectedGroupID = group.id
+                if let primary = group.primaryAssetID {
+                    selectAsset(id: primary, forceReload: false)
+                }
+                selectedAssetIDs = group.primaryAssetID.map { [$0] } ?? []
+                assetSelectionAnchorID = group.primaryAssetID
+                return
+            }
+            selectGroup(group)
+            return
+        }
+
+        if cleanMods.contains(.command) {
+            isUpdatingMultiSelectionInternally = true
+            defer { isUpdatingMultiSelectionInternally = false }
+            var current = selectedGroupIDs.isEmpty
+                ? (selectedGroupID.map { Set([$0]) } ?? [])
+                : selectedGroupIDs
+            if current.contains(group.id) {
+                current.remove(group.id)
+                selectedGroupIDs = current
+                if current.isEmpty {
+                    selectedGroupID = nil
+                    groupSelectionAnchorID = nil
+                } else if selectedGroupID == group.id {
+                    let surviving = filteredGroups.first(where: { current.contains($0.id) })
+                        ?? current.compactMap { self.group(forID: $0) }.first
+                    selectedGroupID = surviving?.id
+                    groupSelectionAnchorID = surviving?.id
+                    if let p = surviving?.primaryAssetID {
+                        selectAsset(id: p, forceReload: false)
+                        selectedAssetIDs = [p]
+                        assetSelectionAnchorID = p
+                    }
+                } else if groupSelectionAnchorID == group.id {
+                    groupSelectionAnchorID = selectedGroupID
+                }
+            } else {
+                current.insert(group.id)
+                selectedGroupIDs = current
+                selectedGroupID = group.id
+                groupSelectionAnchorID = group.id
+                if let p = group.primaryAssetID {
+                    selectAsset(id: p, forceReload: false)
+                    selectedAssetIDs = [p]
+                    assetSelectionAnchorID = p
+                }
+            }
+            return
+        }
+
+        selectGroup(group)
+    }
+
+    /// Handles a mouse click or `⇧-Arrow` range extension on a `Loupe` / `FilmstripView` thumbnail using
+    /// standard macOS Finder / Apple Photos multi-selection semantics (`⌘-Click` disjoint toggle keeping at
+    /// least one active Loupe frame, `⇧-Click` contiguous range, `⇧⌘-Click` additive range, or plain click).
+    ///
+    /// Args:
+    ///   asset: Clicked or keyboard-targeted `PhotoAsset`.
+    ///   modifiers: Active `NSEvent.ModifierFlags` captured from the click or keyboard event.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for macOS filmstrip and detail-view selection behavior.
+    public func handleFilmstripAssetClick(_ asset: PhotoAsset, modifiers: NSEvent.ModifierFlags) {
+        releaseTextFocusForCanvasNavigation()
+        let cleanMods = modifiers.intersection([.command, .shift])
+        let items = displayedFilmstripAssets
+
+        if cleanMods.contains(.shift) {
+            let anchorID = assetSelectionAnchorID ?? selectedAssetID ?? asset.id
+            if let aIdx = items.firstIndex(where: { $0.id == anchorID }),
+               let tIdx = items.firstIndex(where: { $0.id == asset.id }) {
+                let rangeIDs = items[min(aIdx, tIdx)...max(aIdx, tIdx)].map(\.id)
+                isUpdatingMultiSelectionInternally = true
+                defer { isUpdatingMultiSelectionInternally = false }
+                if cleanMods.contains(.command) {
+                    var base = selectedAssetIDs.isEmpty
+                        ? (selectedAssetID.map { Set([$0]) } ?? [])
+                        : selectedAssetIDs
+                    base.formUnion(rangeIDs)
+                    selectedAssetIDs = base
+                } else {
+                    selectedAssetIDs = Set(rangeIDs)
+                }
+                assetSelectionAnchorID = anchorID
+                selectAsset(id: asset.id, forceReload: false)
+                return
+            }
+            selectAsset(id: asset.id)
+            return
+        }
+
+        if cleanMods.contains(.command) {
+            isUpdatingMultiSelectionInternally = true
+            defer { isUpdatingMultiSelectionInternally = false }
+            var current = selectedAssetIDs.isEmpty
+                ? (selectedAssetID.map { Set([$0]) } ?? [])
+                : selectedAssetIDs
+            if current.contains(asset.id) {
+                if current.count > 1 {
+                    current.remove(asset.id)
+                    selectedAssetIDs = current
+                    if selectedAssetID == asset.id {
+                        let nextID = items.first(where: { current.contains($0.id) })?.id ?? current.first
+                        if let nextID {
+                            selectAsset(id: nextID, forceReload: false)
+                        }
+                    }
+                    if assetSelectionAnchorID == asset.id {
+                        assetSelectionAnchorID = selectedAssetID
+                    }
+                }
+            } else {
+                current.insert(asset.id)
+                selectedAssetIDs = current
+                assetSelectionAnchorID = asset.id
+                selectAsset(id: asset.id, forceReload: false)
+            }
+            return
+        }
+
+        selectAsset(id: asset.id)
+    }
+
+    /// Selects all visible `PhotoGroup` tiles in `Gallery` mode or all visible `PhotoAsset` frames
+    /// in `Loupe` mode (`⌘A`).
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for the standard macOS Select All (`⌘A`) command.
+    public func selectAllVisibleInActiveWorkspace() {
+        switch workspaceMode {
+        case .gallery:
+            let visible = filteredGroups
+            guard !visible.isEmpty else { return }
+            isUpdatingMultiSelectionInternally = true
+            defer { isUpdatingMultiSelectionInternally = false }
+            selectedGroupIDs = Set(visible.map(\.id))
+            if selectedGroupID == nil || !selectedGroupIDs.contains(selectedGroupID!) {
+                selectedGroupID = visible[0].id
+                groupSelectionAnchorID = visible[0].id
+                if let p = visible[0].primaryAssetID {
+                    selectAsset(id: p, forceReload: false)
+                }
+            } else if groupSelectionAnchorID == nil {
+                groupSelectionAnchorID = selectedGroupID
+            }
+        case .loupe:
+            let items = displayedFilmstripAssets
+            guard !items.isEmpty else { return }
+            isUpdatingMultiSelectionInternally = true
+            defer { isUpdatingMultiSelectionInternally = false }
+            selectedAssetIDs = Set(items.map(\.id))
+            if selectedAssetID == nil || !selectedAssetIDs.contains(selectedAssetID!) {
+                selectAsset(id: items[0].id, forceReload: false)
+                assetSelectionAnchorID = items[0].id
+            } else if assetSelectionAnchorID == nil {
+                assetSelectionAnchorID = selectedAssetID
+            }
+        case .insights:
+            break
+        }
+    }
+
+    /// Clears gallery multi-selection in `Gallery` mode or collapses filmstrip multi-selection
+    /// to the active Loupe photo in `Loupe` mode (`Esc`).
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for dismissing multi-item selections with the Escape key.
+    public func clearMultiSelection() {
+        switch workspaceMode {
+        case .gallery:
+            selectedGroupID = nil
+        case .loupe:
+            selectedAssetIDs = selectedAssetID.map { [$0] } ?? []
+            assetSelectionAnchorID = selectedAssetID
+        case .insights:
+            break
         }
     }
 
@@ -1559,6 +2065,10 @@ public final class KestrelAppState {
     ///   isRapidScrub: When `true` (held arrow key `NSEvent.isARepeat`), displays Tier 1.5 scrub textures immediately
     ///     while debouncing heavy Tier 2 16-bit 4K RAW demosaicing until key repeat settles.
     public func selectAsset(id: String, forceReload: Bool = false, isRapidScrub: Bool = false) {
+        if !isUpdatingMultiSelectionInternally {
+            selectedAssetIDs = [id]
+            assetSelectionAnchorID = id
+        }
         guard forceReload || selectedAssetID != id else { return }
         let nav = resolvedFlatNavigation()
         if let prevID = selectedAssetID,
@@ -1576,6 +2086,10 @@ public final class KestrelAppState {
         if let owningGroupID = owningGroupIDByAssetID[id],
            selectedGroupID != owningGroupID {
             selectedGroupID = owningGroupID
+            if !isUpdatingMultiSelectionInternally {
+                selectedGroupIDs = [owningGroupID]
+                groupSelectionAnchorID = owningGroupID
+            }
         }
         if !isCompareModeActive {
             resetViewportTransform()
@@ -2006,6 +2520,16 @@ public final class KestrelAppState {
         }
         groups = nextGroups
 
+        selectedAssetIDs.subtract(deletedSet)
+        let survivingGroupIDSet = Set(groups.map(\.id))
+        selectedGroupIDs.formIntersection(survivingGroupIDSet)
+        if let anchor = assetSelectionAnchorID, deletedSet.contains(anchor) {
+            assetSelectionAnchorID = nil
+        }
+        if let gAnchor = groupSelectionAnchorID, !survivingGroupIDSet.contains(gAnchor) {
+            groupSelectionAnchorID = nil
+        }
+
         if let cand = compareCandidateAssetID, deletedSet.contains(cand) {
             compareCandidateAssetID = nil
         }
@@ -2013,9 +2537,13 @@ public final class KestrelAppState {
         if assets.isEmpty {
             selectedGroupID = nil
             selectedAssetID = nil
+            selectedGroupIDs.removeAll()
+            groupSelectionAnchorID = nil
+            selectedAssetIDs.removeAll()
+            assetSelectionAnchorID = nil
             isCompareModeActive = false
         } else if workspaceMode == .gallery {
-            if selectedGroupID != nil {
+            if selectedGroupID != nil || !selectedGroupIDs.isEmpty {
                 if let survivingGroup = nextNeighborGroupID.flatMap({ group(forID: $0) })
                     ?? filteredGroups.first
                     ?? groups.first {
@@ -2048,19 +2576,22 @@ public final class KestrelAppState {
         return deletedCount
     }
 
-    /// Deletes the selected group in `Gallery` mode or the selected single photo in `Loupe` mode (`⌫` / `⌦` / `⌘⌫`).
+    /// Deletes all currently selected groups in `Gallery` mode or all currently selected photos
+    /// in `Loupe` mode (`⌫` / `⌦` / `⌘⌫`).
     ///
     /// Args:
     ///   confirmLocalTrash: Whether to show a confirmation dialog for local filesystem photos.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for reversible batch deletion using Finder Trash and Apple Photos Recently Deleted.
     public func deleteSelectedPhotoOrGroup(confirmLocalTrash: Bool = true) {
         let targetIDs: [String]
         switch workspaceMode {
         case .gallery:
-            guard let group = selectedGroup else { return }
-            targetIDs = group.assetIDs
+            targetIDs = selectedGalleryPhotoAssetIDs
         case .loupe, .insights:
-            guard let id = selectedAssetID else { return }
-            targetIDs = [id]
+            targetIDs = effectiveSelectedAssetIDs
         }
         guard !targetIDs.isEmpty else { return }
         Task {
@@ -2077,6 +2608,91 @@ public final class KestrelAppState {
         guard !rejectedIDs.isEmpty else { return }
         Task {
             _ = await deleteAssets(ids: rejectedIDs, confirmLocalTrash: confirmLocalTrash)
+        }
+    }
+
+    /// Keeps a single winning photo in a multi-frame group (marking it `.picked`) and safely deletes
+    /// all other frames in that group to Apple Photos Recently Deleted or macOS Trash.
+    ///
+    /// Args:
+    ///   winnerAssetID: Optional winning `PhotoAsset.id`. Defaults to `selectedAssetID`, then the group's
+    ///     `recommendedAssetID` or `primaryAssetID`.
+    ///   groupID: Optional target `PhotoGroup.id`. Defaults to `selectedGroupID`.
+    ///   confirmLocalTrash: When `true`, shows a confirmation alert before moving local files to macOS Trash.
+    ///
+    /// Returns:
+    ///   Number of non-winner frames deleted from the group (`0` if cancelled or group has `< 2` frames).
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for reversible photo culling using Finder Trash and Apple Photos Recently Deleted.
+    @discardableResult
+    public func keepOnlyAssetInGroup(
+        winnerAssetID: String? = nil,
+        inGroupID groupID: String? = nil,
+        confirmLocalTrash: Bool = true
+    ) async -> Int {
+        let targetGroup = groupID.flatMap { group(forID: $0) } ?? selectedGroup
+        guard let targetGroup, targetGroup.count > 1 else { return 0 }
+
+        let selectedIfMember = selectedAssetID.flatMap { targetGroup.assetIDs.contains($0) ? $0 : nil }
+        let resolvedWinnerID = winnerAssetID
+            ?? selectedIfMember
+            ?? targetGroup.recommendedAssetID
+            ?? targetGroup.primaryAssetID
+        guard let winnerID = resolvedWinnerID, targetGroup.assetIDs.contains(winnerID) else {
+            return 0
+        }
+
+        let otherIDs = targetGroup.assetIDs.filter { $0 != winnerID }
+        guard !otherIDs.isEmpty else { return 0 }
+
+        if selectedGroupID == targetGroup.id && selectedAssetID != winnerID {
+            selectAsset(id: winnerID)
+        }
+
+        let deletedCount = await deleteAssets(ids: otherIDs, confirmLocalTrash: confirmLocalTrash)
+        guard deletedCount > 0 else { return 0 }
+
+        if asset(forID: winnerID)?.pickState != .picked {
+            setPickState(.picked, forAssetID: winnerID, advance: false)
+        }
+
+        isCompareModeActive = false
+        compareCandidateAssetID = nil
+
+        if asset(forID: winnerID) != nil, selectedAssetID != winnerID {
+            selectAsset(id: winnerID)
+        }
+
+        let isPhotoLibrary: Bool
+        if case .photoLibrary = asset(forID: winnerID)?.origin {
+            isPhotoLibrary = true
+        } else {
+            isPhotoLibrary = false
+        }
+        let frameNoun = deletedCount == 1 ? "Frame" : "Frames"
+        showTransientHUD("Kept Winner · Moved \(deletedCount) \(frameNoun) to \(isPhotoLibrary ? "Recently Deleted" : "Trash")")
+        return deletedCount
+    }
+
+    /// Synchronously triggers `keepOnlyAssetInGroup` from toolbar/HUD buttons or keyboard shortcuts (`⌥⌫`).
+    ///
+    /// Args:
+    ///   winnerAssetID: Optional winning `PhotoAsset.id` override (defaults to active selection).
+    ///   groupID: Optional target `PhotoGroup.id` override (defaults to `selectedGroupID`).
+    ///   confirmLocalTrash: Whether to prompt before moving local files to macOS Trash.
+    public func triggerKeepOnlySelectedInGroup(
+        winnerAssetID: String? = nil,
+        inGroupID groupID: String? = nil,
+        confirmLocalTrash: Bool = true
+    ) {
+        Task {
+            _ = await keepOnlyAssetInGroup(
+                winnerAssetID: winnerAssetID,
+                inGroupID: groupID,
+                confirmLocalTrash: confirmLocalTrash
+            )
         }
     }
 
@@ -3964,10 +4580,19 @@ public final class KestrelAppState {
                 let now = CFAbsoluteTimeGetCurrent()
                 if orderPos == 0 || (now - lastPublishTime) >= 0.30 {
                     let currentAssetID = self.selectedAssetID
+                    let previousGroupID = self.selectedGroupID
                     self.groups = groupsByChunk.flatMap { $0 }
                     if let currentAssetID,
                        let ownerGroupID = self.owningGroupIDByAssetID[currentAssetID] {
                         self.selectedGroupID = ownerGroupID
+                        if let previousGroupID, previousGroupID != ownerGroupID,
+                           self.selectedGroupIDs.contains(previousGroupID) {
+                            self.selectedGroupIDs.remove(previousGroupID)
+                            self.selectedGroupIDs.insert(ownerGroupID)
+                        }
+                        if self.groupSelectionAnchorID == previousGroupID {
+                            self.groupSelectionAnchorID = ownerGroupID
+                        }
                     }
                     lastPublishTime = now
                     hasUnpublishedGroupChanges = false
@@ -3980,10 +4605,19 @@ public final class KestrelAppState {
 
             if hasUnpublishedGroupChanges, self.sourceGeneration == generation, !Task.isCancelled {
                 let currentAssetID = self.selectedAssetID
+                let previousGroupID = self.selectedGroupID
                 self.groups = groupsByChunk.flatMap { $0 }
                 if let currentAssetID,
                    let ownerGroupID = self.owningGroupIDByAssetID[currentAssetID] {
                     self.selectedGroupID = ownerGroupID
+                    if let previousGroupID, previousGroupID != ownerGroupID,
+                       self.selectedGroupIDs.contains(previousGroupID) {
+                        self.selectedGroupIDs.remove(previousGroupID)
+                        self.selectedGroupIDs.insert(ownerGroupID)
+                    }
+                    if self.groupSelectionAnchorID == previousGroupID {
+                        self.groupSelectionAnchorID = ownerGroupID
+                    }
                 }
                 hasUnpublishedGroupChanges = false
             }
@@ -4471,6 +5105,10 @@ public final class KestrelAppState {
         decodeTask = nil
         hudDismissTask?.cancel()
         hudDismissTask = nil
+        mergeBannerDismissTask?.cancel()
+        mergeBannerDismissTask = nil
+        completedMergeBanner = nil
+        showBackgroundMergesPopover = false
         cancelWildlifeScan()
         ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)
         InspectorSpeciesController.shared(for: self).cancelActiveTasks()
@@ -4506,7 +5144,10 @@ public final class KestrelAppState {
         isDetectingSubjectBox = false
         refinedSubjectBoxAssetIDs.removeAll()
         decodeTask?.cancel()
-        ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)
+        // Allow in-flight background Focus Stack / Panorama merges (e.g., 120-slice stacks) to continue
+        // across Apple Photos sub-album switches; only `cancelAllBackgroundTasks()` aborts them on teardown.
+        let workflow = ContextualWorkflowController.shared(for: self)
+        let hasInFlightMerges = workflow.isMergingFocusStack || workflow.isStitchingPanorama
         InspectorSpeciesController.shared(for: self).cancelActiveTasks()
         LoupeCompareController.shared(for: self).teardown()
         thumbnailTasks.values.forEach { $0.cancel() }
@@ -4518,12 +5159,14 @@ public final class KestrelAppState {
         services.imageRenderer.clearCaches()
         assets = []
         groups = []
-        focusStackLRUOrder.removeAll()
-        panoramaLRUOrder.removeAll()
+        if !hasInFlightMerges {
+            focusStackLRUOrder.removeAll()
+            panoramaLRUOrder.removeAll()
+            focusStackResults.removeAll()
+            panoramaResults.removeAll()
+        }
         speciesPredictionLRUOrder.removeAll()
-        focusStackResults.removeAll()
         excludedFocusSliceIDs.removeAll()
-        panoramaResults.removeAll()
         speciesPredictions.removeAll()
         insightsDrilldownFilter = nil
         speciesFilterLabel = nil
@@ -4536,5 +5179,9 @@ public final class KestrelAppState {
         compareCandidateAssetID = nil
         selectedGroupID = nil
         selectedAssetID = nil
+        selectedGroupIDs.removeAll()
+        groupSelectionAnchorID = nil
+        selectedAssetIDs.removeAll()
+        assetSelectionAnchorID = nil
     }
 }

@@ -278,21 +278,29 @@ final class LoupeCompareController {
         state.showTransientHUD("Swapped Candidate")
     }
 
+    /// Resolves the winning photo ID according to the currently selected `winnerSide` pane.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    ///
+    /// Returns:
+    ///   The winning `PhotoAsset.id`, falling back to the opposite pane if unavailable.
+    func resolvedWinnerAssetID(for state: KestrelAppState) -> String? {
+        let candidateID = validCandidateID(for: state)
+        switch winnerSide {
+        case .candidate:
+            return candidateID ?? state.selectedAssetID
+        case .challenger:
+            return state.selectedAssetID ?? candidateID
+        }
+    }
+
     /// Marks the active winner frame as `.picked` (with Undo registration) and exits Compare Mode.
     ///
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     func pickWinnerAndExit(state: KestrelAppState) {
-        let candidateID = validCandidateID(for: state)
-        let winnerID: String?
-        switch winnerSide {
-        case .candidate:
-            winnerID = candidateID ?? state.selectedAssetID
-        case .challenger:
-            winnerID = state.selectedAssetID ?? candidateID
-        }
-
-        if let winnerID {
+        if let winnerID = resolvedWinnerAssetID(for: state) {
             let wasAlreadyPicked = state.asset(forID: winnerID)?.pickState == .picked
             state.setPickState(.picked, forAssetID: winnerID, advance: false)
             if wasAlreadyPicked {
@@ -305,6 +313,25 @@ final class LoupeCompareController {
 
         state.isCompareModeActive = false
         state.compareCandidateAssetID = nil
+    }
+
+    /// Keeps the active winner frame (marking it `.picked`) and safely moves all other frames in the
+    /// group to Apple Photos Recently Deleted or macOS Trash.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    ///   confirmLocalTrash: When `true`, shows a confirmation alert before moving local files to macOS Trash.
+    ///
+    /// Note:
+    ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    ///   for reversible photo culling from a 2-up compare session.
+    func keepWinnerAndDeleteRest(state: KestrelAppState, confirmLocalTrash: Bool = true) {
+        let winnerID = resolvedWinnerAssetID(for: state)
+        state.triggerKeepOnlySelectedInGroup(
+            winnerAssetID: winnerID,
+            inGroupID: state.selectedGroupID,
+            confirmLocalTrash: confirmLocalTrash
+        )
     }
 }
 
@@ -544,6 +571,22 @@ public struct LoupeCompareView: View {
             .controlSize(.small)
             .keyboardShortcut(.return, modifiers: [])
             .help("Pick the selected winner frame and exit Compare Mode (Return)")
+
+            if (state.selectedGroup?.count ?? 0) > 1 {
+                Button {
+                    controller.keepWinnerAndDeleteRest(
+                        state: state,
+                        confirmLocalTrash: state.confirmLocalTrashWithDialog
+                    )
+                } label: {
+                    Label("Keep Only Winner", systemImage: "checkmark.circle.badge.xmark")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Keep the selected winner and move the rest of this group to Recently Deleted / Trash (⌥⌫)")
+                .accessibilityLabel("Keep only winner and delete rest of burst")
+            }
 
             Button {
                 state.isCompareModeActive = false

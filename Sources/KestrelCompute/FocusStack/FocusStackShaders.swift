@@ -10,9 +10,11 @@ public enum FocusStackShaders {
     /// Complete MSL source implementing:
     /// - Anti-ringing Catmull-Rom bicubic slice warping with feathered border validity masks.
     /// - Symmetric 4-tap Gaussian pyramid downsampling.
-    /// - Multi-cue Modified-Laplacian + Tenengrad + band-magnitude focus energy extraction.
+    /// - Multi-cue Modified-Laplacian + Tenengrad + band-magnitude level-0 focus energy extraction
+    ///   with max-preserving fine-to-coarse energy propagation across all pyramid levels.
     /// - Separable 9-tap Gaussian spatial-consistency smoothing.
-    /// - Numerically stable online weighted Laplacian pyramid accumulation and winner tracking.
+    /// - Peak-forgetting, sub-peak bokeh-gated online weighted Laplacian pyramid accumulation
+    ///   and winner tracking.
     /// - Exact Burt-Adelson pyramid collapse reconstruction.
     /// - 16-bit Display P3 master finalization and perceptually distinct Source Coverage Map rendering.
     public static let source: String = """
@@ -133,16 +135,19 @@ public enum FocusStackShaders {
         return sanitizeRGB(coarseTex.sample(linearClamp, uv).rgb);
     }
 
-    /// Clears running pyramid accumulator textures and winner-tracking buffers before streaming.
+    /// Clears running pyramid accumulator textures and per-level peak focus energy (`bestEnergy = -1`)
+    /// before streaming.
     kernel void focusStackClearLevel(
         texture2d<float, access::write> accumBand [[texture(0)]],
         texture2d<float, access::write> accumWeight [[texture(1)]],
+        texture2d<float, access::write> bestEnergy [[texture(2)]],
         constant LevelSizeUniforms &u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
         if (gid.x >= u.levelSize.x || gid.y >= u.levelSize.y) return;
         accumBand.write(float4(0.0, 0.0, 0.0, 0.0), gid);
         accumWeight.write(float4(0.0, 0.0, 0.0, 0.0), gid);
+        bestEnergy.write(float4(-1.0, 0.0, 0.0, 0.0), gid);
     }
 
     /// Clears level-0 winner tracking buffers (`bestEnergy = -1`, `winnerIndex = 0`).
@@ -273,6 +278,54 @@ public enum FocusStackShaders {
         outEnergy.write(float4(max(energy, 0.0), 0.0, 0.0, 0.0), gid);
     }
 
+    /// Propagates fine-scale smoothed focus energy down to a coarser pyramid level using a
+    /// max-preserving hybrid (55% inner 2x2 maximum + 45% symmetric 4x4 binomial average)
+    /// weighted by the coarser level's feathered validity mask.
+    kernel void focusStackDownsampleEnergy(
+        texture2d<float, access::read> srcEnergy [[texture(0)]],
+        texture2d<float, access::read> currLevel [[texture(1)]],
+        texture2d<float, access::write> dstEnergy [[texture(2)]],
+        constant LevelSizeUniforms &u [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        // Note: u.levelSize is dstSize, u.coarseSize is srcSize for this kernel.
+        if (gid.x >= u.levelSize.x || gid.y >= u.levelSize.y) return;
+
+        float valid = clamp(currLevel.read(gid).a, 0.0, 1.0);
+        if (valid <= 1e-5) {
+            dstEnergy.write(float4(0.0, 0.0, 0.0, 0.0), gid);
+            return;
+        }
+
+        constexpr float w[4] = { 0.125, 0.375, 0.375, 0.125 };
+        float2 scale = float2(u.coarseSize) / float2(u.levelSize);
+        float2 center = (float2(gid) + 0.5) * scale - 0.5;
+        int baseX = int(floor(center.x)) - 1;
+        int baseY = int(floor(center.y)) - 1;
+        int maxX = int(u.coarseSize.x) - 1;
+        int maxY = int(u.coarseSize.y) - 1;
+
+        float avgE = 0.0;
+        float maxE = 0.0;
+        for (int dy = 0; dy < 4; ++dy) {
+            int sy = clamp(baseY + dy, 0, maxY);
+            float wy = w[dy];
+            float rowAvg = 0.0;
+            for (int dx = 0; dx < 4; ++dx) {
+                int sx = clamp(baseX + dx, 0, maxX);
+                float e = max(srcEnergy.read(uint2(uint(sx), uint(sy))).r, 0.0);
+                rowAvg += e * w[dx];
+                if ((dx == 1 || dx == 2) && (dy == 1 || dy == 2)) {
+                    maxE = max(maxE, e);
+                }
+            }
+            avgE += rowAvg * wy;
+        }
+
+        float propagated = (0.55 * maxE + 0.45 * avgE) * valid;
+        dstEnergy.write(float4(max(propagated, 0.0), 0.0, 0.0, 0.0), gid);
+    }
+
     /// Separable 9-tap horizontal Gaussian blur for spatial focus-weight consistency.
     kernel void focusStackBlurEnergyH(
         texture2d<float, access::read> srcEnergy [[texture(0)]],
@@ -320,8 +373,9 @@ public enum FocusStackShaders {
     }
 
     /// Accumulates one slice's Laplacian band (computed on the fly) or base level into the
-    /// running weighted-mean pyramid using online Welford-style normalization to prevent
-    /// `.rgba16Float` overflow/underflow across arbitrary slice counts.
+    /// running weighted-mean pyramid using peak-forgetting decay, sub-peak bokeh gating, and
+    /// online Welford-style normalization so deep stacks (100+ slices) preserve single-slice
+    /// contrast and chromaticity without `.rgba16Float` overflow/underflow.
     kernel void focusStackAccumulateLevel(
         texture2d<float, access::read> currLevel [[texture(0)]],
         texture2d<float, access::sample> coarseLevel [[texture(1)]],
@@ -346,25 +400,51 @@ public enum FocusStackShaders {
         }
 
         float e = max(smoothedEnergy.read(gid).r, 0.0);
-        float w = valid * pow(e + u.energyEpsilon, u.weightPower);
-
+        float best = bestEnergy.read(gid).r;
         float oldW = accumWeight.read(gid).r;
+        // Scale (e + epsilon) by 1000.0 so pow(..., 4.5) stays squarely within Float32 normal
+        // range even in completely uniform regions (e == 0); the constant factor cancels in alpha.
+        float w = valid * pow((e + u.energyEpsilon) * 1000.0, u.weightPower);
+
+        if (best < 0.0) {
+            // Case A: First valid slice at this pixel. Feathered border pixels seed a conservative
+            // energy so a clean interior slice naturally supersedes them.
+            float initBest = (valid > 0.5) ? e : (e * valid);
+            bestEnergy.write(float4(initBest, 0.0, 0.0, 0.0), gid);
+            if (u.updateWinner != 0) {
+                winnerIndex.write(uint4(u.sliceIndex, 0, 0, 0), gid);
+            }
+            oldW = 0.0;
+        } else if (e > best && valid > 0.5) {
+            // Case B: A sharper slice arrived — exponentially decay previously accumulated blurrier
+            // weight (ratio^6) so pre-peak bokeh slices are forgotten immediately.
+            float ratio = clamp((best + u.energyEpsilon) / (e + u.energyEpsilon), 0.0, 1.0);
+            float r2 = ratio * ratio;
+            float decay = r2 * r2 * r2;
+            oldW *= decay;
+            bestEnergy.write(float4(e, 0.0, 0.0, 0.0), gid);
+            if (u.updateWinner != 0) {
+                winnerIndex.write(uint4(u.sliceIndex, 0, 0, 0), gid);
+            }
+        } else {
+            // Case C: Less-sharp or equally flat slice — gate out trailing bokeh below 22% of peak
+            // while smoothly blending adjacent focal planes (>= 50%) and uniform areas (ratio == 1).
+            float ratio = clamp((e + u.energyEpsilon) / (best + u.energyEpsilon), 0.0, 1.0);
+            float gate = smoothstep(0.22, 0.50, ratio);
+            w *= gate;
+        }
+
+        if (w <= 1e-20 && oldW > 0.0) {
+            return;
+        }
+
         float newW = oldW + w;
-        float alpha = w / max(newW, 1e-30);
+        float alpha = (newW > 1e-25) ? (w / newW) : 0.0;
         float3 oldVal = sanitizeRGB(accumBand.read(gid).rgb);
-        float3 newVal = oldVal + alpha * (bandValue - oldVal);
+        float3 newVal = (oldW <= 1e-25) ? bandValue : (oldVal + alpha * (bandValue - oldVal));
 
         accumBand.write(float4(newVal, 1.0), gid);
         accumWeight.write(float4(newW, 0.0, 0.0, 0.0), gid);
-
-        if (u.updateWinner != 0 && valid > 0.5) {
-            float score = e * valid;
-            float best = bestEnergy.read(gid).r;
-            if (score > best || best < 0.0) {
-                bestEnergy.write(float4(score, 0.0, 0.0, 0.0), gid);
-                winnerIndex.write(uint4(u.sliceIndex, 0, 0, 0), gid);
-            }
-        }
     }
 
     /// Reconstructs one pyramid level by expanding the coarser reconstructed level and adding

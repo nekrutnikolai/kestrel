@@ -127,20 +127,65 @@ public struct MetalImageViewport: NSViewRepresentable {
             }
         }
 
+        /// Resigns active text-field focus (`NSText` / `NSTextView`, such as `NSSearchField`'s field
+        /// editor after `⌘F` search) so trackpad and pointer gestures on the Loupe canvas immediately
+        /// return keyboard focus to photo browsing per Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines).
+        private func resignTextFieldFocusIfNeeded() {
+            if let responder = window?.firstResponder,
+               responder is NSText || responder is NSTextView {
+                window?.makeFirstResponder(nil)
+            }
+        }
+
+        /// Handles trackpad pinch-to-zoom magnification gestures on the Loupe canvas.
+        ///
+        /// Resigns active text-field focus before applying exponential zoom per Apple's Human
+        /// Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+        /// so keyboard navigation responds immediately after trackpad interaction.
+        ///
+        /// Args:
+        ///   event: AppKit magnification gesture event delivered to the Metal viewport.
         public override func magnify(with event: NSEvent) {
+            resignTextFieldFocusIfNeeded()
             coordinator?.applyExponentialZoom(exponentDelta: Float(event.magnification), in: self)
         }
 
+        /// Handles 120 Hz two-finger trackpad panning (including inertial momentum phases),
+        /// discrete scroll-wheel panning, and modifier-scroll exponential zoom (`⌥`/`⌘` + scroll).
+        ///
+        /// Preserves exact `1:1` point tracking for precision trackpads
+        /// (`hasPreciseScrollingDeltas == true`) and scales line-based external mouse wheels by
+        /// `10.0` points per step per Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines).
+        ///
+        /// Args:
+        ///   event: AppKit scroll-wheel event delivered to the Metal viewport.
+        ///
+        /// Note:
+        ///   Zero-delta events (such as momentum termination packets) are ignored to avoid
+        ///   redundant draw invalidations.
         public override func scrollWheel(with event: NSEvent) {
             if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
                 let step = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06)
+                if (coordinator?.parent.zoomScale ?? 1.0) > 1.005 || abs(step) > 0.0001 {
+                    resignTextFieldFocusIfNeeded()
+                }
                 coordinator?.applyExponentialZoom(exponentDelta: step, in: self)
             } else {
+                let scale: Float = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
+                let deltaPointsX = Float(event.scrollingDeltaX) * scale
+                let deltaPointsY = Float(event.scrollingDeltaY) * scale
+                guard abs(deltaPointsX) >= 0.01 || abs(deltaPointsY) >= 0.01 else { return }
+
+                if (coordinator?.parent.zoomScale ?? 1.0) > 1.005 {
+                    resignTextFieldFocusIfNeeded()
+                }
                 let w = max(Float(bounds.width), 1)
                 let h = max(Float(bounds.height), 1)
                 coordinator?.applyPanDelta(
-                    dx: Float(event.scrollingDeltaX) * 2.0 / w,
-                    dy: -Float(event.scrollingDeltaY) * 2.0 / h,
+                    dx: deltaPointsX * 2.0 / w,
+                    dy: -deltaPointsY * 2.0 / h,
                     in: self
                 )
             }
@@ -156,10 +201,7 @@ public struct MetalImageViewport: NSViewRepresentable {
         /// Args:
         ///   event: AppKit mouse-down event delivered to the Metal viewport.
         public override func mouseDown(with event: NSEvent) {
-            if let responder = window?.firstResponder,
-               responder is NSText || responder is NSTextView {
-                window?.makeFirstResponder(nil)
-            }
+            resignTextFieldFocusIfNeeded()
             if event.clickCount == 2 {
                 coordinator?.handleDoubleClick()
                 lastDragPoint = nil
@@ -225,6 +267,16 @@ public struct MetalImageViewport: NSViewRepresentable {
             )
         }
 
+        /// Applies an exponential magnification delta, clamps pan offsets, and triggers an
+        /// immediate ProMotion 120 Hz Metal redraw on the current event tick.
+        ///
+        /// Designed per Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines) for responsive,
+        /// non-inverting pinch and modifier-scroll zoom on macOS photo canvases.
+        ///
+        /// Args:
+        ///   exponentDelta: Signed exponential zoom step clamped to `[-1.2, 1.2]`.
+        ///   view: Target `MTKView` whose drawable receives an immediate `needsDisplay` schedule.
         func applyExponentialZoom(exponentDelta: Float, in view: MTKView) {
             // Exponential zoom `zoom * exp(delta)` prevents negative inversion on fast scroll flicks.
             let clampedDelta = max(-1.2, min(1.2, exponentDelta))
@@ -234,20 +286,37 @@ public struct MetalImageViewport: NSViewRepresentable {
             parent.panOffset = (nextZoom <= 1.005)
                 ? .zero
                 : clampPan(parent.panOffset, zoom: nextZoom, fitScale: fitScale)
+            view.needsDisplay = true
 
             if nextZoom >= 1.8 {
                 parent.onHighZoomRequested()
             }
         }
 
+        /// Applies an NDC pan delta clamped to the visible image bounds and schedules an
+        /// immediate ProMotion 120 Hz Metal redraw without waiting for SwiftUI `updateNSView`.
+        ///
+        /// Designed per Apple's Human Interface Guidelines
+        /// (https://developer.apple.com/design/human-interface-guidelines) for smooth two-finger
+        /// trackpad panning with inertial momentum and drag panning on zoomed media canvases.
+        ///
+        /// Args:
+        ///   dx: Horizontal pan delta in normalized device coordinates.
+        ///   dy: Vertical pan delta in normalized device coordinates.
+        ///   view: Target `MTKView` whose drawable receives an immediate `needsDisplay` schedule.
         func applyPanDelta(dx: Float, dy: Float, in view: MTKView) {
             guard parent.zoomScale > 1.005 else {
-                parent.panOffset = .zero
+                if parent.panOffset != .zero {
+                    parent.panOffset = .zero
+                    view.needsDisplay = true
+                }
                 return
             }
             let fitScale = computeFitScale(in: view)
             let candidate = SIMD2<Float>(parent.panOffset.x + dx, parent.panOffset.y + dy)
-            parent.panOffset = clampPan(candidate, zoom: parent.zoomScale, fitScale: fitScale)
+            let clamped = clampPan(candidate, zoom: parent.zoomScale, fitScale: fitScale)
+            parent.panOffset = clamped
+            view.needsDisplay = true
         }
 
         func handleDoubleClick() {
