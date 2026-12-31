@@ -138,18 +138,21 @@ enum KestrelUIExperienceChecks {
     // MARK: - Check 2: Gallery -> Loupe -> 2-Up Locked Compare -> Triage Journey
 
     /// Exercises the keyboard-driven culling workflow from `Gallery` into `Loupe` and `2-Up Compare`,
-    /// verifying locked `2.4x` zoom/pan, strict burst confinement, `P` pick-and-advance, and two-stage `Escape`.
+    /// verifying locked `2.4x` zoom/pan, strict burst confinement, `P` pick-and-advance, two-stage `Escape`,
+    /// cross-group Compare candidate isolation, and continuous Loupe `←`/`→` arrow-key navigation with search-focus release.
     ///
     /// Returns:
-    ///   Concise diagnostic summary of the compare & triage user journey.
+    ///   Concise diagnostic summary of the compare, isolation, and Loupe navigation user journey.
     ///
     /// Throws:
     ///   `KestrelVerifyRunner.CheckFailure` if keyboard events fail to drive mode transitions,
-    ///   zoom/pan unlocks across challengers, or arrow navigation escapes the active 4-frame burst.
+    ///   zoom/pan unlocks across challengers, Compare candidate state leaks across groups, or stuck search focus
+    ///   blocks continuous Loupe `←`/`→` stepping across group boundaries.
     ///
     /// Note:
     ///   Validates modal hierarchy exit semantics (`Escape` pops Compare before returning from Loupe
-    ///   to Gallery) per Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    ///   to Gallery), cross-group Compare isolation, and reliable canvas keyboard focus per Apple's
+    ///   Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
     static func testGalleryLoupeCompareTriageJourney() async throws -> String {
         let harness = try HostedWindowHarness(services: MockKestrelServices.make())
         defer { harness.teardown() }
@@ -286,7 +289,60 @@ enum KestrelUIExperienceChecks {
             "Second Escape in Loupe must return to .gallery"
         )
 
-        return "Gallery->Loupe->Compare 2.4x locked, 4-frame confined, Pick b3->b4, 2x Esc->Gallery"
+        // 5. Cross-Group Compare Isolation: re-enter Compare ('C') on g-burst (candidate b1), then switch
+        //    to g-post; Compare must automatically exit and clear compareCandidateAssetID so b1 never leaks.
+        harness.state.selectGroup(gBurst)
+        harness.state.workspaceMode = .loupe
+        await harness.pumpLayout(milliseconds: 30)
+        await harness.sendKey(characters: "c", keyCode: 8)
+        await harness.pumpLayout(milliseconds: 50)
+        try KestrelVerifyRunner.expect(
+            harness.state.isCompareModeActive && harness.state.compareCandidateAssetID == "b1",
+            "Re-entering Compare on g-burst expected candidate b1 (active=\(harness.state.isCompareModeActive), candidate=\(String(describing: harness.state.compareCandidateAssetID)))"
+        )
+
+        harness.state.selectGroup(gPost)
+        await harness.pumpLayout(milliseconds: 30)
+        try KestrelVerifyRunner.expect(
+            harness.state.selectedGroupID == "g-post"
+                && !harness.state.isCompareModeActive
+                && harness.state.compareCandidateAssetID == nil,
+            "Switching selectedGroupID to g-post must exit Compare and clear compareCandidateAssetID (active=\(harness.state.isCompareModeActive), candidate=\(String(describing: harness.state.compareCandidateAssetID)))"
+        )
+
+        // 6. Continuous Loupe ←/→ Arrow-Key Navigation & Search-Focus Release:
+        //    Simulate stuck search focus in Gallery, switch workspaceMode = .loupe on g-pre ("pre-single"),
+        //    assert isSearchFieldFocused clears automatically, and step freely across group boundaries.
+        harness.state.workspaceMode = .gallery
+        harness.state.selectGroup(gPre)
+        harness.state.isSearchFieldFocused = true
+        await harness.pumpLayout(milliseconds: 20)
+
+        harness.state.workspaceMode = .loupe
+        await harness.pumpLayout(milliseconds: 30)
+        try KestrelVerifyRunner.expect(
+            harness.state.isSearchFieldFocused == false
+                && harness.state.selectedGroupID == "g-pre"
+                && harness.state.selectedAssetID == "pre-single",
+            "Switching workspaceMode = .loupe must clear stuck search focus on pre-single (focused=\(harness.state.isSearchFieldFocused), asset=\(String(describing: harness.state.selectedAssetID)))"
+        )
+
+        let expectedLoupeWalk: [(char: String, keyCode: UInt16, assetID: String, groupID: String)] = [
+            ("\u{F703}", 124, "b1", "g-burst"),
+            ("\u{F703}", 124, "b2", "g-burst"),
+            ("\u{F702}", 123, "b1", "g-burst"),
+            ("\u{F702}", 123, "pre-single", "g-pre")
+        ]
+        for (idx, step) in expectedLoupeWalk.enumerated() {
+            await harness.sendKey(characters: step.char, keyCode: step.keyCode)
+            await harness.pumpLayout(milliseconds: 20)
+            try KestrelVerifyRunner.expect(
+                harness.state.selectedAssetID == step.assetID && harness.state.selectedGroupID == step.groupID,
+                "Loupe arrow step \(idx + 1) expected \(step.assetID) (\(step.groupID)), got \(String(describing: harness.state.selectedAssetID)) (\(String(describing: harness.state.selectedGroupID)))"
+            )
+        }
+
+        return "Gallery->Loupe->Compare 2.4x locked, 4-frame confined, Pick b3->b4, 2x Esc->Gallery, cross-group Compare isolation & Loupe ←/→ walk OK"
     }
 
     // MARK: - Check 3: Contextual Merge Workflows + Burst Species Apply & Undo/Redo
@@ -1650,8 +1706,9 @@ enum KestrelUIExperienceChecks {
     /// Validates the decluttered Apple Photos–style sidebar, top-toolbar wildlife scan progress ring / rolling ETA /
     /// popover modal guard / stop cancellation, interactive `⌘F` search focus guard + multi-layer biological/scene search,
     /// `MultiSignalGroupingService`'s burst-by-default vs locked-frame focus-bracket classification, Gallery Info Inspector
-    /// auto-collapse, bare `Delete` (`⌫`) Trash removal with `⌘F` search focus guard, and Info Inspector species click
-    /// mounting the Loupe animal bounding-box & species callout overlay.
+    /// auto-collapse, bare `Delete` (`⌫`) Trash removal with `⌘F` search focus guard, Info Inspector species click
+    /// mounting the Loupe animal bounding-box & species callout overlay, whole-gallery optical EXIF indexing, and
+    /// in-app misidentification feedback with persistent `SidecarCatalog` `groupKindOverride` & feedback logging.
     ///
     /// Returns:
     ///   Concise diagnostic summary of all interactive macOS user-motion sub-journeys.
@@ -1660,12 +1717,14 @@ enum KestrelUIExperienceChecks {
     ///   `KestrelVerifyRunner.CheckFailure` if raw Latin families leak into the left sidebar, toolbar progress/ETA/cancel
     ///   misbehaves, single-key shortcuts or bare `Delete` mutate state while search is focused, biological search queries
     ///   mismatch, a 4-frame handheld burst misclassifies as `.focusBracket`, entering Gallery leaves the Info Inspector open,
-    ///   bare `Delete` fails to trash the selected temp asset, or the Loupe subject highlight overlay fails to mount/dismiss.
+    ///   bare `Delete` fails to trash the selected temp asset, the Loupe subject highlight overlay fails to mount/dismiss,
+    ///   or group/species misidentification feedback fails to persist in `SidecarCatalog`.
     ///
     /// Note:
     ///   Enforces Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
     ///   for uncluttered sidebar navigation, transparent cancellable toolbar progress, non-destructive search focus guards,
-    ///   maximum grid canvas space, reversible Finder Trash deletion, and on-demand subject callout overlays.
+    ///   maximum grid canvas space, reversible Finder Trash deletion, on-demand subject callout overlays, and respectful
+    ///   one-click user overrides of automated classifications.
     @MainActor
     static func testDeclutteredSidebarToolbarProgressSearchAndBurstDefaultJourney() async throws -> String {
         let tempDir = FileManager.default.temporaryDirectory
@@ -2331,7 +2390,87 @@ enum KestrelUIExperienceChecks {
             "Expected 0 additional PhotoKit optical calls on warm SQLite reload, got \(deferredOpticsSource.opticalLoadCalls - callsAfterColdIndex)"
         )
 
-        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Loupe species box & whole-gallery EXIF Insights verified"
+        // --- I. In-App Misidentification Feedback & Persistent SidecarCatalog Overrides ---
+        let panoTargetIdx = try unwrap(
+            opticsHarness.state.groups.firstIndex(where: { $0.assetIDs.count >= 2 }),
+            "Expected multi-frame Canon group on opticsHarness for misidentification feedback check"
+        )
+        opticsHarness.state.groups[panoTargetIdx].kind = .panorama
+        let misclassifiedPanoGroup = opticsHarness.state.groups[panoTargetIdx]
+        let panoAssetIDs = misclassifiedPanoGroup.assetIDs
+        let firstPanoAssetID = try unwrap(panoAssetIDs.first, "Misclassified panorama group has no member assets")
+        if let firstAssetIdx = opticsHarness.state.assets.firstIndex(where: { $0.id == firstPanoAssetID }) {
+            opticsHarness.state.assets[firstAssetIdx].speciesLabel = "Ring-tailed Lemur"
+        }
+
+        // Stage a second misclassified panorama group (ph-opt-5 & ph-opt-6) to exercise bulk conversion alongside targeted flag.
+        let bulkPanoAssetIDs = ["ph-opt-5", "ph-opt-6"]
+        var feedbackGroups = opticsHarness.state.groups.filter { group in
+            !group.assetIDs.contains(where: { bulkPanoAssetIDs.contains($0) })
+        }
+        feedbackGroups.append(PhotoGroup(id: "g-bulk-pano", kind: .panorama, assetIDs: bulkPanoAssetIDs))
+        opticsHarness.state.groups = feedbackGroups
+
+        let flaggedPano = opticsHarness.state.flagGroupMisclassification(
+            misclassifiedPanoGroup,
+            correctedKind: .burst,
+            note: "Handheld panning burst"
+        )
+        try KestrelVerifyRunner.expect(
+            flaggedPano
+                && opticsHarness.state.group(forID: misclassifiedPanoGroup.id)?.kind == .burst
+                && panoAssetIDs.allSatisfy { opticsHarness.state.asset(forID: $0)?.groupKindOverride == .burst },
+            "flagGroupMisclassification failed to reclassify .panorama -> .burst and lock groupKindOverride"
+        )
+
+        let bulkConverted = opticsHarness.state.convertAllPanoramasInViewToBursts()
+        try KestrelVerifyRunner.expect(
+            bulkConverted == 1
+                && opticsHarness.state.group(forID: "g-bulk-pano")?.kind == .burst
+                && bulkPanoAssetIDs.allSatisfy { opticsHarness.state.asset(forID: $0)?.groupKindOverride == .burst },
+            "convertAllPanoramasInViewToBursts expected 1 remaining panorama converted, got \(bulkConverted)"
+        )
+
+        let speciesTargetAsset = try unwrap(
+            opticsHarness.state.asset(forID: firstPanoAssetID),
+            "Missing asset \(firstPanoAssetID) for wildlife species misidentification feedback"
+        )
+        opticsHarness.state.flagWildlifeMisidentification(
+            for: speciesTargetAsset,
+            correctedSpecies: "Coquerel's Sifaka",
+            applyToGroup: true,
+            note: "User species correction"
+        )
+        try KestrelVerifyRunner.expect(
+            panoAssetIDs.allSatisfy { opticsHarness.state.asset(forID: $0)?.speciesLabel == "Coquerel's Sifaka" },
+            "flagWildlifeMisidentification failed to apply corrected species across group"
+        )
+
+        let feedbackCatalog = try SidecarCatalog(databaseURL: opticsCatalogURL)
+        let allOverriddenIDs = panoAssetIDs + bulkPanoAssetIDs
+        try await opticsHarness.waitUntil(
+            timeoutSeconds: 2.5,
+            stage: "SQLite groupKindOverride & classification feedback persistence"
+        ) {
+            let persistedStates = (try? await feedbackCatalog.loadStates(for: allOverriddenIDs)) ?? [:]
+            let overridesPersisted = allOverriddenIDs.allSatisfy { persistedStates[$0]?.groupKindOverride == .burst }
+            let feedbackRecords = (try? await feedbackCatalog.loadClassificationFeedback(limit: 50)) ?? []
+            let hasGroupFeedback = feedbackRecords.contains {
+                $0.kind == .groupKind
+                    && $0.predictedValue == GroupKind.panorama.rawValue
+                    && $0.correctedValue == GroupKind.burst.rawValue
+            }
+            let hasSpeciesFeedback = feedbackRecords.contains {
+                $0.kind == .wildlifeSpecies
+                    && $0.correctedValue == "Coquerel's Sifaka"
+            }
+            return overridesPersisted
+                && hasGroupFeedback
+                && hasSpeciesFeedback
+                && opticsHarness.state.savedFeedbackCount >= 2
+        }
+
+        return "sidebar clean (0/5 Latin rows), ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Loupe species box, whole-gallery EXIF Insights & SQLite feedback/overrides verified"
     }
 
     /// Synthesizes a deterministic non-periodic scene frame for Check #20D where either the entire frame is

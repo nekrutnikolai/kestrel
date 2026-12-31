@@ -257,14 +257,13 @@ public struct SpeciesCropExtractor: Sendable {
         return crops.first(where: { $0.source == "center" })?.image ?? cgImage
     }
 
-    /// Detects a tight primary subject bounding box in `cgImage` using a single shared `VNImageRequestHandler`
-    /// pass running `[VNGenerateForegroundInstanceMaskRequest, VNGenerateObjectnessBasedSaliencyImageRequest]`
+    /// Detects a tight primary subject bounding box in `cgImage` using Apple Vision's `VNRecognizeAnimalsRequest`,
+    /// `VNGenerateForegroundInstanceMaskRequest`, and `VNGenerateObjectnessBasedSaliencyImageRequest`
     /// (with per-request fallback for headless/sandboxed environments).
     ///
-    /// Prefers salient non-full-frame foreground instance masks covering `0.01 ... 0.92` of frame area
-    /// (lightly expanded by `0.03` margin), falls back to the best saliency box (`0.03` margin), or returns
-    /// a balanced centered fallback box `NormalizedBoundingBox(x: 0.20, y: 0.18, width: 0.60, height: 0.64)`
-    /// when Vision produces no sub-frame mask (e.g., synthetic/headless images).
+    /// Prefers direct animal detections (`VNRecognizeAnimalsRequest`) and tight salient foreground subjects
+    /// (`0.01 ... 0.80` frame area, lightly expanded by `0.03` margin) over near-full-frame background masks,
+    /// falling back to `NormalizedBoundingBox(x: 0.20, y: 0.18, width: 0.60, height: 0.64)` on synthetic frames.
     ///
     /// Args:
     ///   cgImage: Input preview or full-resolution `CGImage`.
@@ -272,13 +271,17 @@ public struct SpeciesCropExtractor: Sendable {
     /// Returns:
     ///   Top-left normalized `[0, 1]` bounding box for the primary detected subject.
     public func detectPrimarySubjectBoundingBox(in cgImage: CGImage) -> NormalizedBoundingBox? {
+        let animalRequest = VNRecognizeAnimalsRequest()
         let foregroundRequest = VNGenerateForegroundInstanceMaskRequest()
         let saliencyRequest = VNGenerateObjectnessBasedSaliencyImageRequest()
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
 
         do {
-            try handler.perform([foregroundRequest, saliencyRequest])
+            try handler.perform([animalRequest, foregroundRequest, saliencyRequest])
         } catch {
+            if animalRequest.results == nil {
+                try? handler.perform([animalRequest])
+            }
             if foregroundRequest.results == nil {
                 try? handler.perform([foregroundRequest])
             }
@@ -287,9 +290,11 @@ public struct SpeciesCropExtractor: Sendable {
             }
         }
 
+        let animalBoxes = Self.parseAnimalBoxes(from: animalRequest.results)
         let foregroundBoxes = Self.parseForegroundBoxes(from: foregroundRequest.results?.first, handler: handler)
         let saliencyBoxes = Self.parseSaliencyBoxes(from: saliencyRequest.results?.first)
         return Self.selectPrimarySubjectBoundingBox(
+            animalBoxes: animalBoxes,
             foregroundBoxes: foregroundBoxes,
             saliencyBoxes: saliencyBoxes
         )
@@ -880,26 +885,50 @@ public struct SpeciesCropExtractor: Sendable {
         return CGRect(x: x0, y: y0, width: max(0.01, x1 - x0), height: max(0.01, y1 - y0))
     }
 
+    private static func parseAnimalBoxes(from observations: [VNRecognizedObjectObservation]?) -> [CGRect] {
+        guard let observations, !observations.isEmpty else { return [] }
+        return observations
+            .filter { $0.confidence >= 0.28 }
+            .sorted { $0.confidence > $1.confidence }
+            .prefix(maxSubjectCrops)
+            .compactMap { obs -> CGRect? in
+                let bb = obs.boundingBox
+                let area = bb.width * bb.height
+                guard area >= 0.006, area <= 0.92 else { return nil }
+                return CGRect(
+                    x: max(0.0, bb.minX),
+                    y: max(0.0, 1.0 - bb.maxY),
+                    width: min(1.0, bb.width),
+                    height: min(1.0, bb.height)
+                )
+            }
+    }
+
     private static func selectPrimarySubjectBoundingBox(
+        animalBoxes: [CGRect] = [],
         foregroundBoxes: [CGRect],
         saliencyBoxes: [CGRect]
     ) -> NormalizedBoundingBox {
-        let validForeground = foregroundBoxes.filter { box in
-            let area = box.width * box.height
-            return area >= 0.01 && area <= 0.92
-        }
-        let validSaliency = saliencyBoxes.filter { box in
-            let area = box.width * box.height
-            return area >= 0.01 && area <= 0.92
+        if let bestAnimal = animalBoxes.first {
+            return NormalizedBoundingBox(expandNormalizedRect(bestAnimal, margin: tightDisplayBoxMarginFraction))
         }
 
-        if !validForeground.isEmpty {
+        let tightForeground = foregroundBoxes.filter { box in
+            let area = box.width * box.height
+            return area >= 0.01 && area <= 0.80 && box.width <= 0.93 && box.height <= 0.93
+        }
+        let tightSaliency = saliencyBoxes.filter { box in
+            let area = box.width * box.height
+            return area >= 0.01 && area <= 0.80 && box.width <= 0.93 && box.height <= 0.93
+        }
+
+        if !tightForeground.isEmpty {
             let chosen: CGRect
-            if !validSaliency.isEmpty {
-                var bestBox = validForeground[0]
+            if !tightSaliency.isEmpty {
+                var bestBox = tightForeground[0]
                 var bestOverlap: CGFloat = -1
-                for fg in validForeground {
-                    let maxOverlap = validSaliency
+                for fg in tightForeground {
+                    let maxOverlap = tightSaliency
                         .map { intersectionOverUnion(fg, $0) }
                         .max() ?? 0
                     if maxOverlap > bestOverlap {
@@ -907,15 +936,23 @@ public struct SpeciesCropExtractor: Sendable {
                         bestBox = fg
                     }
                 }
-                chosen = bestOverlap > 0.0 ? bestBox : validForeground[0]
+                chosen = bestOverlap > 0.0 ? bestBox : tightForeground[0]
             } else {
-                chosen = validForeground[0]
+                chosen = tightForeground[0]
             }
             return NormalizedBoundingBox(expandNormalizedRect(chosen, margin: tightDisplayBoxMarginFraction))
         }
 
-        if let bestSaliency = validSaliency.first {
-            return NormalizedBoundingBox(expandNormalizedRect(bestSaliency, margin: tightDisplayBoxMarginFraction))
+        if let bestTightSaliency = tightSaliency.first {
+            return NormalizedBoundingBox(expandNormalizedRect(bestTightSaliency, margin: tightDisplayBoxMarginFraction))
+        }
+
+        let broadCandidates = (saliencyBoxes + foregroundBoxes).filter { box in
+            let area = box.width * box.height
+            return area >= 0.01 && area <= 0.92
+        }
+        if let leastBroad = broadCandidates.min(by: { ($0.width * $0.height) < ($1.width * $1.height) }) {
+            return NormalizedBoundingBox(expandNormalizedRect(leastBroad, margin: 0.015))
         }
 
         return NormalizedBoundingBox(x: 0.20, y: 0.18, width: 0.60, height: 0.64)
@@ -936,8 +973,9 @@ public struct SpeciesCropExtractor: Sendable {
         existingExpanded: [CGRect],
         existingRaw: [CGRect]
     ) -> Bool {
-        // Ignore nearly full-frame boxes that duplicate the whole image.
-        guard candidate.width * candidate.height <= 0.92 else { return false }
+        // Check raw subject area (<= 0.90) rather than +30% expanded area so 400mm/600mm close-up wildlife
+        // frames preserve their tight subject bounding box during multi-crop identification.
+        guard rawCandidate.width * rawCandidate.height <= 0.90 else { return false }
         for (expandedOther, rawOther) in zip(existingExpanded, existingRaw) {
             if intersectionOverUnion(candidate, expandedOther) > duplicateSubjectIoUThreshold
                 || intersectionOverUnion(rawCandidate, rawOther) > duplicateSubjectIoUThreshold {

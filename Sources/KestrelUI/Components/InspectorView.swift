@@ -336,6 +336,60 @@ final class InspectorSpeciesController {
             hudMessage: candidate.commonName,
             state: state
         )
+
+        let feedback = ClassificationFeedbackRecord(
+            kind: .wildlifeSpecies,
+            assetIDs: [asset.id],
+            predictedValue: currentPrediction.primary.commonName,
+            correctedValue: candidate.isWildlife ? candidate.commonName : "Not Wildlife",
+            focalLengthMM: asset.metadata.focalLengthMM,
+            frameCount: 1,
+            note: "Selected alternative species candidate in Inspector"
+        )
+        state.recordClassificationFeedback(feedback)
+    }
+
+    /// Presents a native macOS `NSAlert` prompting for a corrected wildlife species name
+    /// and commits the correction via `KestrelAppState.flagWildlifeMisidentification`.
+    ///
+    /// Args:
+    ///   asset: Currently inspected `PhotoAsset`.
+    ///   currentName: Existing predicted or saved species name to pre-fill in the text field.
+    ///   state: Shared `KestrelAppState` coordinator.
+    func promptCorrectSpeciesName(
+        for asset: PhotoAsset,
+        currentName: String,
+        state: KestrelAppState
+    ) {
+        isSpeciesPopoverPresented = false
+        state.refreshModalPopoverState()
+
+        let groupCount = state.selectedGroup?.count ?? 1
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Correct Wildlife Species"
+        alert.informativeText = groupCount > 1
+            ? "Enter the corrected species name for all \(groupCount) photos in this group. Your correction is logged locally."
+            : "Enter the corrected species name for this photo. Your correction is logged locally."
+        alert.addButton(withTitle: "Save Correction")
+        alert.addButton(withTitle: "Cancel")
+
+        let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        textField.stringValue = currentName
+        textField.placeholderString = "Species common name"
+        alert.accessoryView = textField
+        alert.window.initialFirstResponder = textField
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let enteredText = textField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !enteredText.isEmpty else { return }
+
+        state.flagWildlifeMisidentification(
+            for: asset,
+            correctedSpecies: enteredText,
+            applyToGroup: groupCount > 1,
+            note: "Manual species name correction"
+        )
     }
 
     /// Propagates the current species label, family, and prediction across every photo in the active burst/group,
@@ -799,6 +853,42 @@ public struct InspectorView: View {
                             lineWidth: isHighlightActive ? 1.5 : 0
                         )
                 )
+                .contextMenu {
+                    Button {
+                        speciesController.promptCorrectSpeciesName(
+                            for: asset,
+                            currentName: commonName,
+                            state: state
+                        )
+                    } label: {
+                        Label("Correct Species Name…", systemImage: "pencil")
+                    }
+
+                    Button(role: .destructive) {
+                        speciesController.isSpeciesPopoverPresented = false
+                        state.refreshModalPopoverState()
+                        state.flagWildlifeMisidentification(
+                            for: asset,
+                            correctedSpecies: nil,
+                            applyToGroup: true,
+                            note: "Flagged Not Wildlife"
+                        )
+                    } label: {
+                        Label("Not Wildlife (Clear ID)", systemImage: "xmark.circle")
+                    }
+
+                    if (state.selectedGroup?.count ?? 1) > 1 {
+                        Divider()
+                        Button {
+                            speciesController.applySpeciesToWholeBurst(from: asset, state: state)
+                        } label: {
+                            Label(
+                                "Apply to Whole Burst (\(state.selectedGroup?.count ?? 1))",
+                                systemImage: "square.stack.3d.down.right"
+                            )
+                        }
+                    }
+                }
             } else {
                 HStack(spacing: 8) {
                     Button {
@@ -978,6 +1068,45 @@ public struct InspectorView: View {
                         .disabled(speciesController.isVerifyingOnline)
                     }
                 }
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Flag Misidentified")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    speciesController.promptCorrectSpeciesName(
+                        for: asset,
+                        currentName: commonName,
+                        state: state
+                    )
+                } label: {
+                    Label("Correct Species Name…", systemImage: "pencil")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button(role: .destructive) {
+                    speciesController.isSpeciesPopoverPresented = false
+                    state.refreshModalPopoverState()
+                    state.flagWildlifeMisidentification(
+                        for: asset,
+                        correctedSpecies: nil,
+                        applyToGroup: true,
+                        note: "Flagged Not Wildlife"
+                    )
+                } label: {
+                    Label("Not Wildlife (Clear ID)", systemImage: "xmark.circle")
+                        .font(.caption)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
         .padding(14)

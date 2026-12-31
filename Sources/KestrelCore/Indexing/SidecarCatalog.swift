@@ -22,6 +22,7 @@ public struct PersistedAssetState: Equatable, Sendable {
     public let subjectBoundingBox: NormalizedBoundingBox?
     public let opticalEXIF: PersistedOpticalEXIF?
     public let opticalMetadataIndexed: Bool
+    public let groupKindOverride: GroupKind?
 
     /// Creates a persisted asset state record.
     ///
@@ -37,6 +38,7 @@ public struct PersistedAssetState: Equatable, Sendable {
     ///   subjectBoundingBox: Optional persisted top-left normalized `[0, 1]` wildlife subject bounding box.
     ///   opticalEXIF: Optional persisted camera/lens/focal-length/exposure EXIF metadata.
     ///   opticalMetadataIndexed: Whether optical EXIF headers have already been evaluated for this asset.
+    ///   groupKindOverride: Optional persisted user `GroupKind` override locking multi-signal refinement.
     public init(
         pickState: PickState,
         sharpnessScore: Double?,
@@ -48,7 +50,8 @@ public struct PersistedAssetState: Equatable, Sendable {
         sceneTagsIndexed: Bool? = nil,
         subjectBoundingBox: NormalizedBoundingBox? = nil,
         opticalEXIF: PersistedOpticalEXIF? = nil,
-        opticalMetadataIndexed: Bool? = nil
+        opticalMetadataIndexed: Bool? = nil,
+        groupKindOverride: GroupKind? = nil
     ) {
         self.pickState = pickState
         self.sharpnessScore = sharpnessScore
@@ -61,6 +64,7 @@ public struct PersistedAssetState: Equatable, Sendable {
         self.subjectBoundingBox = subjectBoundingBox
         self.opticalEXIF = opticalEXIF
         self.opticalMetadataIndexed = opticalMetadataIndexed ?? (opticalEXIF != nil)
+        self.groupKindOverride = groupKindOverride
     }
 }
 
@@ -76,6 +80,7 @@ public struct CatalogBatchWrite: Sendable {
     public let sceneTagsUpdate: CatalogFieldUpdate<String>
     public let subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox>
     public let opticalEXIFUpdate: CatalogFieldUpdate<PersistedOpticalEXIF>
+    public let groupKindOverrideUpdate: CatalogFieldUpdate<GroupKind>
 
     /// Creates an explicit batch-upsert item for `SidecarCatalog.saveStatesBatch(_:)`.
     public init(
@@ -88,7 +93,8 @@ public struct CatalogBatchWrite: Sendable {
         wildlifeScannedUpdate: CatalogFieldUpdate<Bool> = .unchanged,
         sceneTagsUpdate: CatalogFieldUpdate<String> = .unchanged,
         subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox> = .unchanged,
-        opticalEXIFUpdate: CatalogFieldUpdate<PersistedOpticalEXIF> = .unchanged
+        opticalEXIFUpdate: CatalogFieldUpdate<PersistedOpticalEXIF> = .unchanged,
+        groupKindOverrideUpdate: CatalogFieldUpdate<GroupKind> = .unchanged
     ) {
         self.assetID = assetID
         self.pickState = pickState
@@ -100,6 +106,7 @@ public struct CatalogBatchWrite: Sendable {
         self.sceneTagsUpdate = sceneTagsUpdate
         self.subjectBBoxUpdate = subjectBBoxUpdate
         self.opticalEXIFUpdate = opticalEXIFUpdate
+        self.groupKindOverrideUpdate = groupKindOverrideUpdate
     }
 
     /// Convenience factory encoding `[String]` scene tags (`""` when empty so 0-tag assets mark `sceneTagsIndexed = true`).
@@ -175,7 +182,19 @@ public actor SidecarCatalog {
             scene_tags TEXT,
             subject_bbox TEXT,
             optical_exif TEXT,
+            group_kind_override TEXT,
             updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS classification_feedback (
+            feedback_id TEXT PRIMARY KEY NOT NULL,
+            created_at REAL NOT NULL,
+            feedback_kind TEXT NOT NULL,
+            asset_ids_json TEXT NOT NULL,
+            predicted_value TEXT NOT NULL,
+            corrected_value TEXT NOT NULL,
+            focal_length_mm REAL,
+            frame_count INTEGER NOT NULL DEFAULT 1,
+            note TEXT
         );
         """
         var errMsg: UnsafeMutablePointer<CChar>?
@@ -194,7 +213,8 @@ public actor SidecarCatalog {
             ("wildlife_scanned", "ALTER TABLE asset_state ADD COLUMN wildlife_scanned INTEGER NOT NULL DEFAULT 0;"),
             ("scene_tags", "ALTER TABLE asset_state ADD COLUMN scene_tags TEXT;"),
             ("subject_bbox", "ALTER TABLE asset_state ADD COLUMN subject_bbox TEXT;"),
-            ("optical_exif", "ALTER TABLE asset_state ADD COLUMN optical_exif TEXT;")
+            ("optical_exif", "ALTER TABLE asset_state ADD COLUMN optical_exif TEXT;"),
+            ("group_kind_override", "ALTER TABLE asset_state ADD COLUMN group_kind_override TEXT;")
         ]
         for migration in migrations where !existingColumns.contains(migration.column) {
             var migErr: UnsafeMutablePointer<CChar>?
@@ -325,9 +345,9 @@ public actor SidecarCatalog {
 
         let sql = """
         INSERT INTO asset_state (
-            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, updated_at
+            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override, updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?18, ?5)
+        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?18, ?20, ?5)
         ON CONFLICT(asset_id) DO UPDATE SET
             pick_state = excluded.pick_state,
             sharpness_score = CASE WHEN ?6 != 0 THEN excluded.sharpness_score ELSE asset_state.sharpness_score END,
@@ -338,6 +358,7 @@ public actor SidecarCatalog {
             scene_tags = CASE WHEN ?15 != 0 THEN excluded.scene_tags ELSE asset_state.scene_tags END,
             subject_bbox = CASE WHEN ?17 != 0 THEN excluded.subject_bbox ELSE asset_state.subject_bbox END,
             optical_exif = CASE WHEN ?19 != 0 THEN excluded.optical_exif ELSE asset_state.optical_exif END,
+            group_kind_override = CASE WHEN ?21 != 0 THEN excluded.group_kind_override ELSE asset_state.group_kind_override END,
             updated_at = excluded.updated_at;
         """
         var stmt: OpaquePointer?
@@ -440,6 +461,19 @@ public actor SidecarCatalog {
                     sqlite3_bind_int(stmt, 19, 1)
                 }
 
+                switch item.groupKindOverrideUpdate {
+                case .unchanged:
+                    sqlite3_bind_null(stmt, 20)
+                    sqlite3_bind_int(stmt, 21, 0)
+                case let .set(overrideKind):
+                    if let overrideKind {
+                        sqlite3_bind_text(stmt, 20, overrideKind.rawValue, -1, transient)
+                    } else {
+                        sqlite3_bind_null(stmt, 20)
+                    }
+                    sqlite3_bind_int(stmt, 21, 1)
+                }
+
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
                     throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
                 }
@@ -506,7 +540,7 @@ public actor SidecarCatalog {
         // filtered by an in-memory Set is ~8–10× faster than compiling & probing hundreds of `IN (...)` B-tree queries.
         if assetIDs.count >= 4_096 {
             let requested = Set(assetIDs)
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif FROM asset_state;"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override FROM asset_state;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
                 throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -528,7 +562,7 @@ public actor SidecarCatalog {
             let end = min(start + chunkSize, assetIDs.count)
             let slice = assetIDs[start..<end]
             let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif FROM asset_state WHERE asset_id IN (\(placeholders));"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override FROM asset_state WHERE asset_id IN (\(placeholders));"
 
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -555,7 +589,7 @@ public actor SidecarCatalog {
     ///   `CatalogError.statementFailed` if the query fails or terminates before `SQLITE_DONE`.
     public func loadAllStates() throws -> [String: PersistedAssetState] {
         guard let db else { throw CatalogError.openFailed("Database handle is closed") }
-        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif FROM asset_state;"
+        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override FROM asset_state;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -600,6 +634,10 @@ public actor SidecarCatalog {
                 let opticalIndexed = opticalColType != SQLITE_NULL
                 let rawOptical: String? = opticalIndexed ? sqlite3_column_text(stmt, 9).map { String(cString: $0) } : nil
                 let opticalEXIF = decodeOpticalEXIF(rawOptical)
+                let rawGroupOverride: String? = sqlite3_column_type(stmt, 10) == SQLITE_NULL
+                    ? nil
+                    : sqlite3_column_text(stmt, 10).map { String(cString: $0) }
+                let groupKindOverride = rawGroupOverride.flatMap { GroupKind(rawValue: $0) }
                 result[id] = PersistedAssetState(
                     pickState: pick,
                     sharpnessScore: sharpness,
@@ -611,7 +649,8 @@ public actor SidecarCatalog {
                     sceneTagsIndexed: sceneTagsIndexed,
                     subjectBoundingBox: subjectBBox,
                     opticalEXIF: opticalEXIF,
-                    opticalMetadataIndexed: opticalIndexed
+                    opticalMetadataIndexed: opticalIndexed,
+                    groupKindOverride: groupKindOverride
                 )
             } else if rc == SQLITE_DONE {
                 break
@@ -673,5 +712,156 @@ public actor SidecarCatalog {
     private static func decodeOpticalEXIF(_ raw: String?) -> PersistedOpticalEXIF? {
         guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(PersistedOpticalEXIF.self, from: data)
+    }
+
+    // MARK: - User Classification Feedback Log (Misclassified Groups & Species)
+
+    /// Appends a structured user misidentification feedback entry into `classification_feedback`.
+    ///
+    /// Args:
+    ///   record: `ClassificationFeedbackRecord` capturing predicted vs. corrected classification.
+    ///
+    /// Throws:
+    ///   `CatalogError` if the SQLite insert fails.
+    public func recordClassificationFeedback(_ record: ClassificationFeedbackRecord) throws {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        let sql = """
+        INSERT OR REPLACE INTO classification_feedback (
+            feedback_id, created_at, feedback_kind, asset_ids_json, predicted_value, corrected_value, focal_length_mm, frame_count, note
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let idsJSON = (try? JSONEncoder().encode(record.assetIDs)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+
+        sqlite3_bind_text(stmt, 1, record.id, -1, transient)
+        sqlite3_bind_double(stmt, 2, record.createdAt.timeIntervalSince1970)
+        sqlite3_bind_text(stmt, 3, record.kind.rawValue, -1, transient)
+        sqlite3_bind_text(stmt, 4, idsJSON, -1, transient)
+        sqlite3_bind_text(stmt, 5, record.predictedValue, -1, transient)
+        sqlite3_bind_text(stmt, 6, record.correctedValue, -1, transient)
+        if let fl = record.focalLengthMM {
+            sqlite3_bind_double(stmt, 7, fl)
+        } else {
+            sqlite3_bind_null(stmt, 7)
+        }
+        sqlite3_bind_int(stmt, 8, Int32(record.frameCount))
+        if let note = record.note, !note.isEmpty {
+            sqlite3_bind_text(stmt, 9, note, -1, transient)
+        } else {
+            sqlite3_bind_null(stmt, 9)
+        }
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Loads recorded classification feedback entries ordered newest-first.
+    ///
+    /// Args:
+    ///   limit: Maximum number of records to return (default `500`).
+    ///
+    /// Returns:
+    ///   Ordered `[ClassificationFeedbackRecord]` list.
+    ///
+    /// Throws:
+    ///   `CatalogError` if the SQLite query fails.
+    public func loadClassificationFeedback(limit: Int = 500) throws -> [ClassificationFeedbackRecord] {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        let sql = """
+        SELECT feedback_id, created_at, feedback_kind, asset_ids_json, predicted_value, corrected_value, focal_length_mm, frame_count, note
+        FROM classification_feedback
+        ORDER BY created_at DESC
+        LIMIT ?1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+
+        var records: [ClassificationFeedbackRecord] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                guard let idPtr = sqlite3_column_text(stmt, 0),
+                      let kindPtr = sqlite3_column_text(stmt, 2),
+                      let idsPtr = sqlite3_column_text(stmt, 3),
+                      let predPtr = sqlite3_column_text(stmt, 4),
+                      let corrPtr = sqlite3_column_text(stmt, 5) else {
+                    continue
+                }
+                let id = String(cString: idPtr)
+                let createdAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1))
+                let kind = ClassificationFeedbackKind(rawValue: String(cString: kindPtr)) ?? .groupKind
+                let idsJSON = String(cString: idsPtr)
+                let assetIDs = (idsJSON.data(using: .utf8).flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? []
+                let predicted = String(cString: predPtr)
+                let corrected = String(cString: corrPtr)
+                let focal: Double? = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 6)
+                let frameCount = Int(sqlite3_column_int(stmt, 7))
+                let note: String? = sqlite3_column_type(stmt, 8) == SQLITE_NULL
+                    ? nil
+                    : sqlite3_column_text(stmt, 8).map { String(cString: $0) }
+                records.append(
+                    ClassificationFeedbackRecord(
+                        id: id,
+                        createdAt: createdAt,
+                        kind: kind,
+                        assetIDs: assetIDs,
+                        predictedValue: predicted,
+                        correctedValue: corrected,
+                        focalLengthMM: focal,
+                        frameCount: frameCount,
+                        note: note
+                    )
+                )
+            } else if rc == SQLITE_DONE {
+                break
+            } else {
+                throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+            }
+        }
+        return records
+    }
+
+    /// Returns the total number of saved classification feedback entries.
+    public func classificationFeedbackCount() throws -> Int {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        let sql = "SELECT COUNT(*) FROM classification_feedback;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return Int(sqlite3_column_int(stmt, 0))
+        }
+        return 0
+    }
+
+    /// Exports all recorded classification feedback entries as pretty-printed JSON to `destinationURL`.
+    ///
+    /// Args:
+    ///   destinationURL: Local file URL to write.
+    ///
+    /// Returns:
+    ///   Number of feedback records written.
+    @discardableResult
+    public func exportClassificationFeedbackJSON(to destinationURL: URL) throws -> Int {
+        let records = try loadClassificationFeedback(limit: 10_000)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(records)
+        try data.write(to: destinationURL, options: .atomic)
+        return records.count
     }
 }

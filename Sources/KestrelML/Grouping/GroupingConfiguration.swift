@@ -41,6 +41,31 @@ public struct GroupingConfiguration: Hashable, Sendable {
     /// Maximum Vision FeaturePrint distance (Revision 2 scale) between overlapping panorama frames.
     public var panoramaMaxFeatureDistance: Double
 
+    /// Maximum focal length (millimeters) eligible for automatic `.panorama` classification.
+    ///
+    /// Sequences captured above this threshold (e.g., `135–600 mm` telephoto wildlife tracking pans)
+    /// follow Kestrel's burst-first policy and default to `.burst` unless explicitly overridden.
+    public var panoramaMaxFocalLengthMM: Double
+
+    /// Minimum inter-frame duration (seconds) for an individual panorama sweep step.
+    ///
+    /// Rejects rapid continuous-drive shutter bursts (`< 0.38 s` per step) from auto-classifying as `.panorama`.
+    public var panoramaMinStepDurationSeconds: TimeInterval
+
+    /// Minimum median inter-frame duration (seconds) across a panorama sweep when capture timestamps exist.
+    ///
+    /// Ensures deliberate panorama sweep cadence (`>= 0.48 s` median gap) while still permitting geometric
+    /// evaluation when capture timestamps are unavailable.
+    public var panoramaMinMedianStepDurationSeconds: TimeInterval
+
+    /// Minimum rigid overlap Pearson correlation required between consecutive panorama frames.
+    ///
+    /// Rejects moving-subject telephoto panning where the subject stays centered while background bokeh shifts.
+    public var panoramaMinOverlapAgreement: Double
+
+    /// Minimum cumulative normalized displacement (`hypot(totalDX, totalDY)`) required across a panorama sweep.
+    public var panoramaMinCumulativeSpan: Double
+
     /// Maximum Vision FeaturePrint distance (Revision 2 scale) for rapid-cadence burst frames.
     public var burstRapidMaxFeatureDistance: Double
 
@@ -56,7 +81,7 @@ public struct GroupingConfiguration: Hashable, Sendable {
     /// Weight applied to framing and aesthetics during Stage 4 burst ranking (default `0.10`).
     public var burstAestheticsWeight: Double
 
-    /// Creates a grouping configuration with sensible wildlife/landscape defaults.
+    /// Creates a grouping configuration with burst-first wildlife/landscape defaults.
     ///
     /// Args:
     ///   maxEpisodeGapSeconds: Maximum seconds between frames in a methodical tripod/pano episode (default `15.0`).
@@ -66,10 +91,15 @@ public struct GroupingConfiguration: Hashable, Sendable {
     ///   focusBracketMaxTranslation: Max normalized frame translation for focus brackets (default `0.015`).
     ///   focusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for 3+ frame brackets (default `0.34`).
     ///   strongFocusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for strong focus shifts (default `0.52`).
-    ///   panoramaMinTranslation: Min normalized shift per panorama step (default `0.12`).
-    ///   panoramaMaxTranslation: Max normalized shift per panorama step (default `0.78`).
-    ///   panoramaMinDirectionCosine: Min direction vector cosine between consecutive panorama steps (default `0.75`).
+    ///   panoramaMinTranslation: Min normalized shift per panorama step (default `0.16`).
+    ///   panoramaMaxTranslation: Max normalized shift per panorama step (default `0.72`).
+    ///   panoramaMinDirectionCosine: Min direction vector cosine between consecutive panorama steps (default `0.82`).
     ///   panoramaMaxFeatureDistance: Max FeaturePrint distance between adjacent panorama tiles (default `1.10`).
+    ///   panoramaMaxFocalLengthMM: Max focal length in millimeters for automatic `.panorama` classification (default `105.0`).
+    ///   panoramaMinStepDurationSeconds: Min per-step inter-frame duration in seconds for panorama edges (default `0.38`).
+    ///   panoramaMinMedianStepDurationSeconds: Min median inter-frame duration in seconds across a panorama sweep (default `0.48`).
+    ///   panoramaMinOverlapAgreement: Min overlap correlation between adjacent panorama frames (default `0.42`).
+    ///   panoramaMinCumulativeSpan: Min cumulative normalized span across a panorama sweep (default `0.48`).
     ///   burstRapidMaxFeatureDistance: Max FeaturePrint distance for rapid bursts (default `0.95`).
     ///   burstSimilarMaxFeatureDistance: Max FeaturePrint distance for slower visually similar bursts (default `0.48`).
     ///   burstSharpnessWeight: Relative weight of subject sharpness in burst ranking (default `0.75`).
@@ -83,10 +113,15 @@ public struct GroupingConfiguration: Hashable, Sendable {
         focusBracketMaxTranslation: Double = 0.015,
         focusShiftMinDistributionDelta: Double = 0.34,
         strongFocusShiftMinDistributionDelta: Double = 0.52,
-        panoramaMinTranslation: Double = 0.12,
-        panoramaMaxTranslation: Double = 0.78,
-        panoramaMinDirectionCosine: Double = 0.75,
+        panoramaMinTranslation: Double = 0.16,
+        panoramaMaxTranslation: Double = 0.72,
+        panoramaMinDirectionCosine: Double = 0.82,
         panoramaMaxFeatureDistance: Double = 1.10,
+        panoramaMaxFocalLengthMM: Double = 105.0,
+        panoramaMinStepDurationSeconds: TimeInterval = 0.38,
+        panoramaMinMedianStepDurationSeconds: TimeInterval = 0.48,
+        panoramaMinOverlapAgreement: Double = 0.42,
+        panoramaMinCumulativeSpan: Double = 0.48,
         burstRapidMaxFeatureDistance: Double = 0.95,
         burstSimilarMaxFeatureDistance: Double = 0.48,
         burstSharpnessWeight: Double = 0.75,
@@ -104,6 +139,11 @@ public struct GroupingConfiguration: Hashable, Sendable {
         self.panoramaMaxTranslation = panoramaMaxTranslation
         self.panoramaMinDirectionCosine = panoramaMinDirectionCosine
         self.panoramaMaxFeatureDistance = panoramaMaxFeatureDistance
+        self.panoramaMaxFocalLengthMM = max(0.0, panoramaMaxFocalLengthMM)
+        self.panoramaMinStepDurationSeconds = max(0.0, panoramaMinStepDurationSeconds)
+        self.panoramaMinMedianStepDurationSeconds = max(0.0, panoramaMinMedianStepDurationSeconds)
+        self.panoramaMinOverlapAgreement = panoramaMinOverlapAgreement
+        self.panoramaMinCumulativeSpan = max(0.0, panoramaMinCumulativeSpan)
         self.burstRapidMaxFeatureDistance = burstRapidMaxFeatureDistance
         self.burstSimilarMaxFeatureDistance = burstSimilarMaxFeatureDistance
         self.burstSharpnessWeight = burstSharpnessWeight

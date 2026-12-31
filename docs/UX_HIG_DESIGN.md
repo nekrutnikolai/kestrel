@@ -49,18 +49,20 @@ Adapts cleanly to the active group type:
 - **Burst Triage Mode:**
   - Large GPU-accelerated viewport with instant switching between frames in the burst.
   - **Bottom Filmstrip:** Shows every frame in the burst with a mini subject-sharpness bar and a gold star on Kestrel's auto-recommended keeper.
-  - **Synced 100% Compare (`C`):** Splits the canvas into 2-up (or 4-up) locked-pan/locked-zoom loupes automatically centered on the **detected animal/eye bounding box**—so comparing eye sharpness across 3 near-identical frames takes one keypress.
-- **Focus Stack Mode:**
-  - Live slice scrubber + optional **Focus-Peaking Heatmap** (`F`) showing which areas of each slice are tack-sharp.
+  - **Synced 100% Compare (`C`):** Splits the canvas into 2-up locked-pan/locked-zoom loupes automatically centered on the **detected animal/eye bounding box**—so comparing eye sharpness across near-identical frames takes one keypress. Switching to another group automatically exits Compare Mode and clears the pinned candidate so Group A's candidate never leaks into Group B.
+- **Focus Stack Mode (Burst-First Policy):**
+  - Promoted only when `>= 3` locked frames (`< 1.5%` translation) demonstrate global sharpness stability and a true bidirectional spatial focus-plane sweep across depth zones; all other sequences remain `.burst` by default.
+  - Live slice scrubber + optional **Focus-Peaking Heatmap** (`F`) showing which areas of each slice are tack-sharp, plus a 1-click **`Not a Stack`** Loupe HUD override that reverts the group to `.burst`, locks `groupKindOverride` in SQLite, and logs structured feedback.
   - Checkboxes on filmstrip slices to exclude wind-blurred frames.
   - One-click **Merge Focus Stack** → displays interactive **Before / After Split Divider** and optional **Depth/Source Map** view.
-- **Panorama Mode:**
-  - Auto-ordered strip preview with overlap indicators.
+- **Panorama Mode (Burst-First Policy):**
+  - Promoted only when `>= 3` frames at `<= 105 mm` focal length exhibit deliberate sweep cadence (`>= 0.38 s` step / `>= 0.48 s` median cadence, preventing `400 mm`–`600 mm` telephoto wildlife panning bursts or 2-frame pairs from misclassifying) and monotonic translational overlap with verified rigid scene agreement.
+  - Auto-ordered strip preview with overlap indicators, plus a 1-click **`Not a Pano`** Loupe HUD button and **`Convert All Panoramas in View to Bursts`** bulk action that lock persistent SQLite `groupKindOverride = .burst` overrides and record structured `.groupKind` feedback.
   - One-click **Stitch Panorama** → interactive **Horizon Level** slider, **Projection Picker** (*Auto / Planar / Cylindrical / Spherical*), and **Auto-Crop** toggle.
 
 ### Column 3 — Collapsible Context Inspector (`I` / `⌥⌘I`)
 Starts collapsed by default and **automatically collapses whenever entering Gallery (`⌘1` / `G`)** so the photo grid always claims maximum canvas space.
-- **Wildlife Species Card:** Clicking an identified **Wildlife Species** card inside the Info Inspector in **Loupe** toggles a zoom/pan-locked **Animal Bounding-Box & Species Name Callout** directly on the photo (with on-demand subject detection for older catalog records and clean `Escape` dismissal). A trailing options button opens the popover for top-3 offline ANE predictions, confidence meter, taxonomic badge, one-click **"Apply to Burst"**, manual search override, and explicit **"Verify Online"** (when enabled).
+- **Wildlife Species Card & Misidentification Feedback:** Clicking an identified **Wildlife Species** card inside the Info Inspector in **Loupe** toggles a zoom/pan-locked **Animal Bounding-Box & Species Name Callout** directly on the photo (with on-demand subject detection for older catalog records and clean `Escape` dismissal). A trailing options button opens the popover for top-3 offline ANE predictions, confidence meter, taxonomic badge, one-click **"Apply to Burst"**, **`Flag Misidentified`** / **`Correct Species Name…`** (persisting `.wildlifeSpecies` feedback into `SidecarCatalog`), and explicit **"Verify Online"** (when enabled).
 - **Quality & Focus Card:** Subject sharpness score, exposure histogram (RGB luminance rendered on Metal/SwiftUI Canvas), highlight/shadow clipping indicators.
 - **EXIF & Optics Card:** Camera, lens, focal length, shutter, aperture, ISO, capture timestamp, and GPS mini-map.
 
@@ -74,12 +76,12 @@ Every common action is bound to standard macOS / photography muscle memory and m
 | --- | --- |
 | `⌘1` / `⌘2` / `⌘3` | Switch between **Gallery** (auto-collapses Info Inspector `I` to maximize grid space), **Loupe**, and **Insights** (`G` toggles Gallery ↔ Loupe) |
 | `⌘F` | Focus toolbar **Search** (all single-key triage and bare `⌫` shortcuts are suppressed while search holds focus) |
-| `←` / `→` | Previous / next frame seamlessly across groups |
+| `←` / `→` | Step previous / next photo freely backward and forward across group boundaries in Loupe (entering Loupe automatically releases `⌘F` search text focus so arrow keys never stall on the toolbar search field) |
 | `↑` / `↓` or `Tab` / `⇧Tab` | Previous / next group |
 | `P` / `X` / `U` | Toggle **Pick** (keeper), **Reject**, or **Unflag** on current frame |
 | `.` | Toggle **Favorite** (`♥`, synced live to Apple Photos `PHAsset.isFavorite`) |
 | `Return` | Open selected group in **Loupe** (Gallery) or **Commit Group** (Compare) |
-| `C` | Toggle **2-Up Synced 100% Compare** (auto-centered on detected subject) |
+| `C` | Toggle **2-Up Synced 100% Compare** (auto-centered on detected subject; switching groups automatically exits Compare and clears the pinned candidate) |
 | `Space` or `Z` | Toggle **Fit ↔ 100% Loupe** (centers on subject/eye if detected) |
 | `F` | Toggle **Focus-Peaking / Sharpness Heatmap** overlay |
 | `I` or `⌥⌘I` | Toggle collapsible **Info Inspector** (click identified **Wildlife Species** card in Loupe to toggle the zoom/pan-locked **Animal Bounding-Box & Species Name Callout** on the photo; `Esc` dismisses) |
@@ -99,7 +101,7 @@ Every common action is bound to standard macOS / photography muscle memory and m
   1. **General:** Default source behavior, auto-advance on pick, confirmation rules.
   2. **RAW & Performance:** Preview vs. full RAW loupe preference, export format defaults (16-bit TIFF / 10-bit HEIF / JPEG), Metal cache size limit, background indexing thermal policy.
   3. **Apple Photos:** Default destination album naming, whether to import RAW + merged masters or masters only, tag/caption mapping, optional post-import source archive folder.
-  4. **Wildlife ID & Privacy:** Manage downloaded offline Core ML species packs (with automatic E5 compiled-cache cleanup), enable/disable offline geo-prior, explicit opt-in toggle for online lookup, provider selection (candidate-grounded BYO Vision-LLM key in macOS Keychain / BYO Pl@ntNet API for flora; read-only iNaturalist `/v1/taxa` reference links), and coordinate fuzzing setting.
+  4. **Wildlife ID & Privacy:** Manage downloaded offline Core ML species packs (with automatic E5 compiled-cache cleanup), enable/disable offline geo-prior, explicit opt-in toggle for online lookup, provider selection (candidate-grounded BYO Vision-LLM key in macOS Keychain / BYO Pl@ntNet API for flora; read-only iNaturalist `/v1/taxa` reference links), coordinate fuzzing setting, and **`Export Feedback JSON…`** to export local `SidecarCatalog` misclassified group & wildlife species feedback records.
 
 ---
 
@@ -138,7 +140,7 @@ Traditional photo grids dump 800 repetitive burst frames onto screen. Kestrel's 
 - **Native Apple Photos Ergonomics:**
   - **Hover-Skimming:** Moving the pointer horizontally across a Burst or Focus Stack tile skims smoothly through its member frames in place without opening the group.
   - **Pinch / Slider Sizing & Aspect Toggle:** Trackpad pinch (or subtle toolbar size slider + Square/Aspect toggle) scales grid density smoothly from compact contact-sheet overview to large cards.
-  - **Instant Dive & Return:** Double-click, `Return`, or `G` dives straight into the 120 Hz Metal **Loupe** on that group; pressing `G` or `Escape` returns to the exact scroll offset in the Gallery and automatically collapses the **Info Inspector (`I`)** to maximize grid space.
+  - **Instant Dive, Right-Click Overrides & Return:** Double-click, `Return`, or `G` dives straight into the 120 Hz Metal **Loupe** on that group (automatically releasing toolbar search text focus so `←`/`→` step freely across groups); right-click any group tile for **`Flag Group Type`** (e.g., convert a misclassified Panorama or Focus Stack to a Burst with a persistent SQLite `groupKindOverride` and structured feedback entry); pressing `G` or `Escape` returns to the exact scroll offset in the Gallery and automatically collapses the **Info Inspector (`I`)** to maximize grid space.
 - **Explicitly Cut (Audit Exclusions):** No filenames, EXIF text lines, star bars, or multi-corner badge clutter printed beneath grid tiles (all detailed metadata lives on demand in the `I` Info Inspector).
 
 ---

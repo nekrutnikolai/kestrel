@@ -441,6 +441,19 @@ struct KestrelVerifyRunner {
         return px
     }
 
+    /// Verifies `MultiSignalGroupingService` burst-first panorama rules (`>= 3` frames, `<= 105 mm` focal ceiling,
+    /// deliberate sweep cadence) and persistent `PhotoAsset.groupKindOverride` locking.
+    ///
+    /// Returns:
+    ///   Concise diagnostic summary of positive, negative, and override grouping assertions.
+    ///
+    /// Throws:
+    ///   `KestrelVerifyRunner.CheckFailure` if a genuine 3-frame 35 mm sweep fails to classify as `.panorama`,
+    ///   a 2-frame pair or 400 mm rapid panning burst misclassifies as `.panorama`, or `groupKindOverride` is ignored.
+    ///
+    /// Note:
+    ///   Prevents unexpected mode switches by defaulting ambiguous sequences to `.burst` and honoring explicit user
+    ///   overrides per Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
     static func testMultiSignalGrouping() async throws -> String {
         let grouper = MultiSignalGroupingService()
         let t0 = Date(timeIntervalSince1970: 1_750_000_000)
@@ -472,6 +485,8 @@ struct KestrelVerifyRunner {
             "p2": cropScene(offsetX: 56),
             "p3": cropScene(offsetX: 112)
         ]
+
+        // 1. Positive control: deliberate 3-frame 35 mm sweep (2.5 s cadence, rigid scene overlap) -> .panorama.
         let panoAssets = ["p1", "p2", "p3"].enumerated().map { idx, id in
             PhotoAsset(
                 id: id, filename: "PANO_\(idx).ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/\(id).ARW")),
@@ -482,7 +497,52 @@ struct KestrelVerifyRunner {
             panoImages[asset.id]!
         }
         try expect(classified.count == 1 && classified[0].kind == .panorama, "Expected 3-frame sweep to classify as .panorama, got \(classified.map(\.kind))")
-        return "3-frame sweep -> .panorama verified"
+
+        // 2. Negative control A: 2-frame 35 mm horizontal pair (p1, p2 only) -> MUST classify as .burst, never .panorama.
+        let twoFramePairAssets = ["p1", "p2"].enumerated().map { idx, id in
+            PhotoAsset(
+                id: id, filename: "PAIR_\(idx).ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/pair-\(id).ARW")),
+                metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(Double(idx) * 1.0), cameraModel: "ILCE-1", focalLengthMM: 35, isRAW: true)
+            )
+        }
+        let pairClassified = await grouper.classifyGroups(assets: twoFramePairAssets, maxBurstGapSeconds: 2.0) { asset in
+            panoImages[asset.id]!
+        }
+        try expect(
+            pairClassified.count == 1 && pairClassified[0].kind == .burst,
+            "Expected 2-frame 35 mm horizontal pair to classify as .burst (never .panorama), got \(pairClassified.map(\.kind))"
+        )
+
+        // 3. Negative control B: 3-frame 400 mm rapid telephoto wildlife panning burst (0.20 s cadence) -> MUST classify as .burst.
+        let telePanAssets = ["p1", "p2", "p3"].enumerated().map { idx, id in
+            PhotoAsset(
+                id: id, filename: "TELEPAN_\(idx).ARW", origin: .localFile(URL(fileURLWithPath: "/tmp/tele-\(id).ARW")),
+                metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(Double(idx) * 0.20), cameraModel: "ILCE-1", focalLengthMM: 400, isRAW: true)
+            )
+        }
+        let telePanClassified = await grouper.classifyGroups(assets: telePanAssets, maxBurstGapSeconds: 2.0) { asset in
+            panoImages[asset.id]!
+        }
+        try expect(
+            telePanClassified.count == 1 && telePanClassified[0].kind == .burst,
+            "Expected 3-frame 400 mm rapid wildlife panning burst to classify as .burst (never .panorama), got \(telePanClassified.map(\.kind))"
+        )
+
+        // 4. User override: persisted groupKindOverride = .burst on the 3-frame 35 mm panorama assets -> MUST stay .burst.
+        let overriddenPanoAssets = panoAssets.map { asset -> PhotoAsset in
+            var copy = asset
+            copy.groupKindOverride = .burst
+            return copy
+        }
+        let overriddenClassified = await grouper.classifyGroups(assets: overriddenPanoAssets, maxBurstGapSeconds: 2.0) { asset in
+            panoImages[asset.id]!
+        }
+        try expect(
+            overriddenClassified.count == 1 && overriddenClassified[0].kind == .burst,
+            "Expected persisted groupKindOverride = .burst to override 3-frame 35 mm panorama sweep, got \(overriddenClassified.map(\.kind))"
+        )
+
+        return "3-frame 35mm -> .panorama, 2-frame & 400mm pan -> .burst, override -> .burst verified"
     }
 
     static func testMetalFocusStacking() async throws -> String {

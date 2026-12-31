@@ -615,7 +615,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
         // Step 3A: Split incoherent transitions first so unrelated shots become standalone `.single` groups.
         let coherentRanges = splitCoherentSubRanges(
-            count: n,
+            episode: episode,
             edges: edges,
             maxBurstGapSeconds: maxBurstGapSeconds
         )
@@ -635,15 +635,22 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
     }
 
     private func splitCoherentSubRanges(
-        count: Int,
+        episode: [PhotoAsset],
         edges: [ConsecutiveEdgeSignals],
         maxBurstGapSeconds: TimeInterval
     ) -> [Range<Int>] {
+        let count = episode.count
         var ranges: [Range<Int>] = []
         var runStart = 0
 
         for i in 0..<edges.count {
-            if !isEdgeCoherent(edges[i], maxBurstGapSeconds: maxBurstGapSeconds) {
+            let preserveUserOverride = hasSharedGroupKindOverride(
+                episode[i],
+                episode[i + 1],
+                timeGap: edges[i].timeGap,
+                maxBurstGapSeconds: maxBurstGapSeconds
+            )
+            if !preserveUserOverride && !isEdgeCoherent(edges[i], maxBurstGapSeconds: maxBurstGapSeconds) {
                 ranges.append(runStart..<(i + 1))
                 runStart = i + 1
             }
@@ -691,10 +698,15 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
               mag <= configuration.panoramaMaxTranslation else {
             return false
         }
+        if edge.timeGap.isFinite, edge.timeGap < .greatestFiniteMagnitude {
+            guard edge.timeGap >= configuration.panoramaMinStepDurationSeconds else {
+                return false
+            }
+        }
         if let dist = edge.featureDistance, dist > configuration.panoramaMaxFeatureDistance {
             return false
         }
-        if let agreement = edge.overlapAgreement, agreement < 0.15 {
+        if let agreement = edge.overlapAgreement, agreement < configuration.panoramaMinOverlapAgreement {
             return false
         }
         return true
@@ -741,8 +753,9 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         }
 
         // Handle mixed coherent episodes (e.g., a 3-frame focus bracket or panorama sweep immediately
-        // adjacent to a burst at the same focal length) by peeling off high-confidence specialized runs.
-        if len >= 4 {
+        // adjacent to a burst at the same focal length) by peeling off high-confidence specialized runs,
+        // unless the entire range is uniformly locked by a user `groupKindOverride`.
+        if len >= 4 && !hasUniformGroupKindOverride(range, episode: episode) {
             if let splitResult = splitMixedSpecializedRuns(
                 range,
                 episode: episode,
@@ -757,6 +770,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         // Otherwise validate burst coherence across the run, splitting any wide-gap non-burst step.
         let burstSubRanges = splitByBurstCoherence(
             range: range,
+            episode: episode,
             edges: edges,
             maxBurstGapSeconds: maxBurstGapSeconds
         )
@@ -817,17 +831,41 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
             && summary.maxCentroidExcursion >= 0.10
     }
 
+    /// Determines whether `range` is an unambiguous `>= 3`-frame deliberate panorama sweep.
+    ///
+    /// Note:
+    ///   Enforces Kestrel's burst-first policy: 2-frame pairs, telephoto sequences above
+    ///   `panoramaMaxFocalLengthMM` (e.g. `135–600 mm` wildlife panning), rapid continuous-drive
+    ///   shutter bursts, low-overlap moving-subject pans, and erratic diagonal drift all fall
+    ///   through to `.burst`.
+    ///
+    /// Args:
+    ///   range: Candidate contiguous index range inside `episode`.
+    ///   episode: Chronologically ordered assets in the optical episode.
+    ///   edges: Consecutive pairwise registration, feature distance, and overlap signals.
+    ///
+    /// Returns:
+    ///   `true` only when all `>= 3` frames satisfy focal-length, cadence, overlap, directional,
+    ///   step-consistency, cumulative-span, and perpendicular-drift criteria.
     private func isPanoramaRange(
         _ range: Range<Int>,
         episode: [PhotoAsset],
         edges: [ConsecutiveEdgeSignals]
     ) -> Bool {
         let len = range.count
-        guard len >= 2 else { return false }
+        guard len >= 3 else { return false }
         guard focalLengthsConsistentAcrossRange(range, episode: episode) else { return false }
+
+        // Telephoto guard: long wildlife lenses default to `.burst` rather than `.panorama`.
+        let focals = range.compactMap { episode[$0].metadata.focalLengthMM }
+        if focals.contains(where: { $0 > configuration.panoramaMaxFocalLengthMM }) {
+            return false
+        }
 
         var vectors: [CGVector] = []
         vectors.reserveCapacity(len - 1)
+        var finiteGaps: [TimeInterval] = []
+        finiteGaps.reserveCapacity(len - 1)
 
         for edgeIdx in range.lowerBound..<(range.upperBound - 1) {
             let edge = edges[edgeIdx]
@@ -835,31 +873,60 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                 return false
             }
             vectors.append(vec)
+            if edge.timeGap.isFinite, edge.timeGap < .greatestFiniteMagnitude {
+                finiteGaps.append(edge.timeGap)
+            }
         }
 
-        if len >= 3 {
-            // Every consecutive pair of translation vectors must move monotonically along a consistent direction.
-            for i in 0..<(vectors.count - 1) {
-                let cosSim = directionCosine(vectors[i], vectors[i + 1])
-                guard cosSim > configuration.panoramaMinDirectionCosine else {
-                    return false
-                }
+        // Median cadence guard: require deliberate sweep pacing when capture timestamps exist.
+        if !finiteGaps.isEmpty {
+            let sortedGaps = finiteGaps.sorted()
+            let mid = sortedGaps.count / 2
+            let medianGap: TimeInterval = sortedGaps.count.isMultiple(of: 2)
+                ? 0.5 * (sortedGaps[mid - 1] + sortedGaps[mid])
+                : sortedGaps[mid]
+            guard medianGap >= configuration.panoramaMinMedianStepDurationSeconds else {
+                return false
             }
-            // Confirm cumulative sweep magnitude exceeds the largest single step (monotonic progression).
-            let totalDX = vectors.map(\.dx).reduce(0, +)
-            let totalDY = vectors.map(\.dy).reduce(0, +)
-            let totalMag = hypot(totalDX, totalDY)
-            let maxStep = vectors.map { hypot($0.dx, $0.dy) }.max() ?? 0
-            return totalMag > maxStep * 1.15
-        } else {
-            // 2-frame panorama: require clear axial sweep and non-rapid-panning cadence or substantial step.
-            let v = vectors[0]
-            let mag = hypot(v.dx, v.dy)
-            guard mag > 0 else { return false }
-            let axialAlignment = max(abs(v.dx), abs(v.dy)) / mag
-            let edge = edges[range.lowerBound]
-            return axialAlignment >= 0.80 && (edge.timeGap >= 0.35 || mag >= 0.22)
         }
+
+        // Every consecutive pair of translation vectors must move monotonically along a consistent direction.
+        for i in 0..<(vectors.count - 1) {
+            let cosSim = directionCosine(vectors[i], vectors[i + 1])
+            guard cosSim >= configuration.panoramaMinDirectionCosine else {
+                return false
+            }
+        }
+
+        // Step-size consistency guard: reject runs mixing tiny jitters with large recompositions.
+        let stepMags = vectors.map { hypot($0.dx, $0.dy) }
+        let minStep = stepMags.min() ?? 0
+        let maxStep = stepMags.max() ?? 0
+        guard maxStep > 1e-6, (minStep / maxStep) >= 0.35 else {
+            return false
+        }
+
+        // Cumulative span guard: net sweep must cover a substantial fraction of the frame and exceed single steps.
+        let totalDX = vectors.map(\.dx).reduce(0, +)
+        let totalDY = vectors.map(\.dy).reduce(0, +)
+        let totalMag = hypot(totalDX, totalDY)
+        guard totalMag >= max(configuration.panoramaMinCumulativeSpan, maxStep * 1.45) else {
+            return false
+        }
+
+        // Perpendicular drift guard: reject erratic diagonal wildlife tracking around the net sweep axis.
+        let ux = totalDX / totalMag
+        let uy = totalDY / totalMag
+        let px = -uy
+        let py = ux
+        let totalPerpExcursion = vectors.reduce(0.0) { acc, v in
+            acc + abs(v.dx * px + v.dy * py)
+        }
+        guard (totalPerpExcursion / totalMag) <= 0.22 else {
+            return false
+        }
+
+        return true
     }
 
     private func splitMixedSpecializedRuns(
@@ -880,7 +947,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                 if panoEnd > cursor,
                    let vPrev = edges[panoEnd - 1].translation,
                    let vCurr = edges[panoEnd].translation,
-                   directionCosine(vPrev, vCurr) <= configuration.panoramaMinDirectionCosine {
+                   directionCosine(vPrev, vCurr) < configuration.panoramaMinDirectionCosine {
                     break
                 }
                 panoEnd += 1
@@ -922,6 +989,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
             } else {
                 let burstSubs = splitByBurstCoherence(
                     range: segRange,
+                    episode: episode,
                     edges: edges,
                     maxBurstGapSeconds: maxBurstGapSeconds
                 )
@@ -935,6 +1003,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
     private func splitByBurstCoherence(
         range: Range<Int>,
+        episode: [PhotoAsset],
         edges: [ConsecutiveEdgeSignals],
         maxBurstGapSeconds: TimeInterval
     ) -> [Range<Int>] {
@@ -942,7 +1011,13 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         var result: [Range<Int>] = []
         var start = range.lowerBound
         for edgeIdx in range.lowerBound..<(range.upperBound - 1) {
-            if !isBurstCandidateEdge(edges[edgeIdx], maxBurstGapSeconds: maxBurstGapSeconds) {
+            let preserveUserOverride = hasSharedGroupKindOverride(
+                episode[edgeIdx],
+                episode[edgeIdx + 1],
+                timeGap: edges[edgeIdx].timeGap,
+                maxBurstGapSeconds: maxBurstGapSeconds
+            )
+            if !preserveUserOverride && !isBurstCandidateEdge(edges[edgeIdx], maxBurstGapSeconds: maxBurstGapSeconds) {
                 result.append(start..<(edgeIdx + 1))
                 start = edgeIdx + 1
             }
@@ -953,11 +1028,91 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
     // MARK: - Helpers
 
+    /// Resolves the effective `GroupKind` for a cluster by honoring persisted `PhotoAsset.groupKindOverride`
+    /// values over automatic classification when present.
+    ///
+    /// Args:
+    ///   members: Ordered `PhotoAsset` members belonging to the candidate cluster.
+    ///   defaultKind: Automatically classified `GroupKind` prior to applying user overrides.
+    ///
+    /// Returns:
+    ///   `.single` for 0–1 member clusters; the user-overridden `GroupKind` when all non-nil overrides
+    ///   agree or a winning override covers at least half of `members`; otherwise `defaultKind`.
+    private func resolvedOverrideKind(
+        for members: [PhotoAsset],
+        defaultKind: GroupKind
+    ) -> GroupKind {
+        guard members.count > 1 else { return .single }
+
+        let overrides = members.compactMap(\.groupKindOverride).filter { $0 != .single }
+        guard !overrides.isEmpty else { return defaultKind }
+
+        var counts: [GroupKind: Int] = [:]
+        for kind in overrides {
+            counts[kind, default: 0] += 1
+        }
+
+        if counts.count == 1, let agreedKind = counts.keys.first {
+            return agreedKind
+        }
+
+        let ranked = counts.sorted { $0.value > $1.value }
+        if let top = ranked.first,
+           top.value * 2 >= members.count,
+           (ranked.count == 1 || top.value > ranked[1].value) {
+            return top.key
+        }
+
+        return defaultKind
+    }
+
+    /// Checks whether two consecutive assets share an identical non-nil user `groupKindOverride`
+    /// within the episode temporal window so background refinement never splits a user-locked group.
+    ///
+    /// Args:
+    ///   lhs: Preceding asset in the episode.
+    ///   rhs: Following asset in the episode.
+    ///   timeGap: Inter-frame timestamp delta in seconds.
+    ///   maxBurstGapSeconds: Configured rapid-burst cadence window in seconds.
+    ///
+    /// Returns:
+    ///   `true` when both assets share the same non-single `groupKindOverride` within the episode window.
+    private func hasSharedGroupKindOverride(
+        _ lhs: PhotoAsset,
+        _ rhs: PhotoAsset,
+        timeGap: TimeInterval,
+        maxBurstGapSeconds: TimeInterval
+    ) -> Bool {
+        guard let lhsOverride = lhs.groupKindOverride,
+              let rhsOverride = rhs.groupKindOverride,
+              lhsOverride == rhsOverride,
+              lhsOverride != .single else {
+            return false
+        }
+        return timeGap <= max(maxBurstGapSeconds, configuration.maxEpisodeGapSeconds)
+    }
+
+    private func hasUniformGroupKindOverride(_ range: Range<Int>, episode: [PhotoAsset]) -> Bool {
+        guard range.count > 1,
+              let firstOverride = episode[range.lowerBound].groupKindOverride,
+              firstOverride != .single else {
+            return false
+        }
+        for idx in (range.lowerBound + 1)..<range.upperBound {
+            if episode[idx].groupKindOverride != firstOverride {
+                return false
+            }
+        }
+        return true
+    }
+
     private func materializeGroups(from clusters: [([PhotoAsset], GroupKind)]) -> [PhotoGroup] {
         var seenIDs = Set<String>()
         return clusters.enumerated().compactMap { idx, entry in
-            let (members, kind) = entry
+            let (members, defaultKind) = entry
             guard let first = members.first else { return nil }
+
+            let kind = resolvedOverrideKind(for: members, defaultKind: defaultKind)
 
             let recommendedID: String?
             if kind == .burst && members.count > 1 {
@@ -972,7 +1127,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
             return PhotoGroup(
                 id: uniqueID,
-                kind: members.count > 1 ? kind : .single,
+                kind: kind,
                 assetIDs: members.map(\.id),
                 recommendedAssetID: recommendedID,
                 startDate: members.compactMap(\.metadata.captureDate).min(),

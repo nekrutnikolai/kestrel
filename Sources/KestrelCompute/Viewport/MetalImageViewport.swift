@@ -146,7 +146,20 @@ public struct MetalImageViewport: NSViewRepresentable {
             }
         }
 
+        /// Handles primary mouse-down events for double-click 1:1 loupe toggling and drag panning.
+        ///
+        /// Resigns active text-field focus (`NSText` / `NSTextView`, such as `NSSearchField`'s field
+        /// editor after `⌘F` search) before processing canvas gestures per Apple's Human Interface
+        /// Guidelines (https://developer.apple.com/design/human-interface-guidelines) so arrow-key
+        /// photo navigation responds immediately after clicking the Loupe canvas.
+        ///
+        /// Args:
+        ///   event: AppKit mouse-down event delivered to the Metal viewport.
         public override func mouseDown(with event: NSEvent) {
+            if let responder = window?.firstResponder,
+               responder is NSText || responder is NSTextView {
+                window?.makeFirstResponder(nil)
+            }
             if event.clickCount == 2 {
                 coordinator?.handleDoubleClick()
                 lastDragPoint = nil

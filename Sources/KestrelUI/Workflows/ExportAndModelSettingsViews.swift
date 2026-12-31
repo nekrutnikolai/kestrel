@@ -683,6 +683,20 @@ public struct WildlifeModelSettingsSection: View {
                     }
                 }
             }
+
+            Section("Classification Feedback") {
+                HStack(spacing: 10) {
+                    Text("Classification Feedback: \(state.savedFeedbackCount) \(state.savedFeedbackCount == 1 ? "report" : "reports") logged")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Export JSON…") {
+                        state.promptExportClassificationFeedback()
+                    }
+                    .controlSize(.small)
+                    .disabled(state.savedFeedbackCount == 0)
+                }
+            }
         }
         .onAppear {
             store.hydrateAPIKey(for: state.preferredOnlineVerifier, state: state)

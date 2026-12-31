@@ -651,7 +651,7 @@ private struct KestrelLoupeColumnView: View {
 
                         MergedMasterCanvasOverlay(state: state)
 
-                        if state.isSubjectHighlightActive && !state.isCompareModeActive {
+                        if state.isSubjectHighlightActive {
                             WildlifeSubjectHighlightOverlay(state: state)
                         }
                     }
@@ -792,153 +792,352 @@ private struct KestrelLoupeColumnView: View {
 
 // MARK: - Zoom/Pan-Synchronized Wildlife Subject Bounding Box & Species Callout Overlay
 
-/// Renders a refined, zoom/pan-synchronized rounded bounding frame and `.ultraThinMaterial` species
-/// callout pill over the Loupe canvas when the user clicks the species card in the Info Inspector.
+/// Layer-backed AppKit `NSView` that renders the wildlife subject bounding box, corner brackets, and
+/// species callout pill directly above `InteractiveMTKView`'s `.rgba16Float` `CAMetalLayer`, passing
+/// all canvas drag/scroll/magnify/double-click events straight through except clicks on the pill's dismiss (`×`) target.
+private final class SubjectHighlightOverlayNSView: NSView {
+    struct Configuration: Equatable {
+        let commonName: String
+        let secondaryLabel: String?
+        let confidencePercent: Int?
+        let normalizedBox: NormalizedBoundingBox?
+        let isDetecting: Bool
+        let fitScale: SIMD2<Float>
+        let zoomScale: Float
+        let panOffset: SIMD2<Float>
+    }
+
+    var configuration: Configuration? {
+        didSet {
+            if configuration != oldValue {
+                updateAccessibilityMetadata()
+                needsDisplay = true
+            }
+        }
+    }
+    var onDismiss: (() -> Void)?
+    private var dismissHitRect: NSRect = .zero
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.zPosition = 1000
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func updateAccessibilityMetadata() {
+        if let cfg = configuration {
+            setAccessibilityElement(true)
+            setAccessibilityRole(.group)
+            setAccessibilityLabel("Subject highlight: \(cfg.commonName)")
+        } else {
+            setAccessibilityElement(false)
+            setAccessibilityLabel(nil)
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = superview != nil ? convert(point, from: superview) : point
+        if !dismissHitRect.isEmpty && dismissHitRect.insetBy(dx: -4, dy: -4).contains(local) {
+            return self
+        }
+        return nil
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if !dismissHitRect.isEmpty && dismissHitRect.insetBy(dx: -4, dy: -4).contains(local) {
+            onDismiss?()
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        dismissHitRect = .zero
+        guard bounds.width >= 8, bounds.height >= 8,
+              let cfg = configuration,
+              let ctx = NSGraphicsContext.current?.cgContext else {
+            return
+        }
+
+        let cyanColor = NSColor(srgbRed: 0.16, green: 0.88, blue: 1.0, alpha: 0.96)
+        let darkHalo = NSColor.black.withAlphaComponent(0.62)
+
+        if let box = cfg.normalizedBox {
+            let projectToView: (Double, Double) -> CGPoint = { u, v in
+                let quadX = Float(2.0 * u - 1.0)
+                let quadY = Float(1.0 - 2.0 * v)
+                let ndcX = quadX * cfg.fitScale.x * cfg.zoomScale + cfg.panOffset.x
+                let ndcY = quadY * cfg.fitScale.y * cfg.zoomScale + cfg.panOffset.y
+                return CGPoint(
+                    x: CGFloat(0.5 * (ndcX + 1.0)) * self.bounds.width,
+                    y: CGFloat(0.5 * (1.0 - ndcY)) * self.bounds.height
+                )
+            }
+
+            let topLeft = projectToView(box.x, box.y)
+            let bottomRight = projectToView(box.x + box.width, box.y + box.height)
+            let rawRect = CGRect(
+                x: min(topLeft.x, bottomRight.x),
+                y: min(topLeft.y, bottomRight.y),
+                width: max(28, abs(bottomRight.x - topLeft.x)),
+                height: max(28, abs(bottomRight.y - topLeft.y))
+            )
+            let clampedRect = rawRect.intersection(bounds.insetBy(dx: 3, dy: 3))
+            let rect = clampedRect.width >= 20 && clampedRect.height >= 20 ? clampedRect : rawRect
+            let cornerRadius: CGFloat = 11.0
+
+            ctx.saveGState()
+            // Subtle interior tint + dark outer halo + bright cyan rounded border:
+            let boxPath = CGPath(
+                roundedRect: rect,
+                cornerWidth: cornerRadius,
+                cornerHeight: cornerRadius,
+                transform: nil
+            )
+            ctx.addPath(boxPath)
+            ctx.setFillColor(cyanColor.withAlphaComponent(0.06).cgColor)
+            ctx.fillPath()
+
+            ctx.addPath(boxPath)
+            ctx.setStrokeColor(darkHalo.cgColor)
+            ctx.setLineWidth(4.6)
+            ctx.strokePath()
+
+            ctx.addPath(boxPath)
+            ctx.setStrokeColor(cyanColor.cgColor)
+            ctx.setLineWidth(2.2)
+            ctx.strokePath()
+
+            // Crisp corner viewfinder accents:
+            let bracketLen = min(22.0, max(10.0, min(rect.width, rect.height) * 0.16))
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
+            ctx.setLineWidth(2.8)
+            ctx.setLineCap(.round)
+
+            let corners: [(CGPoint, CGFloat, CGFloat)] = [
+                (CGPoint(x: rect.minX, y: rect.minY), 1, 1),
+                (CGPoint(x: rect.maxX, y: rect.minY), -1, 1),
+                (CGPoint(x: rect.minX, y: rect.maxY), 1, -1),
+                (CGPoint(x: rect.maxX, y: rect.maxY), -1, -1)
+            ]
+            for (pt, sx, sy) in corners {
+                ctx.move(to: CGPoint(x: pt.x + sx * cornerRadius, y: pt.y))
+                ctx.addLine(to: CGPoint(x: pt.x + sx * (cornerRadius + bracketLen), y: pt.y))
+                ctx.move(to: CGPoint(x: pt.x, y: pt.y + sy * cornerRadius))
+                ctx.addLine(to: CGPoint(x: pt.x, y: pt.y + sy * (cornerRadius + bracketLen)))
+            }
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            drawCalloutPill(in: ctx, cfg: cfg, anchorRect: rect, cyanColor: cyanColor)
+        } else if cfg.isDetecting {
+            let placeholderAnchor = CGRect(x: bounds.midX - 60, y: 54, width: 120, height: 2)
+            drawCalloutPill(
+                in: ctx,
+                cfg: Configuration(
+                    commonName: "Locating \(cfg.commonName)…",
+                    secondaryLabel: nil,
+                    confidencePercent: nil,
+                    normalizedBox: nil,
+                    isDetecting: true,
+                    fitScale: cfg.fitScale,
+                    zoomScale: cfg.zoomScale,
+                    panOffset: cfg.panOffset
+                ),
+                anchorRect: placeholderAnchor,
+                cyanColor: cyanColor
+            )
+        }
+    }
+
+    private func drawCalloutPill(
+        in ctx: CGContext,
+        cfg: Configuration,
+        anchorRect: CGRect,
+        cyanColor: NSColor
+    ) {
+        let primaryAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+            .foregroundColor: NSColor.white
+        ]
+        let secondaryAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFontManager.shared.convert(
+                NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                toHaveTrait: .italicFontMask
+            ),
+            .foregroundColor: NSColor(white: 0.80, alpha: 1.0)
+        ]
+        let confAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .medium),
+            .foregroundColor: cyanColor
+        ]
+
+        let combined = NSMutableAttributedString(string: cfg.commonName, attributes: primaryAttrs)
+        if let sec = cfg.secondaryLabel, !sec.isEmpty {
+            combined.append(NSAttributedString(string: "  \(sec)", attributes: secondaryAttrs))
+        }
+        if let pct = cfg.confidencePercent {
+            combined.append(NSAttributedString(string: "  \(pct)%", attributes: confAttrs))
+        }
+
+        let maxTextWidth = max(120.0, bounds.width - 84.0)
+        var textSize = combined.size()
+        if textSize.width > maxTextWidth {
+            textSize.width = maxTextWidth
+        }
+
+        let padX: CGFloat = 12.0
+        let closeCircleSize: CGFloat = 15.0
+        let gapToClose: CGFloat = 8.0
+        let pillHeight: CGFloat = 28.0
+        let pillWidth = min(bounds.width - 20.0, ceil(textSize.width) + padX * 2 + gapToClose + closeCircleSize)
+
+        let clampedMidX = min(
+            max(10.0 + pillWidth * 0.5, anchorRect.midX),
+            max(10.0 + pillWidth * 0.5, bounds.width - 10.0 - pillWidth * 0.5)
+        )
+        let preferredTopY: CGFloat = anchorRect.minY >= (pillHeight + 14.0)
+            ? (anchorRect.minY - pillHeight - 8.0)
+            : min(bounds.height - pillHeight - 10.0, anchorRect.maxY + 8.0)
+        let pillY = max(10.0, preferredTopY)
+        let pillRect = CGRect(x: clampedMidX - pillWidth * 0.5, y: pillY, width: pillWidth, height: pillHeight)
+
+        ctx.saveGState()
+        let pillPath = CGPath(
+            roundedRect: pillRect,
+            cornerWidth: pillHeight * 0.5,
+            cornerHeight: pillHeight * 0.5,
+            transform: nil
+        )
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 8, color: NSColor.black.withAlphaComponent(0.45).cgColor)
+        ctx.addPath(pillPath)
+        ctx.setFillColor(NSColor(white: 0.10, alpha: 0.88).cgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addPath(pillPath)
+        ctx.setStrokeColor(cyanColor.withAlphaComponent(0.65).cgColor)
+        ctx.setLineWidth(1.1)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        let textRect = CGRect(
+            x: pillRect.minX + padX,
+            y: pillRect.minY + (pillHeight - ceil(textSize.height)) * 0.5 - 0.5,
+            width: max(40.0, pillWidth - padX * 2 - gapToClose - closeCircleSize),
+            height: ceil(textSize.height) + 2.0
+        )
+        combined.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+
+        let closeRect = CGRect(
+            x: pillRect.maxX - padX - closeCircleSize,
+            y: pillRect.minY + (pillHeight - closeCircleSize) * 0.5,
+            width: closeCircleSize,
+            height: closeCircleSize
+        )
+        dismissHitRect = closeRect
+
+        ctx.saveGState()
+        ctx.setFillColor(NSColor(white: 1.0, alpha: 0.18).cgColor)
+        ctx.fillEllipse(in: closeRect)
+        ctx.setStrokeColor(NSColor(white: 0.90, alpha: 0.95).cgColor)
+        ctx.setLineWidth(1.4)
+        ctx.setLineCap(.round)
+        let inset: CGFloat = 4.5
+        ctx.move(to: CGPoint(x: closeRect.minX + inset, y: closeRect.minY + inset))
+        ctx.addLine(to: CGPoint(x: closeRect.maxX - inset, y: closeRect.maxY - inset))
+        ctx.move(to: CGPoint(x: closeRect.maxX - inset, y: closeRect.minY + inset))
+        ctx.addLine(to: CGPoint(x: closeRect.minX + inset, y: closeRect.maxY - inset))
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+}
+
+private struct SubjectHighlightNSViewRepresentable: NSViewRepresentable {
+    let configuration: SubjectHighlightOverlayNSView.Configuration?
+    let onDismiss: () -> Void
+
+    func makeNSView(context: Context) -> SubjectHighlightOverlayNSView {
+        let view = SubjectHighlightOverlayNSView(frame: .zero)
+        view.configuration = configuration
+        view.onDismiss = onDismiss
+        return view
+    }
+
+    func updateNSView(_ nsView: SubjectHighlightOverlayNSView, context: Context) {
+        nsView.onDismiss = onDismiss
+        nsView.configuration = configuration
+        if let superview = nsView.superview, superview.subviews.last !== nsView {
+            // Ensure this AppKit overlay NSView always remains ordered above InteractiveMTKView.
+            superview.addSubview(nsView, positioned: .above, relativeTo: nil)
+        }
+    }
+}
+
+/// Renders a refined, zoom/pan-synchronized rounded bounding frame and species callout pill
+/// over the Loupe canvas using a top-ordered AppKit `NSView` above `MetalImageViewport` (`CAMetalLayer`).
 ///
 /// Aligned with Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
 private struct WildlifeSubjectHighlightOverlay: View {
     @Bindable var state: KestrelAppState
 
     var body: some View {
-        GeometryReader { geo in
-            if let asset = state.selectedAsset {
-                let prediction = state.speciesPredictions[asset.id]
-                let isWildlife = (prediction?.primary.isWildlife != false)
-                    || !(asset.speciesLabel ?? "").isEmpty
-                if isWildlife,
-                   let commonName = prediction?.primary.commonName ?? asset.speciesLabel ?? asset.speciesFamily,
-                   !commonName.isEmpty {
-                    let secondaryLabel: String? = {
-                        if let scientific = prediction?.primary.scientificName, !scientific.isEmpty {
-                            return scientific
-                        }
-                        if let family = prediction?.primary.familyName ?? asset.speciesFamily,
-                           !family.isEmpty,
-                           family != commonName {
-                            return family
-                        }
-                        return nil
-                    }()
-                    let confidencePercent: Int? = prediction.map {
-                        Int(($0.primary.confidence * 100.0).rounded())
-                    }
-
-                    if let box = state.resolvedSubjectBoundingBox(for: asset) {
-                        let fitScale = state.currentAspectFitScale()
-                        let zoom = state.zoomScale
-                        let pan = state.panOffset
-
-                        let projectToView: (Double, Double) -> CGPoint = { u, v in
-                            let quadX = Float(2.0 * u - 1.0)
-                            let quadY = Float(1.0 - 2.0 * v)
-                            let ndcX = quadX * fitScale.x * zoom + pan.x
-                            let ndcY = quadY * fitScale.y * zoom + pan.y
-                            return CGPoint(
-                                x: CGFloat(0.5 * (ndcX + 1.0)) * geo.size.width,
-                                y: CGFloat(0.5 * (1.0 - ndcY)) * geo.size.height
-                            )
-                        }
-
-                        let topLeft = projectToView(box.x, box.y)
-                        let bottomRight = projectToView(box.x + box.width, box.y + box.height)
-                        let rect = CGRect(
-                            x: min(topLeft.x, bottomRight.x),
-                            y: min(topLeft.y, bottomRight.y),
-                            width: max(24, abs(bottomRight.x - topLeft.x)),
-                            height: max(24, abs(bottomRight.y - topLeft.y))
-                        )
-
-                        let horizontalMargin = min(130.0, max(16.0, geo.size.width * 0.25))
-                        let clampedMidX = min(
-                            max(horizontalMargin, rect.midX),
-                            max(horizontalMargin, geo.size.width - horizontalMargin)
-                        )
-                        let pillHalfHeight: CGFloat = 14.0
-                        let preferredY: CGFloat = rect.minY < 46.0
-                            ? (rect.maxY + 14.0 + pillHalfHeight)
-                            : (rect.minY - 14.0 - pillHalfHeight)
-                        let clampedY = min(
-                            max(22.0, preferredY),
-                            max(22.0, geo.size.height - 22.0)
-                        )
-
-                        ZStack {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(Color.black.opacity(0.50), lineWidth: 3.2)
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(Color.cyan.opacity(0.92), lineWidth: 1.75)
-                            }
-                            .frame(width: rect.width, height: rect.height)
-                            .position(x: rect.midX, y: rect.midY)
-                            .allowsHitTesting(false)
-
-                            HStack(spacing: 6) {
-                                Image(systemName: "viewfinder")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.cyan)
-
-                                Text(commonName)
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-
-                                if let secondaryLabel {
-                                    Text(secondaryLabel)
-                                        .font(.caption2)
-                                        .italic()
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-
-                                if let confidencePercent {
-                                    Text("\(confidencePercent)%")
-                                        .font(.caption2.monospacedDigit().weight(.medium))
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Button {
-                                    state.isSubjectHighlightActive = false
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .help("Dismiss subject highlight (Esc)")
-                                .accessibilityLabel("Dismiss subject highlight")
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(.ultraThinMaterial, in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color.cyan.opacity(0.45), lineWidth: 0.75)
-                            )
-                            .shadow(color: .black.opacity(0.28), radius: 6, y: 2)
-                            .position(x: clampedMidX, y: clampedY)
-                        }
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityLabel("Subject highlight: \(commonName)")
-                    } else if state.isDetectingSubjectBox {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-                            Text("Locating \(commonName)…")
-                                .font(.caption.weight(.medium))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .position(x: geo.size.width * 0.5, y: 28)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityLabel("Subject highlight: \(commonName)")
-                    }
-                }
+        let configuration: SubjectHighlightOverlayNSView.Configuration? = {
+            guard let asset = state.selectedAsset,
+                  state.hasWildlifeSpecies(for: asset) else {
+                return nil
             }
+            let prediction = state.speciesPredictions[asset.id]
+            guard let commonName = prediction?.primary.commonName ?? asset.speciesLabel ?? asset.speciesFamily,
+                  !commonName.isEmpty else {
+                return nil
+            }
+            let secondaryLabel: String? = {
+                if let scientific = prediction?.primary.scientificName, !scientific.isEmpty {
+                    return scientific
+                }
+                if let family = prediction?.primary.familyName ?? asset.speciesFamily,
+                   !family.isEmpty,
+                   family != commonName {
+                    return family
+                }
+                return nil
+            }()
+            let confidencePercent: Int? = prediction.map {
+                Int(($0.primary.confidence * 100.0).rounded())
+            }
+            let box = state.activeSubjectBoundingBox ?? state.resolvedSubjectBoundingBox(for: asset)
+            guard box != nil || state.isDetectingSubjectBox else {
+                return nil
+            }
+            return SubjectHighlightOverlayNSView.Configuration(
+                commonName: commonName,
+                secondaryLabel: secondaryLabel,
+                confidencePercent: confidencePercent,
+                normalizedBox: box,
+                isDetecting: state.isDetectingSubjectBox,
+                fitScale: state.currentAspectFitScale(),
+                zoomScale: state.zoomScale,
+                panOffset: state.panOffset
+            )
+        }()
+
+        SubjectHighlightNSViewRepresentable(configuration: configuration) {
+            state.isSubjectHighlightActive = false
         }
-        .clipped()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

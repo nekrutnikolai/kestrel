@@ -49,6 +49,22 @@ final class LoupeCompareController {
     private var savedLockedPan: SIMD2<Float> = .zero
     private var lastObservedSelectedAssetID: String?
 
+    /// Resolves a valid pinned candidate asset ID strictly belonging to `state.selectedGroup`.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    ///
+    /// Returns:
+    ///   The pinned `compareCandidateAssetID` if it belongs to `state.selectedGroup`,
+    ///   otherwise `state.selectedGroup?.primaryAssetID`, or `nil` when no group is selected.
+    func validCandidateID(for state: KestrelAppState) -> String? {
+        guard let group = state.selectedGroup else { return nil }
+        if let pinned = state.compareCandidateAssetID, group.assetIDs.contains(pinned) {
+            return pinned
+        }
+        return group.primaryAssetID
+    }
+
     /// Ensures a valid pinned candidate exists when compare mode becomes active and aligns
     /// the challenger pane to an adjacent frame when both panes start on the same photo.
     ///
@@ -56,9 +72,7 @@ final class LoupeCompareController {
     ///   state: Shared `KestrelAppState` coordinator.
     func prepareCompareSession(state: KestrelAppState) {
         let group = state.selectedGroup
-        let resolvedCandidateID = state.compareCandidateAssetID
-            ?? group?.primaryAssetID
-            ?? state.selectedAssetID
+        let resolvedCandidateID = validCandidateID(for: state)
 
         if state.compareCandidateAssetID != resolvedCandidateID {
             state.compareCandidateAssetID = resolvedCandidateID
@@ -78,18 +92,23 @@ final class LoupeCompareController {
         savedLockedPan = state.panOffset
         winnerSide = .candidate
 
-        if let candidateID = state.compareCandidateAssetID {
+        if let candidateID = resolvedCandidateID {
             loadCandidateFrame(assetID: candidateID, state: state, fullSensor: state.zoomScale > 1.5)
+        } else {
+            teardown()
         }
     }
 
-    /// Stops any in-flight candidate decode when leaving compare mode.
+    /// Stops any in-flight candidate decode and clears cached candidate frames when leaving compare mode.
     func teardown() {
         candidateDecodeTask?.cancel()
         candidateDecodeTask = nil
         inFlightCandidateID = nil
         inFlightCandidateFullSensor = false
         isDecodingCandidate = false
+        candidateFrame = nil
+        candidateFrameAssetID = nil
+        candidateFallbackImage = nil
     }
 
     /// Preserves locked zoom and pan offset when cycling the right-hand challenger frame.
@@ -214,7 +233,7 @@ final class LoupeCompareController {
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     func upgradeCandidateToFullSensor(state: KestrelAppState) {
-        guard let candidateID = state.compareCandidateAssetID ?? state.selectedGroup?.primaryAssetID,
+        guard let candidateID = validCandidateID(for: state),
               candidateFrame?.isFullSensor != true else { return }
         loadCandidateFrame(assetID: candidateID, state: state, fullSensor: true)
     }
@@ -224,8 +243,10 @@ final class LoupeCompareController {
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     func swapCandidate(state: KestrelAppState) {
-        guard let currentSelectedID = state.selectedAssetID else { return }
-        let previousCandidateID = state.compareCandidateAssetID ?? state.selectedGroup?.primaryAssetID
+        guard let group = state.selectedGroup,
+              let currentSelectedID = state.selectedAssetID,
+              group.assetIDs.contains(currentSelectedID) else { return }
+        let previousCandidateID = validCandidateID(for: state)
         guard let previousCandidateID, previousCandidateID != currentSelectedID else { return }
 
         let zoom = state.zoomScale
@@ -262,7 +283,7 @@ final class LoupeCompareController {
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     func pickWinnerAndExit(state: KestrelAppState) {
-        let candidateID = state.compareCandidateAssetID ?? state.selectedGroup?.primaryAssetID
+        let candidateID = validCandidateID(for: state)
         let winnerID: String?
         switch winnerSide {
         case .candidate:
@@ -307,7 +328,7 @@ public struct LoupeCompareView: View {
     }
 
     public var body: some View {
-        let candidateID = state.compareCandidateAssetID ?? state.selectedGroup?.primaryAssetID
+        let candidateID = controller.validCandidateID(for: state)
         let candidateAsset = state.asset(forID: candidateID)
         let challengerAsset = state.selectedAsset
 
@@ -359,7 +380,8 @@ public struct LoupeCompareView: View {
             controller.teardown()
         }
         .onChange(of: state.compareCandidateAssetID) { _, newCandidateID in
-            if let newCandidateID {
+            if let newCandidateID,
+               newCandidateID == controller.validCandidateID(for: state) {
                 controller.loadCandidateFrame(
                     assetID: newCandidateID,
                     state: state,
@@ -525,6 +547,7 @@ public struct LoupeCompareView: View {
 
             Button {
                 state.isCompareModeActive = false
+                state.compareCandidateAssetID = nil
             } label: {
                 Text("Exit")
                     .font(.caption.weight(.medium))

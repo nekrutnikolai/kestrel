@@ -294,24 +294,19 @@ public final class ContextualWorkflowController {
 
     // MARK: - Group Reclassification & Splitting with Full Undo/Redo
 
-    /// Reclassifies `group` to `newKind` via `state.services.grouper` with Undo/Redo support.
+    /// Reclassifies `group` to `newKind` via `KestrelAppState.flagGroupMisclassification`
+    /// with persistent SQLite overrides, feedback logging, and Undo/Redo support.
     ///
     /// Args:
     ///   group: Target `PhotoGroup`.
     ///   newKind: Desired `GroupKind`.
     ///   state: Shared `KestrelAppState` coordinator.
     public func reclassifyGroup(_ group: PhotoGroup, to newKind: GroupKind, state: KestrelAppState) {
-        guard group.kind != newKind,
-              let idx = state.groupIndex(forID: group.id) else { return }
-        let updated = state.services.grouper.reclassifyGroup(group, to: newKind)
-
-        applyGroupsMutation(
-            range: idx..<(idx + 1),
-            replacementSlice: [updated],
-            selectedGroupID: updated.id,
-            actionName: "Reclassify as \(newKind.displayName)",
-            hudMessage: "Group set to \(newKind.displayName)",
-            state: state
+        guard group.kind != newKind else { return }
+        state.flagGroupMisclassification(
+            group,
+            correctedKind: newKind,
+            note: "Manual HUD reclassification"
         )
     }
 
@@ -587,6 +582,20 @@ public struct ContextualGroupWorkflowHUD: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .help("Re-merge focus stack with current slice selection")
+
+                Button {
+                    state.flagGroupMisclassification(
+                        group,
+                        correctedKind: .burst,
+                        note: "Flagged Not a Focus Stack from Loupe HUD"
+                    )
+                } label: {
+                    Label("Not a Stack", systemImage: "arrow.uturn.backward.circle")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Flag misclassified focus stack and convert to Burst")
             } else {
                 Divider().frame(height: 14)
 
@@ -606,6 +615,20 @@ public struct ContextualGroupWorkflowHUD: View {
                     .controlSize(.small)
                     .help("Exclude or include the current slice before merging")
                 }
+
+                Button {
+                    state.flagGroupMisclassification(
+                        group,
+                        correctedKind: .burst,
+                        note: "Flagged Not a Focus Stack from Loupe HUD"
+                    )
+                } label: {
+                    Label("Not a Stack", systemImage: "arrow.uturn.backward.circle")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Flag misclassified focus stack and convert to Burst")
 
                 Button {
                     controller.startFocusStackMerge(group: group, state: state)
@@ -736,6 +759,20 @@ public struct ContextualGroupWorkflowHUD: View {
                 }
 
                 Button {
+                    state.flagGroupMisclassification(
+                        group,
+                        correctedKind: .burst,
+                        note: "Flagged Not a Panorama from Loupe HUD"
+                    )
+                } label: {
+                    Label("Not a Pano", systemImage: "arrow.uturn.backward.circle")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Flag misclassified panorama and convert to Burst")
+
+                Button {
                     controller.startPanoramaStitch(group: group, state: state)
                 } label: {
                     Label(stitchedResult == nil ? "Stitch" : "Re-Stitch", systemImage: "pano.fill")
@@ -817,6 +854,14 @@ public struct ContextualGroupWorkflowHUD: View {
                     Label("Panorama", systemImage: GroupKind.panorama.systemImage)
                 }
                 .disabled(group.kind == .panorama)
+            }
+
+            if state.groupCount(for: .panoramas) > 0 {
+                Button {
+                    state.convertAllPanoramasInViewToBursts()
+                } label: {
+                    Label("Convert All Panoramas in View to Bursts", systemImage: "arrow.uturn.backward.circle")
+                }
             }
 
             Divider()

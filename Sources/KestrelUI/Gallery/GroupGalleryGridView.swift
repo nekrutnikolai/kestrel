@@ -535,10 +535,12 @@ private struct GroupGalleryTile: View {
         }
         .contentShape(Rectangle())
         .onTapGesture(count: 1) {
+            state.releaseTextFocusForCanvasNavigation()
             state.selectGroup(group)
         }
         .simultaneousGesture(
             TapGesture(count: 2).onEnded {
+                state.releaseTextFocusForCanvasNavigation()
                 state.selectGroup(group)
                 state.workspaceMode = .loupe
             }
@@ -559,6 +561,57 @@ private struct GroupGalleryTile: View {
                 state.identifyWildlife(inGroup: group)
             } label: {
                 Label("Identify Wildlife", systemImage: "bird")
+            }
+
+            if group.count > 1 {
+                Divider()
+
+                if group.kind == .panorama {
+                    Button {
+                        state.flagGroupMisclassification(
+                            group,
+                            correctedKind: .burst,
+                            note: "Flagged Not a Panorama from Gallery context menu"
+                        )
+                    } label: {
+                        Label("Not a Panorama → Convert to Burst", systemImage: "arrow.uturn.backward.circle")
+                    }
+                }
+
+                Menu("Flag Group Type") {
+                    Button {
+                        state.flagGroupMisclassification(
+                            group,
+                            correctedKind: .burst,
+                            note: "Flagged group type as Burst from Gallery context menu"
+                        )
+                    } label: {
+                        Label("Set as Burst", systemImage: GroupKind.burst.systemImage)
+                    }
+                    .disabled(group.kind == .burst)
+
+                    Button {
+                        state.flagGroupMisclassification(
+                            group,
+                            correctedKind: .focusBracket,
+                            note: "Flagged group type as Focus Stack from Gallery context menu"
+                        )
+                    } label: {
+                        Label("Set as Focus Stack", systemImage: GroupKind.focusBracket.systemImage)
+                    }
+                    .disabled(group.kind == .focusBracket)
+
+                    Button {
+                        state.flagGroupMisclassification(
+                            group,
+                            correctedKind: .panorama,
+                            note: "Flagged group type as Panorama from Gallery context menu"
+                        )
+                    } label: {
+                        Label("Set as Panorama", systemImage: GroupKind.panorama.systemImage)
+                    }
+                    .disabled(group.kind == .panorama)
+                }
             }
 
             Divider()

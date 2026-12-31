@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import KestrelCore
 import SwiftUI
+import UniformTypeIdentifiers
 import os
 import simd
 
@@ -72,19 +73,25 @@ public final class KestrelAppState {
                 if isSubjectHighlightActive {
                     isSubjectHighlightActive = false
                 }
+                if isCompareModeActive {
+                    isCompareModeActive = false
+                }
                 if let id = selectedAssetID {
                     updateNeighborPrefetch(around: id, isRapidScrub: false)
                 }
-            } else if workspaceMode == .loupe, let id = selectedAssetID {
-                if activeFrameAssetID != id || (activeFrame?.tier ?? .thumbnail) < .working4K {
-                    loadFullResolution(
-                        for: id,
-                        fullSensorResolution: zoomScale > 1.5,
-                        isRapidScrub: false
-                    )
+            } else if workspaceMode == .loupe {
+                releaseTextFocusForCanvasNavigation()
+                if let id = selectedAssetID {
+                    if activeFrameAssetID != id || (activeFrame?.tier ?? .thumbnail) < .working4K {
+                        loadFullResolution(
+                            for: id,
+                            fullSensorResolution: zoomScale > 1.5,
+                            isRapidScrub: false
+                        )
+                    }
+                    ensureSelectedGroupScoredIfNeeded()
+                    updateNeighborPrefetch(around: id, isRapidScrub: false)
                 }
-                ensureSelectedGroupScoredIfNeeded()
-                updateNeighborPrefetch(around: id, isRapidScrub: false)
             }
         }
     }
@@ -149,13 +156,37 @@ public final class KestrelAppState {
             }
         }
     }
-    public var selectedGroupID: String?
+    public var selectedGroupID: String? {
+        didSet {
+            guard selectedGroupID != oldValue else { return }
+            if oldValue != nil {
+                if isCompareModeActive {
+                    isCompareModeActive = false
+                } else if let pinned = compareCandidateAssetID,
+                          group(forID: selectedGroupID)?.assetIDs.contains(pinned) != true {
+                    compareCandidateAssetID = nil
+                }
+            }
+        }
+    }
     public var selectedAssetID: String?
 
     // MARK: - Workflow & Compute Results State (Used by Wave 1 UI Agents)
 
-    public var isCompareModeActive: Bool = false
+    public var isCompareModeActive: Bool = false {
+        didSet {
+            guard isCompareModeActive != oldValue else { return }
+            if !isCompareModeActive {
+                compareCandidateAssetID = nil
+                LoupeCompareController.shared(for: self).teardown()
+            } else if isSubjectHighlightActive {
+                isSubjectHighlightActive = false
+            }
+        }
+    }
     public var compareCandidateAssetID: String?
+    /// Total count of user-logged classification feedback entries persisted in `SidecarCatalog`.
+    public var savedFeedbackCount: Int = 0
     public var focusStackResults: [String: FocusStackResult] = [:] {
         didSet {
             guard !isPruningBoundedResultCache else { return }
@@ -256,6 +287,8 @@ public final class KestrelAppState {
     public var showInspector: Bool = false
     /// Whether the Loupe animal subject bounding-box and species callout overlay is currently active.
     public var isSubjectHighlightActive: Bool = false
+    /// Direct `@Observable` bounding box for the currently selected Loupe photo when available.
+    public var activeSubjectBoundingBox: NormalizedBoundingBox?
     /// Whether an on-demand subject bounding-box detection pass is currently running for the active Loupe photo.
     public var isDetectingSubjectBox: Bool = false
     /// Controls whether local filesystem deletions present a native macOS confirmation dialog.
@@ -278,6 +311,20 @@ public final class KestrelAppState {
     /// Requests keyboard focus in the top-toolbar `NSSearchField` (`⌘F`).
     public func focusSearchField() {
         searchFocusTrigger &+= 1
+    }
+
+    /// Releases keyboard focus from any active search field or text view so Loupe canvas
+    /// arrow keys and single-key triage shortcuts respond immediately.
+    public func releaseTextFocusForCanvasNavigation() {
+        if isSearchFieldFocused {
+            isSearchFieldFocused = false
+        }
+        for win in NSApplication.shared.windows where win.level == .normal && win.title != "Settings" {
+            if let responder = win.firstResponder,
+               responder is NSText || responder is NSTextView {
+                win.makeFirstResponder(nil)
+            }
+        }
     }
     public var galleryTileSize: Double = 210
     public var gallerySquareAspect: Bool = false
@@ -346,6 +393,7 @@ public final class KestrelAppState {
     @ObservationIgnored private var isInPlaceAssetPropertyMutation: Bool = false
     @ObservationIgnored private var isPruningBoundedResultCache: Bool = false
     @ObservationIgnored private var isBatchMutatingSpeciesPredictions: Bool = false
+    @ObservationIgnored private var pendingFeedbackTaskCount: Int = 0
     @ObservationIgnored private var lastNavigationOffset: Int = 1
     @ObservationIgnored private var cachedToolbarAndSpeciesGroups: [PhotoGroup]?
     @ObservationIgnored private var cachedFilteredGroups: [PhotoGroup]?
@@ -376,6 +424,7 @@ public final class KestrelAppState {
     private var activeWildlifeScanIsManual: Bool = false
     private var subjectBoxDetectionTask: Task<Void, Never>?
     private var activeSubjectBoxTaskID: UUID?
+    @ObservationIgnored private var refinedSubjectBoxAssetIDs: Set<String> = []
     private var decodeTask: Task<Void, Never>?
     private var hudDismissTask: Task<Void, Never>?
     private var keyMonitor: Any?
@@ -660,7 +709,11 @@ public final class KestrelAppState {
         }
 
         do {
-            self.catalog = try await services.catalogProvider()
+            let opened = try await services.catalogProvider()
+            self.catalog = opened
+            if let count = try? await opened.classificationFeedbackCount() {
+                self.savedFeedbackCount = count
+            }
         } catch {
             Self.logger.error("SidecarCatalog failed to open: \(error.localizedDescription)")
             self.errorMessage = "Catalog unavailable (picks won't persist across restarts): \(error.localizedDescription)"
@@ -1517,6 +1570,9 @@ public final class KestrelAppState {
         }
 
         selectedAssetID = id
+        if workspaceMode == .loupe {
+            releaseTextFocusForCanvasNavigation()
+        }
         if let owningGroupID = owningGroupIDByAssetID[id],
            selectedGroupID != owningGroupID {
             selectedGroupID = owningGroupID
@@ -1540,7 +1596,9 @@ public final class KestrelAppState {
         downloadProgress = nil
         errorMessage = nil
 
-        if isSubjectHighlightActive, let next = asset(forID: id) {
+        let nextAsset = asset(forID: id)
+        activeSubjectBoundingBox = resolvedSubjectBoundingBox(for: nextAsset)
+        if isSubjectHighlightActive, let next = nextAsset {
             ensureSubjectBoundingBoxDetectedIfNeeded(for: next)
         }
 
@@ -1629,9 +1687,23 @@ public final class KestrelAppState {
         if isCompareModeActive,
            let groupAssetIDs = selectedGroup?.assetIDs,
            groupAssetIDs.count > 1 {
-            let pinnedID = compareCandidateAssetID ?? selectedGroup?.primaryAssetID
+            let pinnedID = compareCandidateAssetID.flatMap({ groupAssetIDs.contains($0) ? $0 : nil })
+                ?? selectedGroup?.primaryAssetID
             let challengers = groupAssetIDs.filter { $0 != pinnedID }
             guard !challengers.isEmpty else { return }
+
+            if challengers.count == 1 {
+                let controller = LoupeCompareController.shared(for: self)
+                if offset < 0 {
+                    controller.winnerSide = .candidate
+                } else if offset > 0 {
+                    controller.winnerSide = .challenger
+                }
+                if selectedAssetID != challengers[0] {
+                    selectAsset(id: challengers[0], isRapidScrub: isRapidScrub)
+                }
+                return
+            }
 
             guard let currentID = selectedAssetID,
                   let idx = challengers.firstIndex(of: currentID) else {
@@ -2008,6 +2080,567 @@ public final class KestrelAppState {
         }
     }
 
+    // MARK: - Classification Feedback & Persistent Overrides
+
+    private struct WildlifeCorrectionSnapshot: Sendable {
+        let label: String?
+        let family: String?
+        let scanned: Bool
+        let prediction: SpeciesPrediction?
+        let subjectBox: NormalizedBoundingBox?
+        let updateSubjectBox: Bool
+    }
+
+    /// Reclassifies a misclassified group (e.g., a false `.panorama` or `.focusBracket`) to `correctedKind`,
+    /// locks `groupKindOverride` persistently across restarts in `SidecarCatalog`, logs a structured
+    /// `ClassificationFeedbackRecord`, and registers full `UndoManager` Undo/Redo.
+    ///
+    /// Args:
+    ///   group: Target `PhotoGroup` to reclassify.
+    ///   correctedKind: User-assigned corrected `GroupKind`.
+    ///   note: Optional diagnostic or user note logged with the feedback record.
+    ///
+    /// Returns:
+    ///   `true` if `group` was found and updated, or `false` if `group` is no longer present.
+    @discardableResult
+    public func flagGroupMisclassification(
+        _ group: PhotoGroup,
+        correctedKind: GroupKind,
+        note: String? = nil
+    ) -> Bool {
+        guard let idx = groupIndex(forID: group.id), groups.indices.contains(idx) else {
+            return false
+        }
+        let previousGroup = groups[idx]
+        let reclassified = services.grouper.reclassifyGroup(previousGroup, to: correctedKind)
+        let targetOverrides: [String: GroupKind?] = Dictionary(
+            uniqueKeysWithValues: previousGroup.assetIDs.map { ($0, correctedKind) }
+        )
+        let representativeFocal = previousGroup.primaryAssetID.flatMap { asset(forID: $0)?.metadata.focalLengthMM }
+            ?? previousGroup.assetIDs.compactMap { asset(forID: $0)?.metadata.focalLengthMM }.first
+
+        let feedback = ClassificationFeedbackRecord(
+            kind: .groupKind,
+            assetIDs: previousGroup.assetIDs,
+            predictedValue: previousGroup.kind.rawValue,
+            correctedValue: correctedKind.rawValue,
+            focalLengthMM: representativeFocal,
+            frameCount: previousGroup.count,
+            note: note
+        )
+
+        applyGroupReclassification(
+            groupID: previousGroup.id,
+            targetGroup: reclassified,
+            targetOverrides: targetOverrides,
+            actionName: "Convert to \(correctedKind.displayName)",
+            hudMessage: "Flagged: Converted to \(correctedKind.displayName)",
+            feedbackRecord: feedback
+        )
+        return true
+    }
+
+    private func applyGroupReclassification(
+        groupID: String,
+        targetGroup: PhotoGroup,
+        targetOverrides: [String: GroupKind?],
+        actionName: String,
+        hudMessage: String,
+        feedbackRecord: ClassificationFeedbackRecord?
+    ) {
+        guard let idx = groupIndex(forID: groupID), groups.indices.contains(idx) else { return }
+        let previousGroup = groups[idx]
+        let previousOverrides: [String: GroupKind?] = Dictionary(
+            uniqueKeysWithValues: previousGroup.assetIDs.map { ($0, asset(forID: $0)?.groupKindOverride) }
+        )
+
+        groups[idx] = targetGroup
+        focusStackResults.removeValue(forKey: groupID)
+        panoramaResults.removeValue(forKey: groupID)
+
+        var batchWrites: [CatalogBatchWrite] = []
+        batchWrites.reserveCapacity(targetGroup.assetIDs.count)
+
+        mutateAssetsInPlace(ids: targetGroup.assetIDs, invalidatesFilters: true) { item in
+            let nextOverride = targetOverrides[item.id] ?? nil
+            item.groupKindOverride = nextOverride
+            batchWrites.append(
+                CatalogBatchWrite(
+                    assetID: item.id,
+                    pickState: item.pickState,
+                    groupKindOverrideUpdate: .set(nextOverride)
+                )
+            )
+        }
+
+        if targetGroup.kind == .burst && selectedGroupID == groupID {
+            ensureSelectedGroupScoredIfNeeded()
+        }
+
+        showTransientHUD(hudMessage)
+        persistFeedbackAndBatchWrites(
+            batchWrites: batchWrites,
+            feedbackRecords: feedbackRecord.map { [$0] } ?? []
+        )
+
+        undoManager.setActionName(actionName)
+        undoManager.registerUndo(withTarget: self) { target in
+            target.applyGroupReclassification(
+                groupID: groupID,
+                targetGroup: previousGroup,
+                targetOverrides: previousOverrides,
+                actionName: actionName,
+                hudMessage: "Undid \(actionName)",
+                feedbackRecord: nil
+            )
+        }
+    }
+
+    /// Batch-converts all `.panorama` groups in the current view (or entire library when no text/species
+    /// search narrows them out) into `.burst` groups with single-step Undo/Redo, a single WAL SQLite
+    /// batch transaction, and structured `ClassificationFeedbackRecord` logging per converted group.
+    ///
+    /// Returns:
+    ///   The number of panorama groups converted to bursts.
+    @discardableResult
+    public func convertAllPanoramasInViewToBursts() -> Int {
+        let visiblePanos = filteredGroups.filter { $0.kind == .panorama }
+        let targets: [PhotoGroup]
+        if !visiblePanos.isEmpty {
+            targets = visiblePanos
+        } else if groupFilter == .panoramas
+            || (searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && speciesFilterLabel == nil
+                && speciesFamilyFilterLabel == nil
+                && insightsDrilldownFilter == nil) {
+            targets = groups.filter { $0.kind == .panorama }
+        } else {
+            targets = []
+        }
+
+        guard !targets.isEmpty else { return 0 }
+
+        var nextGroupsByID: [String: PhotoGroup] = [:]
+        nextGroupsByID.reserveCapacity(targets.count)
+        var nextOverrides: [String: GroupKind?] = [:]
+        var feedbackRecords: [ClassificationFeedbackRecord] = []
+        feedbackRecords.reserveCapacity(targets.count)
+
+        for grp in targets {
+            nextGroupsByID[grp.id] = services.grouper.reclassifyGroup(grp, to: .burst)
+            for assetID in grp.assetIDs {
+                nextOverrides[assetID] = .burst
+            }
+            let repFocal = grp.primaryAssetID.flatMap { asset(forID: $0)?.metadata.focalLengthMM }
+                ?? grp.assetIDs.compactMap { asset(forID: $0)?.metadata.focalLengthMM }.first
+            feedbackRecords.append(
+                ClassificationFeedbackRecord(
+                    kind: .groupKind,
+                    assetIDs: grp.assetIDs,
+                    predictedValue: GroupKind.panorama.rawValue,
+                    correctedValue: GroupKind.burst.rawValue,
+                    focalLengthMM: repFocal,
+                    frameCount: grp.count,
+                    note: "Batch converted panoramas in view to bursts"
+                )
+            )
+        }
+
+        let count = targets.count
+        let noun = count == 1 ? "Panorama" : "Panoramas"
+        applyBatchGroupReclassification(
+            targetGroupsByID: nextGroupsByID,
+            targetOverrides: nextOverrides,
+            actionName: "Convert \(count) \(noun) to Bursts",
+            hudMessage: "Converted \(count) \(noun) to Bursts",
+            feedbackRecords: feedbackRecords
+        )
+
+        if groupFilter == .panoramas {
+            groupFilter = .all
+        }
+        return count
+    }
+
+    private func applyBatchGroupReclassification(
+        targetGroupsByID: [String: PhotoGroup],
+        targetOverrides: [String: GroupKind?],
+        actionName: String,
+        hudMessage: String,
+        feedbackRecords: [ClassificationFeedbackRecord]
+    ) {
+        guard !targetGroupsByID.isEmpty else { return }
+
+        var previousGroupsByID: [String: PhotoGroup] = [:]
+        previousGroupsByID.reserveCapacity(targetGroupsByID.count)
+        var previousOverrides: [String: GroupKind?] = [:]
+        var affectedAssetIDs: [String] = []
+        var seenAssets = Set<String>()
+
+        var updatedGroups = groups
+        var didChangeAnyGroup = false
+        for idx in updatedGroups.indices {
+            let gid = updatedGroups[idx].id
+            guard let replacement = targetGroupsByID[gid] else { continue }
+            let oldGroup = updatedGroups[idx]
+            previousGroupsByID[gid] = oldGroup
+            updatedGroups[idx] = replacement
+            didChangeAnyGroup = true
+            focusStackResults.removeValue(forKey: gid)
+            panoramaResults.removeValue(forKey: gid)
+            for assetID in oldGroup.assetIDs where seenAssets.insert(assetID).inserted {
+                previousOverrides[assetID] = asset(forID: assetID)?.groupKindOverride
+                affectedAssetIDs.append(assetID)
+            }
+        }
+        guard didChangeAnyGroup else { return }
+
+        groups = updatedGroups
+
+        var batchWrites: [CatalogBatchWrite] = []
+        batchWrites.reserveCapacity(affectedAssetIDs.count)
+
+        mutateAssetsInPlace(ids: affectedAssetIDs, invalidatesFilters: true) { item in
+            let nextOverride = targetOverrides[item.id] ?? nil
+            item.groupKindOverride = nextOverride
+            batchWrites.append(
+                CatalogBatchWrite(
+                    assetID: item.id,
+                    pickState: item.pickState,
+                    groupKindOverrideUpdate: .set(nextOverride)
+                )
+            )
+        }
+
+        if let currentGroupID = selectedGroupID,
+           targetGroupsByID[currentGroupID]?.kind == .burst {
+            ensureSelectedGroupScoredIfNeeded()
+        }
+
+        showTransientHUD(hudMessage)
+        persistFeedbackAndBatchWrites(
+            batchWrites: batchWrites,
+            feedbackRecords: feedbackRecords
+        )
+
+        undoManager.setActionName(actionName)
+        undoManager.registerUndo(withTarget: self) { target in
+            target.applyBatchGroupReclassification(
+                targetGroupsByID: previousGroupsByID,
+                targetOverrides: previousOverrides,
+                actionName: actionName,
+                hudMessage: "Undid \(actionName)",
+                feedbackRecords: []
+            )
+        }
+    }
+
+    /// Flags a wildlife species misidentification on `asset` (and optionally its owning group),
+    /// clearing the wildlife ID when `correctedSpecies` is `nil`/blank or updating to `correctedSpecies`
+    /// (promoting a matching alternative `SpeciesCandidate` when present), with Undo/Redo,
+    /// `SidecarCatalog` persistence, and `ClassificationFeedbackRecord` logging.
+    ///
+    /// Args:
+    ///   asset: Target `PhotoAsset` whose wildlife prediction is being corrected or cleared.
+    ///   correctedSpecies: Corrected species name, or `nil`/empty to mark as `"Not Wildlife"`.
+    ///   applyToGroup: When `true` (default), applies the correction to every photo in the owning group.
+    ///   note: Optional diagnostic or user note logged alongside the feedback record.
+    public func flagWildlifeMisidentification(
+        for asset: PhotoAsset,
+        correctedSpecies: String?,
+        applyToGroup: Bool = true,
+        note: String? = nil
+    ) {
+        let targetIDs: [String]
+        if applyToGroup,
+           let groupID = owningGroupIDByAssetID[asset.id],
+           let grp = group(forID: groupID),
+           !grp.assetIDs.isEmpty {
+            targetIDs = grp.assetIDs.contains(asset.id) ? grp.assetIDs : (grp.assetIDs + [asset.id])
+        } else {
+            targetIDs = [asset.id]
+        }
+
+        let currentAsset = self.asset(forID: asset.id) ?? asset
+        let existingPrediction = speciesPredictions[asset.id]
+        let predictedLabel = existingPrediction?.primary.commonName
+            ?? currentAsset.speciesLabel
+            ?? currentAsset.speciesFamily
+            ?? "Unknown"
+
+        let trimmed = correctedSpecies?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanName: String? = (trimmed?.isEmpty == false) ? trimmed : nil
+
+        var previousSnapshots: [String: WildlifeCorrectionSnapshot] = [:]
+        var nextSnapshots: [String: WildlifeCorrectionSnapshot] = [:]
+        previousSnapshots.reserveCapacity(targetIDs.count)
+        nextSnapshots.reserveCapacity(targetIDs.count)
+
+        let correctedValue: String
+        let hudMessage: String
+        let actionName: String
+        let shouldClearHighlight: Bool
+
+        if let cleanName {
+            let matchedAlt = existingPrediction?.alternatives.first {
+                $0.commonName.caseInsensitiveCompare(cleanName) == .orderedSame
+            }
+            let promotedPrediction: SpeciesPrediction?
+            let promotedSiblingPrediction: SpeciesPrediction?
+            let resolvedLabel: String
+            let resolvedFamily: String?
+
+            if let matchedAlt, let existingPrediction {
+                var remaining = existingPrediction.alternatives.filter { $0.id != matchedAlt.id }
+                remaining.insert(existingPrediction.primary, at: 0)
+                let preservedBox = existingPrediction.subjectBoundingBox ?? currentAsset.subjectBoundingBox
+                promotedPrediction = SpeciesPrediction(
+                    primary: matchedAlt,
+                    alternatives: remaining,
+                    hasOverconfidenceWarning: false,
+                    isOutOfRangeOrCaptiveWarning: existingPrediction.isOutOfRangeOrCaptiveWarning,
+                    diagnosticNote: "Corrected manually by user.",
+                    isOnlineVerified: existingPrediction.isOnlineVerified,
+                    subjectBoundingBox: matchedAlt.isWildlife ? preservedBox : nil
+                )
+                promotedSiblingPrediction = SpeciesPrediction(
+                    primary: matchedAlt,
+                    alternatives: remaining,
+                    hasOverconfidenceWarning: false,
+                    isOutOfRangeOrCaptiveWarning: existingPrediction.isOutOfRangeOrCaptiveWarning,
+                    diagnosticNote: "Corrected manually by user.",
+                    isOnlineVerified: existingPrediction.isOnlineVerified,
+                    subjectBoundingBox: nil
+                )
+                resolvedLabel = matchedAlt.commonName
+                if let fam = matchedAlt.familyName, !fam.isEmpty {
+                    resolvedFamily = fam
+                } else if matchedAlt.rank == .family {
+                    let fam = matchedAlt.scientificName.isEmpty ? matchedAlt.commonName : matchedAlt.scientificName
+                    resolvedFamily = fam.isEmpty ? nil : fam
+                } else {
+                    resolvedFamily = nil
+                }
+            } else {
+                promotedPrediction = nil
+                promotedSiblingPrediction = nil
+                resolvedLabel = cleanName
+                resolvedFamily = nil
+            }
+
+            correctedValue = cleanName
+            hudMessage = "Corrected to \(cleanName)"
+            actionName = "Correct Species to \(cleanName)"
+            shouldClearHighlight = false
+
+            for id in targetIDs {
+                let existing = self.asset(forID: id)
+                let isPrimary = (id == asset.id)
+                previousSnapshots[id] = WildlifeCorrectionSnapshot(
+                    label: existing?.speciesLabel,
+                    family: existing?.speciesFamily,
+                    scanned: existing?.wildlifeScanCompleted ?? false,
+                    prediction: speciesPredictions[id],
+                    subjectBox: existing?.subjectBoundingBox,
+                    updateSubjectBox: false
+                )
+                nextSnapshots[id] = WildlifeCorrectionSnapshot(
+                    label: resolvedLabel,
+                    family: resolvedFamily,
+                    scanned: true,
+                    prediction: isPrimary ? promotedPrediction : promotedSiblingPrediction,
+                    subjectBox: existing?.subjectBoundingBox,
+                    updateSubjectBox: false
+                )
+            }
+        } else {
+            correctedValue = "Not Wildlife"
+            hudMessage = "Flagged: Cleared Wildlife ID"
+            actionName = "Clear Wildlife ID"
+            shouldClearHighlight = true
+
+            for id in targetIDs {
+                let existing = self.asset(forID: id)
+                previousSnapshots[id] = WildlifeCorrectionSnapshot(
+                    label: existing?.speciesLabel,
+                    family: existing?.speciesFamily,
+                    scanned: existing?.wildlifeScanCompleted ?? false,
+                    prediction: speciesPredictions[id],
+                    subjectBox: existing?.subjectBoundingBox,
+                    updateSubjectBox: true
+                )
+                nextSnapshots[id] = WildlifeCorrectionSnapshot(
+                    label: nil,
+                    family: nil,
+                    scanned: true,
+                    prediction: nil,
+                    subjectBox: nil,
+                    updateSubjectBox: true
+                )
+            }
+        }
+
+        let feedback = ClassificationFeedbackRecord(
+            kind: .wildlifeSpecies,
+            assetIDs: targetIDs,
+            predictedValue: predictedLabel,
+            correctedValue: correctedValue,
+            focalLengthMM: currentAsset.metadata.focalLengthMM,
+            frameCount: targetIDs.count,
+            note: note
+        )
+
+        applyWildlifeMisidentificationSnapshots(
+            orderedIDs: targetIDs,
+            next: nextSnapshots,
+            previous: previousSnapshots,
+            clearHighlight: shouldClearHighlight,
+            actionName: actionName,
+            hudMessage: hudMessage,
+            feedbackRecord: feedback
+        )
+    }
+
+    private func applyWildlifeMisidentificationSnapshots(
+        orderedIDs: [String],
+        next: [String: WildlifeCorrectionSnapshot],
+        previous: [String: WildlifeCorrectionSnapshot],
+        clearHighlight: Bool,
+        actionName: String,
+        hudMessage: String,
+        feedbackRecord: ClassificationFeedbackRecord?
+    ) {
+        var batchWrites: [CatalogBatchWrite] = []
+        batchWrites.reserveCapacity(orderedIDs.count)
+
+        mutateAssetsInPlace(ids: orderedIDs, invalidatesFilters: true) { item in
+            guard let snap = next[item.id] else { return }
+            item.speciesLabel = snap.label
+            item.speciesFamily = snap.family
+            item.wildlifeScanCompleted = snap.scanned
+            if snap.updateSubjectBox {
+                item.subjectBoundingBox = snap.subjectBox
+            }
+            batchWrites.append(
+                CatalogBatchWrite(
+                    assetID: item.id,
+                    pickState: item.pickState,
+                    speciesUpdate: .set(snap.label),
+                    familyUpdate: .set(snap.family),
+                    wildlifeScannedUpdate: .set(snap.scanned),
+                    subjectBBoxUpdate: snap.updateSubjectBox ? .set(snap.subjectBox) : .unchanged
+                )
+            )
+        }
+
+        var predictionUpdates: [String: SpeciesPrediction?] = [:]
+        predictionUpdates.reserveCapacity(orderedIDs.count)
+        for id in orderedIDs {
+            if let snap = next[id] {
+                predictionUpdates[id] = snap.prediction
+            }
+        }
+        applySpeciesPredictionUpdates(predictionUpdates)
+
+        if clearHighlight {
+            isSubjectHighlightActive = false
+            if let currentID = selectedAssetID, next[currentID] != nil {
+                activeSubjectBoundingBox = nil
+            }
+        } else if let currentID = selectedAssetID, next[currentID] != nil {
+            activeSubjectBoundingBox = resolvedSubjectBoundingBox(for: asset(forID: currentID))
+        }
+
+        showTransientHUD(hudMessage)
+        persistFeedbackAndBatchWrites(
+            batchWrites: batchWrites,
+            feedbackRecords: feedbackRecord.map { [$0] } ?? []
+        )
+
+        undoManager.setActionName(actionName)
+        undoManager.registerUndo(withTarget: self) { target in
+            target.applyWildlifeMisidentificationSnapshots(
+                orderedIDs: orderedIDs,
+                next: previous,
+                previous: next,
+                clearHighlight: false,
+                actionName: actionName,
+                hudMessage: "Undid \(actionName)",
+                feedbackRecord: nil
+            )
+        }
+    }
+
+    /// Presents a native macOS `NSSavePanel` and exports all logged classification feedback
+    /// entries from `SidecarCatalog` as pretty-printed JSON.
+    public func promptExportClassificationFeedback() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "kestrel-classification-feedback.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.prompt = "Export JSON"
+        panel.message = "Export saved group and wildlife misidentification feedback as JSON."
+
+        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
+
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let activeCatalog = try await self.resolveCatalog()
+                let count = try await activeCatalog.exportClassificationFeedbackJSON(to: destinationURL)
+                self.showTransientHUD("Exported \(count) Feedback Records")
+            } catch {
+                Self.logger.error("Failed to export classification feedback: \(error.localizedDescription)")
+                self.errorMessage = "Could not export feedback JSON: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Records a single structured `ClassificationFeedbackRecord` to `SidecarCatalog` and updates `savedFeedbackCount`.
+    ///
+    /// Args:
+    ///   record: Feedback entry describing predicted vs. user-corrected classification.
+    func recordClassificationFeedback(_ record: ClassificationFeedbackRecord) {
+        persistFeedbackAndBatchWrites(batchWrites: [], feedbackRecords: [record])
+    }
+
+    private func persistFeedbackAndBatchWrites(
+        batchWrites: [CatalogBatchWrite],
+        feedbackRecords: [ClassificationFeedbackRecord]
+    ) {
+        guard !batchWrites.isEmpty || !feedbackRecords.isEmpty else { return }
+        if !feedbackRecords.isEmpty {
+            savedFeedbackCount += feedbackRecords.count
+            pendingFeedbackTaskCount += 1
+        }
+        let hasFeedback = !feedbackRecords.isEmpty
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if hasFeedback {
+                    self.pendingFeedbackTaskCount = max(0, self.pendingFeedbackTaskCount - 1)
+                }
+            }
+            do {
+                let activeCatalog = try await self.resolveCatalog()
+                if !batchWrites.isEmpty {
+                    try await activeCatalog.saveStatesBatch(batchWrites)
+                }
+                for record in feedbackRecords {
+                    try await activeCatalog.recordClassificationFeedback(record)
+                }
+                if hasFeedback,
+                   self.pendingFeedbackTaskCount == 1,
+                   let persistedCount = try? await activeCatalog.classificationFeedbackCount() {
+                    self.savedFeedbackCount = persistedCount
+                }
+            } catch {
+                Self.logger.error("Failed to persist classification feedback: \(error.localizedDescription)")
+            }
+        }
+    }
+
     // MARK: - Loupe Wildlife Subject Highlight & On-Demand Subject Box Detection
 
     /// Resolves the top-left normalized `[0, 1]` wildlife subject bounding box for `asset`,
@@ -2020,12 +2653,15 @@ public final class KestrelAppState {
     ///   Top-left normalized `[0, 1]` `NormalizedBoundingBox`, or `nil` when not yet detected.
     public func resolvedSubjectBoundingBox(for asset: PhotoAsset?) -> NormalizedBoundingBox? {
         guard let asset else { return nil }
+        if asset.id == selectedAssetID, let active = activeSubjectBoundingBox {
+            return active
+        }
         return speciesPredictions[asset.id]?.subjectBoundingBox ?? asset.subjectBoundingBox
     }
 
     /// Toggles the Loupe animal bounding-box and species callout overlay for `target` (defaulting to
-    /// `selectedAsset`), entering `Loupe` view if needed and lazily detecting the subject bounding box
-    /// for older catalog records lacking cached coordinates.
+    /// `selectedAsset`), entering single-photo `Loupe` view if needed and lazily detecting or tightening
+    /// the subject bounding box on a high-detail preview when needed.
     ///
     /// Args:
     ///   target: Optional `PhotoAsset` to highlight (defaults to `selectedAsset`).
@@ -2037,6 +2673,9 @@ public final class KestrelAppState {
         guard let asset = target ?? selectedAsset else { return }
         guard hasWildlifeSpecies(for: asset) else { return }
 
+        if isCompareModeActive {
+            isCompareModeActive = false
+        }
         if selectedAssetID != asset.id {
             selectAsset(id: asset.id)
         }
@@ -2045,7 +2684,9 @@ public final class KestrelAppState {
         }
         isSubjectHighlightActive.toggle()
         if isSubjectHighlightActive {
-            ensureSubjectBoundingBoxDetectedIfNeeded(for: asset)
+            let latest = self.asset(forID: asset.id) ?? asset
+            activeSubjectBoundingBox = speciesPredictions[latest.id]?.subjectBoundingBox ?? latest.subjectBoundingBox
+            ensureSubjectBoundingBoxDetectedIfNeeded(for: latest)
         } else {
             subjectBoxDetectionTask?.cancel()
             subjectBoxDetectionTask = nil
@@ -2054,11 +2695,15 @@ public final class KestrelAppState {
         }
     }
 
-    private func hasWildlifeSpecies(for asset: PhotoAsset) -> Bool {
+    func hasWildlifeSpecies(for asset: PhotoAsset) -> Bool {
         if speciesPredictions[asset.id]?.primary.isWildlife == true {
             return true
         }
         return !(asset.speciesLabel ?? "").isEmpty || !(asset.speciesFamily ?? "").isEmpty
+    }
+
+    private static func isOverlyBroadSubjectBox(_ box: NormalizedBoundingBox) -> Bool {
+        box.width >= 0.94 || box.height >= 0.94 || (box.width * box.height) >= 0.84
     }
 
     private func ensureSubjectBoundingBoxDetectedIfNeeded(for asset: PhotoAsset) {
@@ -2067,9 +2712,24 @@ public final class KestrelAppState {
             subjectBoxDetectionTask = nil
             activeSubjectBoxTaskID = nil
             isDetectingSubjectBox = false
+            activeSubjectBoundingBox = nil
             return
         }
-        if resolvedSubjectBoundingBox(for: asset) != nil {
+
+        let existingBox = speciesPredictions[asset.id]?.subjectBoundingBox ?? asset.subjectBoundingBox
+        if selectedAssetID == asset.id {
+            activeSubjectBoundingBox = existingBox
+        }
+
+        let needsTightRefinement: Bool
+        if let existingBox {
+            needsTightRefinement = Self.isOverlyBroadSubjectBox(existingBox)
+                && !refinedSubjectBoxAssetIDs.contains(asset.id)
+        } else {
+            needsTightRefinement = true
+        }
+
+        guard needsTightRefinement else {
             isDetectingSubjectBox = false
             return
         }
@@ -2079,11 +2739,19 @@ public final class KestrelAppState {
         let assetID = asset.id
         let taskID = UUID()
         activeSubjectBoxTaskID = taskID
-        isDetectingSubjectBox = true
+        isDetectingSubjectBox = (existingBox == nil)
 
-        let existingPreview: CGImage? = (activeFrameAssetID == assetID ? activeFrame?.previewCGImage : nil)
+        let candidatePreview: CGImage? = (activeFrameAssetID == assetID ? activeFrame?.previewCGImage : nil)
             ?? (selectedAssetID == assetID ? activeFallbackImage : nil)
             ?? thumbnails[assetID]
+        // Only reuse an in-memory preview directly if its longest edge is >= 512 px; otherwise request
+        // a crisp 768 px non-degraded thumbnail so Vision detects tight animal bounds instead of full-frame blur.
+        let highDetailPreview: CGImage?
+        if let candidatePreview, max(candidatePreview.width, candidatePreview.height) >= 512 {
+            highDetailPreview = candidatePreview
+        } else {
+            highDetailPreview = nil
+        }
         let photoSource = services.photoSource
         let speciesService = services.speciesID
 
@@ -2097,8 +2765,17 @@ public final class KestrelAppState {
             }
 
             let preview: CGImage?
-            if let existingPreview {
-                preview = existingPreview
+            if let highDetailPreview {
+                preview = highDetailPreview
+            } else if let sharpThumb = try? await photoSource.loadThumbnail(
+                for: asset,
+                maxPixelSize: 768,
+                fastFormat: false,
+                allowNetworkAccess: true
+            ) {
+                preview = sharpThumb
+            } else if let candidatePreview {
+                preview = candidatePreview
             } else {
                 preview = try? await photoSource.loadThumbnail(
                     for: asset,
@@ -2123,10 +2800,26 @@ public final class KestrelAppState {
                 return
             }
 
+            self.refinedSubjectBoxAssetIDs.insert(assetID)
             var currentPickState = asset.pickState
             self.mutateAssetsInPlace(ids: [assetID], invalidatesFilters: false) { item in
                 item.subjectBoundingBox = detected
                 currentPickState = item.pickState
+            }
+            if var pred = self.speciesPredictions[assetID] {
+                pred = SpeciesPrediction(
+                    primary: pred.primary,
+                    alternatives: pred.alternatives,
+                    hasOverconfidenceWarning: pred.hasOverconfidenceWarning,
+                    isOutOfRangeOrCaptiveWarning: pred.isOutOfRangeOrCaptiveWarning,
+                    diagnosticNote: pred.diagnosticNote,
+                    isOnlineVerified: pred.isOnlineVerified,
+                    subjectBoundingBox: detected
+                )
+                self.applySpeciesPredictionUpdates([assetID: pred])
+            }
+            if self.selectedAssetID == assetID {
+                self.activeSubjectBoundingBox = detected
             }
 
             if let activeCatalog = try? await self.resolveCatalog() {
@@ -3743,6 +4436,9 @@ public final class KestrelAppState {
                     if state.opticalMetadataIndexed {
                         copy.opticalMetadataIndexed = true
                     }
+                    if let groupOverride = state.groupKindOverride {
+                        copy.groupKindOverride = groupOverride
+                    }
                 }
                 return copy
             }
@@ -3806,7 +4502,9 @@ public final class KestrelAppState {
         subjectBoxDetectionTask = nil
         activeSubjectBoxTaskID = nil
         isSubjectHighlightActive = false
+        activeSubjectBoundingBox = nil
         isDetectingSubjectBox = false
+        refinedSubjectBoxAssetIDs.removeAll()
         decodeTask?.cancel()
         ContextualWorkflowController.shared(for: self).cancelAllOperations(state: self)
         InspectorSpeciesController.shared(for: self).cancelActiveTasks()

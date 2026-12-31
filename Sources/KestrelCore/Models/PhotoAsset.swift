@@ -64,6 +64,62 @@ public enum PickState: String, Codable, CaseIterable, Sendable {
     case rejected
 }
 
+/// Category of user-reported classification feedback logged in `SidecarCatalog`.
+public enum ClassificationFeedbackKind: String, Codable, CaseIterable, Sendable {
+    /// Feedback correcting an auto-classified group type (e.g., false `.panorama` -> `.burst`).
+    case groupKind = "group_kind"
+    /// Feedback correcting or clearing a wildlife species/family prediction.
+    case wildlifeSpecies = "wildlife_species"
+}
+
+/// Structured user feedback record persisted locally in `SidecarCatalog` when flagging
+/// a misclassified group (Panorama / Focus Stack / Burst) or misidentified wildlife species.
+public struct ClassificationFeedbackRecord: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let createdAt: Date
+    public let kind: ClassificationFeedbackKind
+    public let assetIDs: [String]
+    public let predictedValue: String
+    public let correctedValue: String
+    public let focalLengthMM: Double?
+    public let frameCount: Int
+    public let note: String?
+
+    /// Creates a structured classification feedback record.
+    ///
+    /// Args:
+    ///   id: Unique feedback identifier (defaults to `UUID().uuidString`).
+    ///   createdAt: Timestamp when the user submitted the correction.
+    ///   kind: Whether this correction applies to `.groupKind` or `.wildlifeSpecies`.
+    ///   assetIDs: Member `PhotoAsset.id` values affected by the correction.
+    ///   predictedValue: Original auto-detected label or group kind.
+    ///   correctedValue: User-assigned corrected label or group kind.
+    ///   focalLengthMM: Optional representative EXIF focal length in millimeters.
+    ///   frameCount: Number of frames in the affected photo/group.
+    ///   note: Optional diagnostic or user note.
+    public init(
+        id: String = UUID().uuidString,
+        createdAt: Date = Date(),
+        kind: ClassificationFeedbackKind,
+        assetIDs: [String],
+        predictedValue: String,
+        correctedValue: String,
+        focalLengthMM: Double? = nil,
+        frameCount: Int = 1,
+        note: String? = nil
+    ) {
+        self.id = id
+        self.createdAt = createdAt
+        self.kind = kind
+        self.assetIDs = assetIDs
+        self.predictedValue = predictedValue
+        self.correctedValue = correctedValue
+        self.focalLengthMM = focalLengthMM
+        self.frameCount = max(1, frameCount)
+        self.note = note
+    }
+}
+
 /// Compact persisted optical & exposure EXIF fields cached in `SidecarCatalog` for Apple Photos assets.
 ///
 /// Allows `Insights` (`Focal Length Reach`, `Camera & Lens`) and `⌘F` optical search (`"400mm"`, `"Canon"`, `"X-T5"`)
@@ -265,6 +321,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     public var sceneTagsIndexed: Bool
     public var subjectBoundingBox: NormalizedBoundingBox?
     public var opticalMetadataIndexed: Bool
+    public var groupKindOverride: GroupKind?
 
     /// Creates a tracked photographic asset.
     ///
@@ -283,6 +340,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     ///   sceneTagsIndexed: Optional flag indicating coarse Apple Vision scene tagging has already run (even if 0 tags matched).
     ///   subjectBoundingBox: Optional top-left normalized `[0, 1]` bounding box of the primary identified wildlife subject.
     ///   opticalMetadataIndexed: Optional flag indicating optical EXIF headers (`cameraModel`, `lensModel`, `focalLengthMM`) have been read.
+    ///   groupKindOverride: Optional user-locked `GroupKind` override (e.g., `.burst` after flagging a false `.panorama`).
     public init(
         id: String,
         filename: String,
@@ -297,7 +355,8 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         sceneTags: [String] = [],
         sceneTagsIndexed: Bool? = nil,
         subjectBoundingBox: NormalizedBoundingBox? = nil,
-        opticalMetadataIndexed: Bool? = nil
+        opticalMetadataIndexed: Bool? = nil,
+        groupKindOverride: GroupKind? = nil
     ) {
         self.id = id
         self.filename = filename
@@ -312,6 +371,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         self.sceneTags = sceneTags
         self.sceneTagsIndexed = sceneTagsIndexed ?? !sceneTags.isEmpty
         self.subjectBoundingBox = subjectBoundingBox
+        self.groupKindOverride = groupKindOverride
         if let opticalMetadataIndexed {
             self.opticalMetadataIndexed = opticalMetadataIndexed
         } else {
