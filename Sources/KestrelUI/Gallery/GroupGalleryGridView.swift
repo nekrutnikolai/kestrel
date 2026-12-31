@@ -393,68 +393,85 @@ public struct GroupGalleryGridView: View {
             && PhotoSearchEngine.isBiologicalQuery(trimmedSearch)
             && unscanned > 0
             && !state.isScanningWildlife
-        let chips = state.searchSuggestionChips
+        let chips = Array(state.searchSuggestionChips.prefix(5))
 
-        return ContentUnavailableView {
-            Label(
-                trimmedSearch.isEmpty ? "No Matching Groups" : "No Matching Photos",
-                systemImage: trimmedSearch.isEmpty ? "line.3.horizontal.decrease.circle" : "magnifyingglass"
-            )
-        } description: {
-            if !trimmedSearch.isEmpty {
+        return VStack(spacing: 16) {
+            Spacer()
+
+            Image(systemName: trimmedSearch.isEmpty ? "line.3.horizontal.decrease.circle" : "magnifyingglass")
+                .font(.system(size: 40, weight: .regular))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+
+            VStack(spacing: 6) {
+                Text(trimmedSearch.isEmpty ? "No Matching Groups" : "No Matching Photos")
+                    .font(.title2.weight(.semibold))
+                    .foregroundStyle(.primary)
+
                 Text(
-                    suggestWildlifeScan
-                        ? "No identified groups match \"\(trimmedSearch)\" yet. \(unscanned) \(unscanned == 1 ? "group has" : "groups have") not been scanned for wildlife species."
-                        : "No photo groups match \"\(trimmedSearch)\"."
+                    !trimmedSearch.isEmpty
+                        ? (suggestWildlifeScan
+                            ? "No identified groups match \"\(trimmedSearch)\" yet. \(unscanned) \(unscanned == 1 ? "group has" : "groups have") not been scanned for wildlife species."
+                            : "No photo groups match \"\(trimmedSearch)\".")
+                        : "No photo groups match the active filter."
                 )
-            } else {
-                Text("No photo groups match the active filter.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 460)
             }
-        } actions: {
-            VStack(spacing: 12) {
-                HStack(spacing: 10) {
-                    Button("Clear All Filters") {
-                        state.clearAllFilters()
-                    }
-                    .buttonStyle(.borderedProminent)
 
-                    if suggestWildlifeScan {
-                        Button("Identify \(unscanned) Unscanned \(unscanned == 1 ? "Group" : "Groups")") {
-                            state.scanUnscannedWildlife(automaticBackground: false)
-                        }
-                        .buttonStyle(.bordered)
-                    }
+            HStack(spacing: 10) {
+                Button("Clear All Filters") {
+                    state.clearAllFilters()
                 }
+                .buttonStyle(.borderedProminent)
 
-                if !chips.isEmpty {
-                    HStack(spacing: 8) {
-                        ForEach(chips.prefix(5)) { chip in
-                            Button {
-                                state.searchQuery = chip.query
-                            } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: chip.systemImage)
-                                        .font(.caption2)
-                                    Text(chip.title)
-                                        .font(.caption.weight(.medium))
-                                    Text("\(chip.matchCount)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(Color.white.opacity(0.07), in: Capsule())
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
-                                )
+                if suggestWildlifeScan {
+                    Button("Identify \(unscanned) Unscanned \(unscanned == 1 ? "Group" : "Groups")") {
+                        state.scanUnscannedWildlife(automaticBackground: false)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+            .padding(.top, 2)
+
+            if !chips.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(chips) { chip in
+                        Button {
+                            state.clearAllFilters()
+                            state.searchQuery = chip.query
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: chip.systemImage)
+                                    .font(.caption2)
+                                Text(chip.title)
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                                Text("\(chip.matchCount)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.07), in: Capsule())
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.75)
+                            )
                         }
+                        .buttonStyle(.plain)
                     }
                 }
+                .padding(.top, 2)
             }
+
+            Spacer()
         }
+        .padding(.horizontal, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
