@@ -185,10 +185,17 @@ public struct FocusStackRequest: Sendable {
 public struct FocusStackResult: @unchecked Sendable {
     public let groupID: String
     public let fusedImage: CGImage
+    /// Optional CoreAnimation-safe (`<= 4,096 px` longest edge) 8-bit Display P3 preview `CGImage`
+    /// allowing lightweight retention after the full 16-bit master is auto-saved to `"Kestrel Masters"`.
+    public let displayPreviewImage: CGImage?
     public let coverageMapImage: CGImage?
     public let referencePreviewImage: CGImage?
+    public let pixelWidth: Int
+    public let pixelHeight: Int
     public let fusedSliceCount: Int
     public let elapsedSeconds: Double
+    /// `true` once the heavy 16-bit `fusedImage` export buffer has been released in favor of `displayPreviewImage`.
+    public let isCompactedForPreview: Bool
 
     /// Creates a focus-stack result container.
     public init(
@@ -197,14 +204,40 @@ public struct FocusStackResult: @unchecked Sendable {
         coverageMapImage: CGImage?,
         referencePreviewImage: CGImage?,
         fusedSliceCount: Int,
-        elapsedSeconds: Double
+        elapsedSeconds: Double,
+        displayPreviewImage: CGImage? = nil,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        isCompactedForPreview: Bool = false
     ) {
         self.groupID = groupID
         self.fusedImage = fusedImage
+        self.displayPreviewImage = displayPreviewImage
         self.coverageMapImage = coverageMapImage
         self.referencePreviewImage = referencePreviewImage
+        self.pixelWidth = pixelWidth ?? fusedImage.width
+        self.pixelHeight = pixelHeight ?? fusedImage.height
         self.fusedSliceCount = fusedSliceCount
         self.elapsedSeconds = elapsedSeconds
+        self.isCompactedForPreview = isCompactedForPreview
+    }
+
+    /// Releases the heavy 16-bit `fusedImage` export buffer once saved to `"Kestrel Masters"`, retaining
+    /// the lightweight `displayPreviewImage` (and `coverageMapImage` / `referencePreviewImage`) for instant viewing.
+    public func compactedForPreviewRetention() -> FocusStackResult {
+        guard !isCompactedForPreview, let preview = displayPreviewImage else { return self }
+        return FocusStackResult(
+            groupID: groupID,
+            fusedImage: preview,
+            coverageMapImage: coverageMapImage,
+            referencePreviewImage: referencePreviewImage,
+            fusedSliceCount: fusedSliceCount,
+            elapsedSeconds: elapsedSeconds,
+            displayPreviewImage: preview,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            isCompactedForPreview: true
+        )
     }
 }
 
@@ -282,8 +315,8 @@ public struct PanoramaResult: @unchecked Sendable {
     public let groupID: String
     /// Full-resolution 16-bit Display P3 stitched master `CGImage` used for saving and exporting.
     public let stitchedImage: CGImage
-    /// Optional GPU-safe (`<= 15,360 px` longest edge) preview `CGImage` populated when `stitchedImage`
-    /// exceeds Apple Silicon's `16,384 px` 2D Metal texture dimension ceiling so Loupe renders at 120 Hz.
+    /// CoreAnimation- and GPU-safe (`<= 8,192 px` longest edge) 8-bit Display P3 preview `CGImage`
+    /// so `SwiftUI.Image` / `WindowServer` never renders ultra-wide panoramas as black quads.
     public let displayPreviewImage: CGImage?
     public let alignmentMapImage: CGImage?
     public let matchedFeatureCount: Int
@@ -291,6 +324,8 @@ public struct PanoramaResult: @unchecked Sendable {
     public let pixelWidth: Int
     public let pixelHeight: Int
     public let elapsedSeconds: Double
+    /// `true` once the heavy 16-bit `stitchedImage` export buffer has been released in favor of `displayPreviewImage`.
+    public let isCompactedForPreview: Bool
 
     /// Creates a stitched panorama result.
     ///
@@ -303,7 +338,8 @@ public struct PanoramaResult: @unchecked Sendable {
     ///   elapsedSeconds: End-to-end stitch wall duration in seconds.
     ///   alignmentMapImage: Optional diagnostic overlay showing warped frame footprints, Graph-Cut seams, and matched RANSAC inlier features.
     ///   matchedFeatureCount: Total number of inlier feature correspondences used across frame overlaps.
-    ///   displayPreviewImage: Optional `<= 15,360 px` GPU-safe canvas preview when `stitchedImage` exceeds `16,384 px`.
+    ///   displayPreviewImage: Optional `<= 8,192 px` CoreAnimation-safe canvas preview.
+    ///   isCompactedForPreview: Whether the heavy 16-bit export buffer has been compacted after auto-save.
     public init(
         groupID: String,
         stitchedImage: CGImage,
@@ -313,7 +349,8 @@ public struct PanoramaResult: @unchecked Sendable {
         elapsedSeconds: Double,
         alignmentMapImage: CGImage? = nil,
         matchedFeatureCount: Int = 0,
-        displayPreviewImage: CGImage? = nil
+        displayPreviewImage: CGImage? = nil,
+        isCompactedForPreview: Bool = false
     ) {
         self.groupID = groupID
         self.stitchedImage = stitchedImage
@@ -324,6 +361,25 @@ public struct PanoramaResult: @unchecked Sendable {
         self.pixelWidth = pixelWidth
         self.pixelHeight = pixelHeight
         self.elapsedSeconds = elapsedSeconds
+        self.isCompactedForPreview = isCompactedForPreview
+    }
+
+    /// Releases the heavy 16-bit `stitchedImage` export buffer once saved to `"Kestrel Masters"`, retaining
+    /// the lightweight `<= 8,192 px` `displayPreviewImage` and `alignmentMapImage` for instant Loupe viewing.
+    public func compactedForPreviewRetention() -> PanoramaResult {
+        guard !isCompactedForPreview, let preview = displayPreviewImage else { return self }
+        return PanoramaResult(
+            groupID: groupID,
+            stitchedImage: preview,
+            resolvedProjection: resolvedProjection,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            elapsedSeconds: elapsedSeconds,
+            alignmentMapImage: alignmentMapImage,
+            matchedFeatureCount: matchedFeatureCount,
+            displayPreviewImage: preview,
+            isCompactedForPreview: true
+        )
     }
 }
 
@@ -503,18 +559,22 @@ public struct ExportResult: Equatable, Sendable {
     public let exportedMasterCount: Int
     public let syncedFavoriteCount: Int
     public let destinationSummary: String
+    /// Newly created Apple Photos `PHAsset.localIdentifier`s or local file paths for exported merged masters.
+    public let createdMasterIdentifiers: [String]
 
     /// Creates an export summary result.
     public init(
         exportedAssetCount: Int,
         exportedMasterCount: Int,
         syncedFavoriteCount: Int = 0,
-        destinationSummary: String
+        destinationSummary: String,
+        createdMasterIdentifiers: [String] = []
     ) {
         self.exportedAssetCount = exportedAssetCount
         self.exportedMasterCount = exportedMasterCount
         self.syncedFavoriteCount = syncedFavoriteCount
         self.destinationSummary = destinationSummary
+        self.createdMasterIdentifiers = createdMasterIdentifiers
     }
 }
 

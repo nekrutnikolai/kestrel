@@ -799,7 +799,26 @@ struct KestrelVerifyRunner {
             "Expected two-pass full-sensor 1800x1200 panorama to preserve native vertical height (>= 1050 px vs 1024 px proxy ~682 px), got \(fullResResult.pixelWidth)x\(fullResResult.pixelHeight)"
         )
 
-        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight) + 12-frame tele \(teleRes.pixelWidth)x\(teleRes.pixelHeight) + 2-pass full-res \(fullResResult.pixelWidth)x\(fullResResult.pixelHeight)"
+        // Regression test (§12.16): 16-bit Display P3 panorama must emit an 8-bit CoreAnimation-safe
+        // displayPreviewImage (<= 8,192 px) and compact cleanly without losing logical master dimensions.
+        guard let fullResPreview = fullResResult.displayPreviewImage else {
+            throw CheckFailure(
+                description: "Expected 16-bit two-pass panorama to populate an 8-bit CoreAnimation-safe displayPreviewImage"
+            )
+        }
+        try expect(
+            fullResPreview.bitsPerComponent == 8 && max(fullResPreview.width, fullResPreview.height) <= 8_192,
+            "Expected panorama displayPreviewImage to be 8-bit and <= 8,192 px, got \(fullResPreview.width)x\(fullResPreview.height) \(fullResPreview.bitsPerComponent)-bpc"
+        )
+        let compactedPano = fullResResult.compactedForPreviewRetention()
+        try expect(
+            compactedPano.isCompactedForPreview
+                && compactedPano.pixelWidth == fullResResult.pixelWidth
+                && compactedPano.pixelHeight == fullResResult.pixelHeight,
+            "compactedForPreviewRetention() must mark isCompactedForPreview == true while preserving logical pixelWidth/pixelHeight"
+        )
+
+        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight) + 12-frame tele \(teleRes.pixelWidth)x\(teleRes.pixelHeight) + 2-pass full-res \(fullResResult.pixelWidth)x\(fullResResult.pixelHeight) (8-bit \(fullResPreview.width)x\(fullResPreview.height) preview & compaction OK)"
     }
 
     static func testSpeciesIDContracts() async throws -> String {
@@ -871,10 +890,61 @@ struct KestrelVerifyRunner {
         let afterBytes = try Data(contentsOf: rawFile)
         try expect(origBytes == afterBytes, "ADR-006 violation: source photo bytes were mutated during export")
         try expect(result.exportedAssetCount == 1 && result.exportedMasterCount == 1, "Export counts mismatch")
+        try expect(
+            !result.createdMasterIdentifiers.isEmpty && !result.createdMasterIdentifiers[0].isEmpty,
+            "Expected ExportResult.createdMasterIdentifiers to contain the exported local master path"
+        )
         let exportedFiles = try FileManager.default.contentsOfDirectory(atPath: dstDir.path)
         try expect(exportedFiles.contains(where: { $0.hasSuffix(".xmp") }), "Expected XMP sidecar with species tag")
         try expect(exportedFiles.contains(where: { $0.lowercased().contains("focusstack") }), "Expected exported merged master")
-        return "1 pick + XMP sidecar + 16-bit LZW TIFF master (source untouched)"
+
+        // Regression test (§12.16): Ultra-wide 18,000 x 64 Display P3 image (> 16,384 px HEIC hardware limit, < 5 MB RAM)
+        // must bypass .heic even when format == .heif10Bit and write a validated lossless LZW .tiff.
+        let wideW = 18_000
+        let wideH = 64
+        let wideColorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var widePixels = [UInt8](repeating: 200, count: wideW * wideH * 4)
+        guard let wideCtx = CGContext(
+            data: &widePixels,
+            width: wideW,
+            height: wideH,
+            bitsPerComponent: 8,
+            bytesPerRow: wideW * 4,
+            space: wideColorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let wideCG = wideCtx.makeImage() else {
+            throw CheckFailure(description: "Failed to allocate synthetic 18,000x64 Display P3 ultra-wide CGImage")
+        }
+        let wideItem = MergedMasterExportItem(
+            title: "Kestrel_UltraWide_Pano",
+            cgImage: wideCG,
+            referenceAsset: picked,
+            keywords: ["Panorama"],
+            caption: "Ultra-wide HEIC hardware-limit TIFF fallback test"
+        )
+        let encodedWide = try MasterImageEncoder.encode(
+            wideItem,
+            format: .heif10Bit,
+            destinationURL: dstDir.appendingPathComponent("Kestrel_UltraWide_Pano.heic")
+        )
+        try expect(
+            encodedWide.utType == .tiff && encodedWide.didFallbackFormat,
+            "Expected 18,000x64 .heif10Bit encode to bypass HEIC limit into .tiff with didFallbackFormat == true (got \(encodedWide.utType.identifier), fallback=\(encodedWide.didFallbackFormat))"
+        )
+        let wideFileSize = ((try? FileManager.default.attributesOfItem(atPath: encodedWide.url.path)[.size]) as? NSNumber)?.intValue ?? 0
+        try expect(wideFileSize > 0, "Expected ultra-wide fallback TIFF file to be non-empty")
+        guard let wideSrc = CGImageSourceCreateWithURL(encodedWide.url as CFURL, nil),
+              let wideProps = CGImageSourceCopyPropertiesAtIndex(wideSrc, 0, nil) as? [CFString: Any] else {
+            throw CheckFailure(description: "Failed to read ImageIO properties from ultra-wide fallback TIFF")
+        }
+        let verifiedWideW = (wideProps[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let verifiedWideH = (wideProps[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        try expect(
+            verifiedWideW == wideW && verifiedWideH == wideH,
+            "Expected ultra-wide fallback TIFF dimensions \(wideW)x\(wideH), got \(verifiedWideW)x\(verifiedWideH)"
+        )
+
+        return "1 pick + XMP sidecar + 16-bit LZW TIFF master + 18,000x64 HEIC->TIFF fallback + createdMasterIdentifiers (source untouched)"
     }
 
     /// Writes a synthetic JPEG with configurable EXIF orientation, timestamp, subseconds, and GPS fix date.

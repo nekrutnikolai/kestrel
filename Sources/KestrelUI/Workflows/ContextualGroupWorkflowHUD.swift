@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import KestrelCore
 import SwiftUI
+import os
 import simd
 
 /// Category of background image-fusion operation managed by `ContextualWorkflowController`.
@@ -123,6 +124,7 @@ public struct BackgroundMergeJob: Identifiable, Equatable, Sendable {
 @MainActor
 @Observable
 public final class ContextualWorkflowController {
+    private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "ContextualWorkflow")
     private static let store = NSMapTable<KestrelAppState, ContextualWorkflowController>.weakToStrongObjects()
 
     private enum MergeJobPayload: Sendable {
@@ -130,7 +132,7 @@ public final class ContextualWorkflowController {
         case panorama(PanoramaRequest)
     }
 
-    private let maxFinishedJobHistory = 8
+    private let maxFinishedJobHistory = 16
 
     /// Returns the per-window contextual workflow controller scoped to `state`.
     ///
@@ -275,6 +277,13 @@ public final class ContextualWorkflowController {
     public var activePanoramaGroupID: String?
     public var panoramaStageLabel: String = ""
     public var panoramaProgress: Double = 0.0
+    /// Whether completed Focus Stack and Panorama merges automatically save non-destructively to
+    /// `"Kestrel Masters"` (Apple Photos album or local shoot subfolder) immediately on completion.
+    ///
+    /// Enabled by default per Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) so generated masters are
+    /// always preserved without manual extra steps.
+    public var autoSaveMergedMasters: Bool = true
     /// Group IDs currently saving their merged master directly to Apple Photos or disk from the HUD.
     public var savingMasterGroupIDs: Set<String> = []
     /// Group IDs whose current merged master has been saved to Apple Photos or disk.
@@ -673,8 +682,11 @@ public final class ContextualWorkflowController {
 
                     let targetGroupID = self.resolveTargetGroupID(for: jobSnapshot, in: state)
                     state.storeFocusStackResult(result, for: targetGroupID)
+                    state.markMergedMasterUnsaved(for: targetGroupID)
                     self.savedMasterGroupIDs.remove(targetGroupID)
                     self.savedMasterGroupIDs.remove(jobSnapshot.groupID)
+                    state.savedMasterIdentifierByGroupID.removeValue(forKey: targetGroupID)
+                    state.savedMasterIdentifierByGroupID.removeValue(forKey: jobSnapshot.groupID)
                     self.hiddenMergedGroupIDs.remove(targetGroupID)
                     self.hiddenMergedGroupIDs.remove(jobSnapshot.groupID)
                     self.focusPreviewMode = .result
@@ -691,6 +703,20 @@ public final class ContextualWorkflowController {
                             groupID: targetGroupID,
                             primaryAssetID: jobSnapshot.primaryAssetID,
                             message: summary
+                        )
+                    }
+                    if self.autoSaveMergedMasters {
+                        let refAsset = request.referenceAssetID.flatMap { id in
+                            request.assets.first(where: { $0.id == id })
+                        } ?? request.assets.first
+                        await self.performSaveMergedMaster(
+                            groupID: targetGroupID,
+                            groupAssetIDs: request.assets.map(\.id),
+                            refAsset: refAsset,
+                            focusResult: result,
+                            panoramaResult: nil,
+                            isAutomatic: true,
+                            state: state
                         )
                     }
 
@@ -710,8 +736,11 @@ public final class ContextualWorkflowController {
 
                     let targetGroupID = self.resolveTargetGroupID(for: jobSnapshot, in: state)
                     state.storePanoramaResult(result, for: targetGroupID)
+                    state.markMergedMasterUnsaved(for: targetGroupID)
                     self.savedMasterGroupIDs.remove(targetGroupID)
                     self.savedMasterGroupIDs.remove(jobSnapshot.groupID)
+                    state.savedMasterIdentifierByGroupID.removeValue(forKey: targetGroupID)
+                    state.savedMasterIdentifierByGroupID.removeValue(forKey: jobSnapshot.groupID)
                     self.hiddenMergedGroupIDs.remove(targetGroupID)
                     self.hiddenMergedGroupIDs.remove(jobSnapshot.groupID)
                     if self.panoramaPreviewMode != .alignmentMap {
@@ -730,6 +759,20 @@ public final class ContextualWorkflowController {
                             groupID: targetGroupID,
                             primaryAssetID: jobSnapshot.primaryAssetID,
                             message: summary
+                        )
+                    }
+                    if self.autoSaveMergedMasters {
+                        let refAsset = jobSnapshot.primaryAssetID.flatMap { id in
+                            request.assets.first(where: { $0.id == id })
+                        } ?? request.assets.first
+                        await self.performSaveMergedMaster(
+                            groupID: targetGroupID,
+                            groupAssetIDs: request.assets.map(\.id),
+                            refAsset: refAsset,
+                            focusResult: nil,
+                            panoramaResult: result,
+                            isAutomatic: true,
+                            state: state
                         )
                     }
                 }
@@ -756,8 +799,8 @@ public final class ContextualWorkflowController {
     }
 
     /// Saves the active merged Focus Stack or Panorama for `group` as a brand-new non-destructive file
-    /// directly into Apple Photos (`"Kestrel Masters"` album) or the local shoot folder without modifying
-    /// any original RAW slices.
+    /// directly into Apple Photos (`"Kestrel Masters"` album) or the local shoot `"Kestrel Masters"`
+    /// subfolder without modifying any original RAW slices.
     ///
     /// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
     /// by keeping computational outputs non-destructive and immediately saveable from the workflow HUD.
@@ -765,31 +808,73 @@ public final class ContextualWorkflowController {
     /// Args:
     ///   group: Active `PhotoGroup` holding a completed Focus Stack or Panorama result.
     ///   state: Shared `KestrelAppState` coordinator.
-    public func saveMergedMaster(for group: PhotoGroup, state: KestrelAppState) {
-        guard !savingMasterGroupIDs.contains(group.id) else { return }
-
+    ///   focusResult: Optional explicit `FocusStackResult` overriding `state.focusStackResults[group.id]`.
+    ///   panoramaResult: Optional explicit `PanoramaResult` overriding `state.panoramaResults[group.id]`.
+    ///   isAutomatic: When `true`, suppresses non-fatal alert banners so the user can retry manually.
+    public func saveMergedMaster(
+        for group: PhotoGroup,
+        state: KestrelAppState,
+        focusResult: FocusStackResult? = nil,
+        panoramaResult: PanoramaResult? = nil,
+        isAutomatic: Bool = false
+    ) {
         let refAsset = group.primaryAssetID.flatMap { state.asset(forID: $0) }
             ?? group.assetIDs.lazy.compactMap { state.asset(forID: $0) }.first
-        let baseName = refAsset.map { ($0.filename as NSString).deletingPathExtension } ?? group.id
+        let targetGroupID = group.id
+        let targetAssetIDs = group.assetIDs
+        let resolvedFocus = focusResult ?? state.focusStackResults[targetGroupID]
+        let resolvedPanorama = panoramaResult ?? state.panoramaResults[targetGroupID]
+
+        Task { @MainActor [weak self] in
+            await self?.performSaveMergedMaster(
+                groupID: targetGroupID,
+                groupAssetIDs: targetAssetIDs,
+                refAsset: refAsset,
+                focusResult: resolvedFocus,
+                panoramaResult: resolvedPanorama,
+                isAutomatic: isAutomatic,
+                state: state
+            )
+        }
+    }
+
+    private func performSaveMergedMaster(
+        groupID targetGroupID: String,
+        groupAssetIDs: [String],
+        refAsset: PhotoAsset?,
+        focusResult: FocusStackResult?,
+        panoramaResult: PanoramaResult?,
+        isAutomatic: Bool,
+        state: KestrelAppState
+    ) async {
+        guard !savingMasterGroupIDs.contains(targetGroupID) else { return }
+
+        let baseName = refAsset.map { ($0.filename as NSString).deletingPathExtension } ?? targetGroupID
 
         var keywords: [String] = ["Kestrel"]
         let exportItem: MergedMasterExportItem
-        if let stackResult = state.focusStackResults[group.id] {
+        if let stackResult = focusResult {
             keywords.append("Focus Stack")
-            appendSpeciesKeywords(for: group, refAsset: refAsset, state: state, into: &keywords)
+            appendSpeciesKeywords(assetIDs: groupAssetIDs, refAsset: refAsset, state: state, into: &keywords)
+            let exportImage = stackResult.isCompactedForPreview
+                ? (stackResult.displayPreviewImage ?? stackResult.fusedImage)
+                : stackResult.fusedImage
             exportItem = MergedMasterExportItem(
                 title: "\(baseName)_FocusStack",
-                cgImage: stackResult.fusedImage,
+                cgImage: exportImage,
                 referenceAsset: refAsset,
                 keywords: keywords,
                 caption: "Merged from \(stackResult.fusedSliceCount) focus slices in Kestrel"
             )
-        } else if let panoResult = state.panoramaResults[group.id] {
+        } else if let panoResult = panoramaResult {
             keywords.append("Panorama")
-            appendSpeciesKeywords(for: group, refAsset: refAsset, state: state, into: &keywords)
+            appendSpeciesKeywords(assetIDs: groupAssetIDs, refAsset: refAsset, state: state, into: &keywords)
+            let exportImage = panoResult.isCompactedForPreview
+                ? (panoResult.displayPreviewImage ?? panoResult.stitchedImage)
+                : panoResult.stitchedImage
             exportItem = MergedMasterExportItem(
                 title: "\(baseName)_Panorama",
-                cgImage: panoResult.stitchedImage,
+                cgImage: exportImage,
                 referenceAsset: refAsset,
                 keywords: keywords,
                 caption: "Stitched \(panoResult.resolvedProjection.rawValue) panorama in Kestrel"
@@ -798,10 +883,15 @@ public final class ContextualWorkflowController {
             return
         }
 
+        let isLocalFileOrigin: Bool
         let destination: ExportDestination
         if case let .localFile(fileURL)? = refAsset?.origin {
-            destination = .localDirectory(fileURL.deletingLastPathComponent())
+            isLocalFileOrigin = true
+            destination = .localDirectory(
+                fileURL.deletingLastPathComponent().appendingPathComponent("Kestrel Masters", isDirectory: true)
+            )
         } else {
+            isLocalFileOrigin = false
             destination = .applePhotosAlbum(albumTitle: "Kestrel Masters")
         }
 
@@ -813,33 +903,46 @@ public final class ContextualWorkflowController {
             syncFavoritesToExistingPhotos: false
         )
 
-        savingMasterGroupIDs.insert(group.id)
-        let targetGroupID = group.id
+        savingMasterGroupIDs.insert(targetGroupID)
         let exporter = state.services.exporter
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await exporter.export(request) { _ in }
-                self.savingMasterGroupIDs.remove(targetGroupID)
-                self.savedMasterGroupIDs.insert(targetGroupID)
+        do {
+            let result = try await exporter.export(request) { _ in }
+            savingMasterGroupIDs.remove(targetGroupID)
+            savedMasterGroupIDs.insert(targetGroupID)
+            if let createdID = result.createdMasterIdentifiers.first {
+                state.savedMasterIdentifierByGroupID[targetGroupID] = createdID
+            }
+            state.markMergedMasterSavedAndCompactIfBackground(for: targetGroupID)
+            if !isLocalFileOrigin {
+                Task { await state.refreshAlbumsQuietly() }
+            }
+            if !isAutomatic || (state.workspaceMode == .loupe && state.selectedGroupID == targetGroupID) {
                 state.showTransientHUD("Saved to \(result.destinationSummary)")
-            } catch is CancellationError {
-                self.savingMasterGroupIDs.remove(targetGroupID)
-            } catch {
-                self.savingMasterGroupIDs.remove(targetGroupID)
+            }
+        } catch is CancellationError {
+            savingMasterGroupIDs.remove(targetGroupID)
+            state.unsavedMergedGroupIDs.remove(targetGroupID)
+        } catch {
+            savingMasterGroupIDs.remove(targetGroupID)
+            state.unsavedMergedGroupIDs.remove(targetGroupID)
+            if isAutomatic {
+                Self.logger.error(
+                    "Automatic save to Kestrel Masters failed for \(targetGroupID, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            } else {
                 state.errorMessage = "Could not save merged master: \(error.localizedDescription)"
             }
         }
     }
 
     private func appendSpeciesKeywords(
-        for group: PhotoGroup,
+        assetIDs: [String],
         refAsset: PhotoAsset?,
         state: KestrelAppState,
         into keywords: inout [String]
     ) {
         var seen = Set(keywords)
-        let candidateIDs = [refAsset?.id].compactMap { $0 } + group.assetIDs
+        let candidateIDs = [refAsset?.id].compactMap { $0 } + assetIDs
         for id in candidateIDs {
             if let prediction = state.speciesPredictions[id] {
                 let common = prediction.primary.commonName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1369,20 +1472,20 @@ public struct ContextualGroupWorkflowHUD: View {
             if case .localFile = ref?.origin { return false }
             return true
         }()
-        let idleLabel = isPhotosOrigin ? "Save to Photos" : "Save Master"
+        let idleLabel = "Save to Kestrel Masters"
 
         Button {
-            controller.saveMergedMaster(for: group, state: state)
+            controller.saveMergedMaster(for: group, state: state, isAutomatic: false)
         } label: {
             if isSaving {
                 HStack(spacing: 5) {
                     ProgressView()
                         .controlSize(.mini)
-                    Text("Saving…")
+                    Text("Saving Master…")
                         .font(.caption.weight(.semibold))
                 }
             } else if isSaved {
-                Label("Saved", systemImage: "checkmark.circle.fill")
+                Label("Saved in Kestrel Masters", systemImage: "checkmark.circle.fill")
                     .font(.caption.weight(.semibold))
             } else {
                 Label(idleLabel, systemImage: "square.and.arrow.down")
@@ -1394,11 +1497,13 @@ public struct ContextualGroupWorkflowHUD: View {
         .controlSize(.small)
         .disabled(isSaving)
         .help(
-            isPhotosOrigin
-                ? "Create a new merged photo in Apple Photos (\"Kestrel Masters\" album) without modifying your original RAW frames"
-                : "Save a new merged master file into the shoot folder without modifying your original RAW frames"
+            isSaved
+                ? "Saved to Kestrel Masters"
+                : (isPhotosOrigin
+                    ? "Create a new merged photo in Apple Photos (\"Kestrel Masters\" album) without modifying your original RAW frames"
+                    : "Save a new merged master file into the \"Kestrel Masters\" subfolder without modifying your original RAW frames")
         )
-        .accessibilityLabel(isSaved ? "Merged master saved" : idleLabel)
+        .accessibilityLabel(isSaved ? "Saved in Kestrel Masters" : idleLabel)
     }
 
     // MARK: - Panorama HUD Controls
@@ -1878,17 +1983,19 @@ public struct MergedMasterCanvasOverlay: View {
 
     @ViewBuilder
     private func focusStackOverlay(result: FocusStackResult) -> some View {
+        let displayImage = result.displayPreviewImage ?? result.fusedImage
+
         ZStack {
             Color(red: 0.118, green: 0.118, blue: 0.125)
 
             switch controller.focusPreviewMode {
             case .result:
-                zoomableImage(result.fusedImage, accessibilityLabel: "Merged focus stack result")
+                zoomableImage(displayImage, accessibilityLabel: "Merged focus stack result")
 
             case .coverageMap:
                 ZStack(alignment: .topLeading) {
                     zoomableImage(
-                        result.coverageMapImage ?? result.fusedImage,
+                        result.coverageMapImage ?? displayImage,
                         accessibilityLabel: "Focus stack source slice coverage map"
                     )
                     Text("Source Coverage Map · \(result.fusedSliceCount) slices")
@@ -1903,8 +2010,8 @@ public struct MergedMasterCanvasOverlay: View {
                 let beforeImage = result.referencePreviewImage
                     ?? state.activeFallbackImage
                     ?? state.selectedAssetID.flatMap { state.thumbnails[$0] }
-                    ?? result.fusedImage
-                interactiveSplitView(before: beforeImage, after: result.fusedImage)
+                    ?? displayImage
+                interactiveSplitView(before: beforeImage, after: displayImage)
             }
         }
         .environment(\.colorScheme, .dark)

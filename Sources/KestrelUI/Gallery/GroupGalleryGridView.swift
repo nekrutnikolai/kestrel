@@ -254,8 +254,8 @@ public struct GroupGalleryGridView: View {
                     ForEach(groups) { group in
                         let members = group.assetIDs.compactMap { state.asset(forID: $0) }
                         let hasMergedMaster =
-                            (group.kind == .focusBracket && state.focusStackResults[group.id] != nil) ||
-                            (group.kind == .panorama && state.panoramaResults[group.id] != nil)
+                            state.focusStackResults[group.id] != nil ||
+                            state.panoramaResults[group.id] != nil
 
                         GroupGalleryTile(
                             state: state,
@@ -658,8 +658,12 @@ private struct GroupGalleryTile: View {
             TapGesture(count: 2).onEnded {
                 guard NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty else { return }
                 state.releaseTextFocusForCanvasNavigation()
-                state.selectGroup(group)
-                state.workspaceMode = .loupe
+                if hasMergedMaster {
+                    state.jumpToMergedGroup(groupID: group.id, primaryAssetID: group.primaryAssetID)
+                } else {
+                    state.selectGroup(group)
+                    state.workspaceMode = .loupe
+                }
             }
         )
         .contextMenu {
@@ -799,8 +803,12 @@ private struct GroupGalleryTile: View {
         .accessibilityHint("Click to select, Command-click or Shift-click to multi-select, double-click or press Return to open in Loupe")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
         .accessibilityAction(named: "Open in Loupe") {
-            state.selectGroup(group)
-            state.workspaceMode = .loupe
+            if hasMergedMaster {
+                state.jumpToMergedGroup(groupID: group.id, primaryAssetID: group.primaryAssetID)
+            } else {
+                state.selectGroup(group)
+                state.workspaceMode = .loupe
+            }
         }
     }
 
@@ -976,18 +984,36 @@ private struct GroupGalleryTile: View {
                         .foregroundStyle(.primary)
 
                 case .completed, .failed:
-                    Image(systemName: group.kind.systemImage)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(hasMergedMaster ? Color.accentColor : Color.primary)
+                    if hasMergedMaster {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.green)
 
-                    Text("\(group.count)")
-                        .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(.primary)
+                        Text("Merged · \(group.count)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.primary)
+                    } else {
+                        Image(systemName: group.kind.systemImage)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Color.primary)
+
+                        Text("\(group.count)")
+                            .font(.caption2.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
                 }
+            } else if hasMergedMaster {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.green)
+
+                Text("Merged · \(group.count)")
+                    .font(.caption2.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.primary)
             } else {
                 Image(systemName: group.kind.systemImage)
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(hasMergedMaster ? Color.accentColor : Color.primary)
+                    .foregroundStyle(Color.primary)
 
                 Text("\(group.count)")
                     .font(.caption2.monospacedDigit().weight(.semibold))
@@ -1002,14 +1028,16 @@ private struct GroupGalleryTile: View {
                 .overlay {
                     if isHighlighted {
                         Capsule()
-                            .fill(Color.accentColor.opacity(0.24))
+                            .fill(mergeJob != nil ? Color.accentColor.opacity(0.24) : Color.green.opacity(0.22))
                     }
                 }
         }
         .overlay(
             Capsule()
                 .strokeBorder(
-                    isHighlighted ? Color.accentColor.opacity(0.55) : Color.white.opacity(0.14),
+                    mergeJob != nil
+                        ? Color.accentColor.opacity(0.55)
+                        : (hasMergedMaster ? Color.green.opacity(0.55) : Color.white.opacity(0.14)),
                     lineWidth: 0.75
                 )
         )

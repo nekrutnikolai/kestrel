@@ -23,12 +23,23 @@ import Metal
 ///    Catmull-Rom bicubic), smooth bilinear seam-weight upsampling, and 6-level Burt–Adelson 5×5
 ///    multi-band Laplacian pyramid blending (with async 16-bit CPU fallback).
 /// 7. Fused mask-first `boundaryWarp` + height-preserving exact largest inscribed `autoCrop` into
-///    a single cropped 16-bit Display P3 `CGImage` master, Metal-safe `<= 15,360 px` `displayPreviewImage`
-///    following Apple Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`),
-///    and diagnostic **Alignment & Matched-Features Viewer** map.
+///    a single cropped 16-bit Display P3 `CGImage` master, CoreAnimation-safe `<= 8,192 px` 8-bit
+///    Display P3 `displayPreviewImage` following Apple Human Interface Guidelines
+///    (`https://developer.apple.com/design/human-interface-guidelines`), and diagnostic
+///    **Alignment & Matched-Features Viewer** map.
 public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
     /// Image loader signature accepting a `PhotoAsset` and optional longest-edge cap (`nil` = full sensor).
     public typealias ImageLoader = @Sendable (PhotoAsset, Int?) async throws -> CGImage
+
+    /// Maximum pixel dimension (width or height) for CoreAnimation-safe 8-bit Display P3 panorama
+    /// display previews (`8,192 px`).
+    ///
+    /// macOS `WindowServer` / `CALayer` can reject single layer textures wider than `8,192 px`
+    /// (rendering an opaque black quad on ultra-wide panoramas). Capping `displayPreviewImage` at
+    /// `8,192 px` in 8-bit Display P3 guarantees crisp viewport display while `stitchedImage`
+    /// retains every native 16-bit sensor pixel, following Apple Human Interface Guidelines
+    /// (`https://developer.apple.com/design/human-interface-guidelines`).
+    public static let maxDisplayPreviewDimension: Int = 8_192
 
     private let metalContext: MetalContext?
     private let imageLoader: ImageLoader
@@ -399,22 +410,28 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
         )
         finalPixels.removeAll(keepingCapacity: false)
 
-        // Generate a Metal-texture-safe (<= 15,360 px) Display P3 preview whenever the full native
-        // stitched master exceeds Apple Silicon's 16,384 px GPU 2D texture hardware limit.
+        // Generate a CoreAnimation/WindowServer-safe (<= 8,192 px) 8-bit Display P3 preview
+        // whenever the stitched master exceeds 8,192 px or uses > 8 bits per component.
         let displayPreviewImage: CGImage?
-        if max(finalImage.width, finalImage.height) > 15_360 {
+        if max(finalImage.width, finalImage.height) > Self.maxDisplayPreviewDimension
+            || finalImage.bitsPerComponent > 8 {
             try Task.checkCancellation()
             onProgress("Building GPU Display Preview", 0.97)
-            displayPreviewImage = Self.makeDisplayPreviewImage(from: finalImage, maxDimension: 15_360)
+            displayPreviewImage = Self.makeDisplayPreviewImage(
+                from: finalImage,
+                maxDimension: Self.maxDisplayPreviewDimension
+            )
         } else {
             displayPreviewImage = nil
         }
 
         // Render diagnostic Alignment & Matched-Features Viewer overlay matching final warp & crop.
+        // Reuse the already-downscaled 8-bit Display P3 preview when available to avoid re-rasterizing
+        // the full-resolution 16-bit master a second time.
         try Task.checkCancellation()
         onProgress("Rendering Alignment Map", 0.98)
         let alignmentOverlay = PanoramaAlignmentMapRenderer.render(
-            stitchedImage: finalImage,
+            stitchedImage: displayPreviewImage ?? finalImage,
             layout: renderLayout,
             seamMap: seamMap,
             registration: registration,
@@ -494,28 +511,49 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
         }
     }
 
-    /// Downscales an ultra-wide stitched panorama into a Metal-texture-safe (`<= maxDimension` px)
-    /// Display P3 `CGImage` for responsive GPU viewport display, preserving exact aspect ratio.
+    /// Rasterizes a stitched panorama into a CoreAnimation-safe (`<= maxDimension` px) 8-bit
+    /// Display P3 premultiplied RGBA `CGImage` for responsive GPU viewport display, preserving
+    /// exact aspect ratio.
     ///
-    /// Follows Apple Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`)
-    /// so interactive panning and zooming stay smooth while `stitchedImage` retains every native sensor pixel.
+    /// macOS `WindowServer` / `CALayer` can reject single layer textures wider than `8,192 px`
+    /// (rendering an opaque black quad), and 16-bit stitched masters retain substantial memory
+    /// when kept in Loupe. Follows Apple Human Interface Guidelines
+    /// (`https://developer.apple.com/design/human-interface-guidelines`) so interactive panning
+    /// and zooming stay smooth and color-accurate while `stitchedImage` retains every native
+    /// 16-bit sensor pixel.
     ///
     /// Args:
     ///   source: Full-resolution stitched `CGImage` master.
-    ///   maxDimension: Maximum allowed width or height in pixels (default `15_360`, safely below Metal's `16_384` limit).
+    ///   maxDimension: Maximum allowed width or height in pixels (default `maxDisplayPreviewDimension`,
+    ///     `8_192`, safely within macOS CoreAnimation / `CALayer` limits).
     ///
     /// Returns:
-    ///   A downscaled Display P3 `CGImage`, or `nil` if downscaling is unnecessary or context creation fails.
-    private static func makeDisplayPreviewImage(from source: CGImage, maxDimension: Int = 15_360) -> CGImage? {
+    ///   An 8-bit Display P3 premultiplied RGBA `CGImage` capped at `maxDimension`, or `nil` if
+    ///   `source` is already `<= maxDimension` and `<= 8` bits per component (or context creation fails).
+    private static func makeDisplayPreviewImage(
+        from source: CGImage,
+        maxDimension: Int = maxDisplayPreviewDimension
+    ) -> CGImage? {
         let srcW = source.width
         let srcH = source.height
         let maxSide = max(srcW, srcH)
-        guard maxSide > maxDimension, maxDimension > 0, srcW > 0, srcH > 0 else {
+        guard maxDimension > 0, srcW > 0, srcH > 0 else {
             return nil
         }
-        let scale = Double(maxDimension) / Double(maxSide)
-        let dstW = max(1, min(maxDimension, Int((Double(srcW) * scale).rounded())))
-        let dstH = max(1, min(maxDimension, Int((Double(srcH) * scale).rounded())))
+        guard maxSide > maxDimension || source.bitsPerComponent > 8 else {
+            return nil
+        }
+
+        let dstW: Int
+        let dstH: Int
+        if maxSide > maxDimension {
+            let scale = Double(maxDimension) / Double(maxSide)
+            dstW = max(1, min(maxDimension, Int((Double(srcW) * scale).rounded())))
+            dstH = max(1, min(maxDimension, Int((Double(srcH) * scale).rounded())))
+        } else {
+            dstW = srcW
+            dstH = srcH
+        }
 
         return autoreleasepool {
             let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()

@@ -23,12 +23,17 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
 
     /// Exports picked assets and merged masters to Apple Photos or a local directory.
     ///
+    /// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
+    /// by reporting monotonic progress and returning concrete identifiers for every created merged master
+    /// (`PHAsset.localIdentifier` for Apple Photos albums or file paths for local folder exports).
+    ///
     /// Args:
     ///   request: Batch export specification including picks, merged masters, destination, and format.
     ///   onProgress: `@Sendable` callback receiving monotonic completion progress in `[0.0, 1.0]`.
     ///
     /// Returns:
-    ///   An `ExportResult` summarizing exported asset counts, master counts, synced favorites, and destination.
+    ///   An `ExportResult` summarizing exported asset counts, master counts, synced favorites,
+    ///   destination summary, and created master identifiers.
     ///
     /// Throws:
     ///   `LibraryExportError` for authorization, IO, encoding, or PhotoKit failures, or `CancellationError` if cancelled.
@@ -204,6 +209,8 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
         var completedUnits = 0
         var exportedAssetCount = 0
         var exportedMasterCount = 0
+        var createdMasterPaths: [String] = []
+        createdMasterPaths.reserveCapacity(request.mergedMasters.count)
 
         if request.pickedAssets.isEmpty && request.mergedMasters.isEmpty {
             onProgress(1.0)
@@ -211,7 +218,8 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
                 exportedAssetCount: 0,
                 exportedMasterCount: 0,
                 syncedFavoriteCount: 0,
-                destinationSummary: directoryURL.path
+                destinationSummary: directoryURL.path,
+                createdMasterIdentifiers: []
             )
         }
 
@@ -289,6 +297,7 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
                 )
             }
 
+            createdMasterPaths.append(finalURL.path)
             exportedMasterCount += 1
             completedUnits += 1
             onProgress(Double(completedUnits) / Double(totalUnits))
@@ -299,7 +308,8 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
             exportedAssetCount: exportedAssetCount,
             exportedMasterCount: exportedMasterCount,
             syncedFavoriteCount: 0,
-            destinationSummary: directoryURL.path
+            destinationSummary: directoryURL.path,
+            createdMasterIdentifiers: createdMasterPaths
         )
     }
 
@@ -392,6 +402,7 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
             var syncedFavorites = 0
         }
         let countsLock = OSAllocatedUnfairLock(initialState: TransactionCounts())
+        let createdMasterIDsLock = OSAllocatedUnfairLock(initialState: [String]())
 
         do {
             try await PHPhotoLibrary.shared().performChanges {
@@ -412,6 +423,8 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
                 var addedAssetCount = 0
                 var addedMasterCount = 0
                 var syncedFavoriteCount = 0
+                var createdMasterIDs: [String] = []
+                createdMasterIDs.reserveCapacity(preparedMasters.count)
 
                 // 1. Add local-file picks as new assets without moving/mutating originals.
                 for pick in localPicks {
@@ -468,6 +481,7 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
                     }
                     if let placeholder = creationRequest.placeholderForCreatedAsset {
                         itemsToAddToAlbum.append(placeholder)
+                        createdMasterIDs.append(placeholder.localIdentifier)
                     }
                     addedMasterCount += 1
                 }
@@ -484,6 +498,10 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
                 countsLock.withLock { state in
                     state = finalCounts
                 }
+                let capturedMasterIDs = createdMasterIDs
+                createdMasterIDsLock.withLock { state in
+                    state = capturedMasterIDs
+                }
             }
         } catch {
             throw LibraryExportError.photoKitOperationFailed(error.localizedDescription)
@@ -491,11 +509,13 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
 
         onProgress(1.0)
         let counts = countsLock.withLock { $0 }
+        let createdIDs = createdMasterIDsLock.withLock { $0 }
         return ExportResult(
             exportedAssetCount: counts.addedAssets,
             exportedMasterCount: counts.addedMasters,
             syncedFavoriteCount: counts.syncedFavorites,
-            destinationSummary: "Apple Photos Album: \(effectiveAlbumTitle)"
+            destinationSummary: "Apple Photos Album: \(effectiveAlbumTitle)",
+            createdMasterIdentifiers: createdIDs
         )
     }
 

@@ -155,6 +155,16 @@ private final class FocusStackMetalPipelines: @unchecked Sendable {
 /// Automatically falls back to an equivalent Accelerate/CPU streaming Laplacian pyramid engine
 /// when `MTLCreateSystemDefaultDevice() == nil` (e.g., headless CI).
 public final class MetalFocusStackService: FocusStackService, @unchecked Sendable {
+    /// Maximum pixel dimension (width or height) for CoreAnimation-safe 8-bit Display P3
+    /// focus-stack Loupe previews (`3,072 px`, ~24 MB max).
+    ///
+    /// Keeping an 8-bit Display P3 preview within `3,072 px` guarantees smooth CoreAnimation
+    /// layer presentation and allows `FocusStackResult.compactedForPreviewRetention()` to drop
+    /// the heavy 16-bit full-resolution `fusedImage` after auto-saving to `"Kestrel Masters"`,
+    /// following Apple Human Interface Guidelines
+    /// (`https://developer.apple.com/design/human-interface-guidelines`).
+    public static let maxDisplayPreviewDimension: Int = 3_072
+
     private static let maxDiagnosticOverlayDimension: Int = 4096
 
     private let providedMetalContext: MetalContext?
@@ -205,8 +215,10 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
     ///   onProgress: Progress callback receiving `(FocusStackStage, Double)` in `[0.0, 1.0]`.
     ///
     /// Returns:
-    ///   A `FocusStackResult` containing the 16-bit Display P3 `fusedImage`, color-coded
-    ///   `coverageMapImage`, anchor `referencePreviewImage`, slice count, and elapsed time.
+    ///   A `FocusStackResult` containing the 16-bit Display P3 `fusedImage`, CoreAnimation-safe
+    ///   8-bit Display P3 `displayPreviewImage` (when `> 3,072 px` or `> 8 bpc`), color-coded
+    ///   `coverageMapImage`, anchor `referencePreviewImage`, native pixel dimensions, slice count,
+    ///   and elapsed time.
     ///
     /// Throws:
     ///   `FocusStackError` if no active slices remain or decoding/fusion fails, or
@@ -239,6 +251,11 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                 reference: soloImage,
                 colorSpace: displayP3ColorSpace
             )
+            let displayPreview = Self.makeDisplayPreviewImage(
+                from: soloImage,
+                maxDimension: Self.maxDisplayPreviewDimension,
+                colorSpace: displayP3ColorSpace
+            )
             onProgress(.encoding, 1.0)
             let elapsed = CFAbsoluteTimeGetCurrent() - startTime
             return FocusStackResult(
@@ -247,7 +264,10 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                 coverageMapImage: coverage,
                 referencePreviewImage: soloImage,
                 fusedSliceCount: 1,
-                elapsedSeconds: elapsed
+                elapsedSeconds: elapsed,
+                displayPreviewImage: displayPreview,
+                pixelWidth: soloImage.width,
+                pixelHeight: soloImage.height
             )
         }
 
@@ -941,6 +961,12 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         }()
         coverageTex = nil
 
+        let displayPreview = Self.makeDisplayPreviewImage(
+            from: fusedCG,
+            maxDimension: Self.maxDisplayPreviewDimension,
+            colorSpace: context.displayP3ColorSpace
+        )
+
         onProgress(.encoding, 1.0)
         let elapsed = CFAbsoluteTimeGetCurrent() - startTime
         return FocusStackResult(
@@ -949,7 +975,10 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             coverageMapImage: coverageCG,
             referencePreviewImage: referencePreview,
             fusedSliceCount: sliceCount,
-            elapsedSeconds: elapsed
+            elapsedSeconds: elapsed,
+            displayPreviewImage: displayPreview,
+            pixelWidth: fusedCG.width,
+            pixelHeight: fusedCG.height
         )
     }
 
@@ -1115,6 +1144,12 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             throw FocusStackError.outputEncodingFailed("CPU fallback failed finalizing fused CGImage.")
         }
 
+        let displayPreview = Self.makeDisplayPreviewImage(
+            from: output.fused,
+            maxDimension: Self.maxDisplayPreviewDimension,
+            colorSpace: displayP3ColorSpace
+        )
+
         onProgress(.encoding, 1.0)
         let elapsed = CFAbsoluteTimeGetCurrent() - startTime
         return FocusStackResult(
@@ -1123,7 +1158,10 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
             coverageMapImage: output.coverageMap,
             referencePreviewImage: anchorImage,
             fusedSliceCount: sliceCount,
-            elapsedSeconds: elapsed
+            elapsedSeconds: elapsed,
+            displayPreviewImage: displayPreview,
+            pixelWidth: output.fused.width,
+            pixelHeight: output.fused.height
         )
     }
 
@@ -1467,6 +1505,59 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         }
     }
 
+    /// Rasterizes a fused focus-stack master into a CoreAnimation-safe (`<= maxDimension` px)
+    /// 8-bit Display P3 premultiplied RGBA `CGImage` for responsive Loupe display, preserving
+    /// exact aspect ratio.
+    ///
+    /// Follows Apple Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`)
+    /// so interactive inspection stays smooth and memory-bounded across queued merges while
+    /// `fusedImage` retains every native 16-bit sensor pixel for master export.
+    ///
+    /// Args:
+    ///   source: Full-resolution fused `CGImage` master.
+    ///   maxDimension: Maximum allowed width or height in pixels (default `maxDisplayPreviewDimension`, `3_072`).
+    ///   colorSpace: Target `CGColorSpace` (Display P3).
+    ///
+    /// Returns:
+    ///   An 8-bit Display P3 premultiplied RGBA `CGImage` capped at `maxDimension`, or `nil` if
+    ///   `source` is already `<= maxDimension` and `<= 8` bits per component (or context creation fails).
+    private static func makeDisplayPreviewImage(
+        from source: CGImage,
+        maxDimension: Int = maxDisplayPreviewDimension,
+        colorSpace: CGColorSpace
+    ) -> CGImage? {
+        let srcW = source.width
+        let srcH = source.height
+        let maxSide = max(srcW, srcH)
+        guard maxDimension > 0, srcW > 0, srcH > 0 else {
+            return nil
+        }
+        guard maxSide > maxDimension || source.bitsPerComponent > 8 else {
+            return nil
+        }
+
+        let (dstW, dstH) = cappedDimensions(width: srcW, height: srcH, maxDimension: maxDimension)
+        return autoreleasepool {
+            let bitmapInfo = CGBitmapInfo(
+                rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            )
+            guard let ctx = CGContext(
+                data: nil,
+                width: dstW,
+                height: dstH,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: bitmapInfo.rawValue
+            ) else {
+                return nil
+            }
+            ctx.interpolationQuality = .high
+            ctx.draw(source, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            return ctx.makeImage()
+        }
+    }
+
     private static func cappedDimensions(width: Int, height: Int, maxDimension: Int) -> (width: Int, height: Int) {
         let maxSide = max(width, height)
         guard maxDimension > 0, maxSide > maxDimension else {
@@ -1474,8 +1565,8 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         }
         let scale = Double(maxDimension) / Double(maxSide)
         return (
-            max(1, Int((Double(width) * scale).rounded())),
-            max(1, Int((Double(height) * scale).rounded()))
+            max(1, min(maxDimension, Int((Double(width) * scale).rounded()))),
+            max(1, min(maxDimension, Int((Double(height) * scale).rounded())))
         )
     }
 

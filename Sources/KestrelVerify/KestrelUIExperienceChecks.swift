@@ -3752,7 +3752,8 @@ enum KestrelUIExperienceChecks {
             "Switching workspaceMode .gallery -> .loupe failed to reload activeFrame != nil for selectedAssetID k-b3"
         )
 
-        // 5. Verify combined 2-master cache limit & handleMemoryWatchdogPressure(.elevated) non-selected cache eviction.
+        // 5. Verify 16-master cache cap & handleMemoryWatchdogPressure(.elevated) preview compaction
+        //    (saved non-selected masters are compacted in place rather than deleted — §12.17).
         let placeholderMaster = MockKestrelServices.makePlaceholderImage(width: 64, height: 64, gray: 140)
         memState.selectGroup(kGroup2)
         memState.focusStackResults["g-k-1"] = FocusStackResult(
@@ -3761,7 +3762,8 @@ enum KestrelUIExperienceChecks {
             coverageMapImage: nil,
             referencePreviewImage: nil,
             fusedSliceCount: 2,
-            elapsedSeconds: 0.1
+            elapsedSeconds: 0.1,
+            displayPreviewImage: placeholderMaster
         )
         memState.focusStackResults["g-k-2"] = FocusStackResult(
             groupID: "g-k-2",
@@ -3769,7 +3771,8 @@ enum KestrelUIExperienceChecks {
             coverageMapImage: nil,
             referencePreviewImage: nil,
             fusedSliceCount: 5,
-            elapsedSeconds: 0.2
+            elapsedSeconds: 0.2,
+            displayPreviewImage: placeholderMaster
         )
         memState.panoramaResults["g-k-3"] = PanoramaResult(
             groupID: "g-k-3",
@@ -3777,12 +3780,13 @@ enum KestrelUIExperienceChecks {
             resolvedProjection: .cylindrical,
             pixelWidth: 64,
             pixelHeight: 64,
-            elapsedSeconds: 0.15
+            elapsedSeconds: 0.15,
+            displayPreviewImage: placeholderMaster
         )
         try KestrelVerifyRunner.expect(
-            (memState.focusStackResults.count + memState.panoramaResults.count) <= 2
+            (memState.focusStackResults.count + memState.panoramaResults.count) == 3
                 && memState.focusStackResults["g-k-2"] != nil,
-            "Combined merged-master cache cap (max 2) failed or evicted selected g-k-2 (focus=\(memState.focusStackResults.keys), pano=\(memState.panoramaResults.keys))"
+            "Expected raised merged-master cache cap (max 16) to retain all 3 masters without eviction (focus=\(memState.focusStackResults.keys), pano=\(memState.panoramaResults.keys))"
         )
 
         for thumbIdx in 0..<140 {
@@ -3792,10 +3796,12 @@ enum KestrelUIExperienceChecks {
         try KestrelVerifyRunner.expect(
             memState.selectedGroupID == "g-k-2"
                 && memState.focusStackResults["g-k-2"] != nil
-                && memState.panoramaResults["g-k-3"] == nil
-                && memState.focusStackResults["g-k-1"] == nil
+                && memState.focusStackResults["g-k-1"] != nil
+                && memState.panoramaResults["g-k-3"] != nil
+                && memState.focusStackResults["g-k-1"]?.isCompactedForPreview == true
+                && memState.panoramaResults["g-k-3"]?.isCompactedForPreview == true
                 && memState.thumbnails.count <= 96,
-            "handleMemoryWatchdogPressure(.elevated) failed to preserve selected g-k-2 master or trim non-selected masters/thumbnails (focus=\(memState.focusStackResults.keys), pano=\(memState.panoramaResults.keys), thumbs=\(memState.thumbnails.count))"
+            "handleMemoryWatchdogPressure(.elevated) must retain all saved masters (compacting non-selected in place) while trimming thumbnails (focus=\(memState.focusStackResults.keys), pano=\(memState.panoramaResults.keys), g1Compacted=\(String(describing: memState.focusStackResults["g-k-1"]?.isCompactedForPreview)), g3Compacted=\(String(describing: memState.panoramaResults["g-k-3"]?.isCompactedForPreview)), thumbs=\(memState.thumbnails.count))"
         )
 
         // 6. Verify persistent single-CIContext graphics slab invariant, directional +28-group Gallery scroll lookahead,
@@ -4011,7 +4017,153 @@ enum KestrelUIExperienceChecks {
             "Interactive zoom upgrade failed to preempt queue or load full-sensor frame (prioritized=\(zoomRenderer.prioritizedAssetIDs()), isFullSensor=\(String(describing: zoomState.activeFrame?.isFullSensor)))"
         )
 
-        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + persistent CIContext + 2-stage Gallery lookahead + sort toggle + interactive zoom preemption) verified"
+        // 9. Verify queued 4-group Focus Stack auto-save to "Kestrel Masters" & .critical memory-pressure retention (§12.17).
+        do {
+            final class TrackingMasterExportService: LibraryExportService, @unchecked Sendable {
+                private let lock = OSAllocatedUnfairLock(initialState: [(title: String, destination: ExportDestination)]())
+                func export(
+                    _ request: ExportRequest,
+                    onProgress: @Sendable (Double) -> Void
+                ) async throws -> ExportResult {
+                    onProgress(1.0)
+                    let ids = request.mergedMasters.map { item -> String in
+                        lock.withLock { $0.append((title: item.title, destination: request.destination)) }
+                        return "mock-master-\(item.title)"
+                    }
+                    let summary: String
+                    switch request.destination {
+                    case let .applePhotosAlbum(albumTitle):
+                        summary = albumTitle
+                    case let .localDirectory(url):
+                        summary = url.lastPathComponent
+                    }
+                    return ExportResult(
+                        exportedAssetCount: request.pickedAssets.count,
+                        exportedMasterCount: request.mergedMasters.count,
+                        syncedFavoriteCount: 0,
+                        destinationSummary: summary,
+                        createdMasterIdentifiers: ids
+                    )
+                }
+                func setApplePhotosFavorite(localIdentifier: String, isFavorite: Bool) async throws {
+                    _ = (localIdentifier, isFavorite)
+                }
+                func recordedExports() -> [(title: String, destination: ExportDestination)] {
+                    lock.withLock { $0 }
+                }
+            }
+
+            struct PreviewAwareFocusStacker: FocusStackService {
+                func mergeFocusStack(
+                    _ request: FocusStackRequest,
+                    onProgress: @Sendable (FocusStackStage, Double) -> Void
+                ) async throws -> FocusStackResult {
+                    onProgress(.fusing, 1.0)
+                    let full = MockKestrelServices.makePlaceholderImage(width: 640, height: 480, gray: 165)
+                    let preview = MockKestrelServices.makePlaceholderImage(width: 160, height: 120, gray: 165)
+                    return FocusStackResult(
+                        groupID: request.groupID,
+                        fusedImage: full,
+                        coverageMapImage: nil,
+                        referencePreviewImage: nil,
+                        fusedSliceCount: max(1, request.assets.count - request.excludedAssetIDs.count),
+                        elapsedSeconds: 0.05,
+                        displayPreviewImage: preview
+                    )
+                }
+            }
+
+            let trackingExporter = TrackingMasterExportService()
+            var stackServices = MockKestrelServices.make()
+            stackServices.exporter = trackingExporter
+            stackServices.focusStacker = PreviewAwareFocusStacker()
+            let stackState = KestrelAppState(services: stackServices)
+            defer { stackState.cancelAllBackgroundTasks() }
+
+            let fgAnchor = PhotoAsset(
+                id: "fg0-a",
+                filename: "FG0.CR3",
+                origin: .photoLibrary(localIdentifier: "ph-fg0-a"),
+                metadata: EXIFMetadata(isRAW: true)
+            )
+            let fgGroupIDs = ["FG1", "FG2", "FG3", "FG4"]
+            var fgAssets: [PhotoAsset] = [fgAnchor]
+            var fgGroups: [PhotoGroup] = [PhotoGroup(id: "FG0", kind: .single, assetIDs: [fgAnchor.id])]
+            for gid in fgGroupIDs {
+                let s1 = PhotoAsset(
+                    id: "\(gid)-s1",
+                    filename: "\(gid)_1.CR3",
+                    origin: .photoLibrary(localIdentifier: "ph-\(gid)-s1"),
+                    metadata: EXIFMetadata(isRAW: true)
+                )
+                let s2 = PhotoAsset(
+                    id: "\(gid)-s2",
+                    filename: "\(gid)_2.CR3",
+                    origin: .photoLibrary(localIdentifier: "ph-\(gid)-s2"),
+                    metadata: EXIFMetadata(isRAW: true)
+                )
+                fgAssets.append(contentsOf: [s1, s2])
+                fgGroups.append(PhotoGroup(id: gid, kind: .focusBracket, assetIDs: [s1.id, s2.id]))
+            }
+            stackState.assets = fgAssets
+            stackState.groups = fgGroups
+            stackState.workspaceMode = .loupe
+            stackState.selectGroup(fgGroups[0]) // Stay selected on FG0 while queuing FG1..FG4.
+
+            let wf = ContextualWorkflowController.shared(for: stackState)
+            try KestrelVerifyRunner.expect(
+                wf.autoSaveMergedMasters,
+                "Expected ContextualWorkflowController.autoSaveMergedMasters to default to true"
+            )
+            for gid in fgGroupIDs {
+                if let grp = stackState.group(forID: gid) {
+                    wf.startFocusStackMerge(group: grp, state: stackState)
+                }
+            }
+
+            let queueDeadline = CFAbsoluteTimeGetCurrent() + 3.0
+            while CFAbsoluteTimeGetCurrent() < queueDeadline {
+                if !wf.hasActiveOrQueuedJobs
+                    && fgGroupIDs.allSatisfy({ wf.savedMasterGroupIDs.contains($0) }) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            let exports = trackingExporter.recordedExports()
+            try KestrelVerifyRunner.expect(
+                !wf.hasActiveOrQueuedJobs
+                    && fgGroupIDs.allSatisfy({ wf.savedMasterGroupIDs.contains($0) })
+                    && fgGroupIDs.allSatisfy({ stackState.focusStackResults[$0] != nil })
+                    && exports.count == 4
+                    && exports.allSatisfy({ $0.destination == .applePhotosAlbum(albumTitle: "Kestrel Masters") }),
+                "Queued 4-group Focus Stack auto-save failed (activeOrQueued=\(wf.hasActiveOrQueuedJobs), saved=\(wf.savedMasterGroupIDs), results=\(stackState.focusStackResults.keys), exports=\(exports))"
+            )
+
+            // Select FG1 and trigger .critical memory pressure: all 4 saved masters must stay retained,
+            // with non-selected saved masters compacted in place while preserving logical dimensions.
+            if let fg1 = stackState.group(forID: "FG1") {
+                stackState.selectGroup(fg1)
+            }
+            await stackState.handleMemoryWatchdogPressure(.critical, footprintBytes: 2_400 * 1_048_576)
+            for gid in fgGroupIDs {
+                try KestrelVerifyRunner.expect(
+                    stackState.focusStackResults[gid] != nil,
+                    "Expected .critical memory pressure to retain saved Focus Stack result for \(gid)"
+                )
+            }
+            for nonSelectedGID in ["FG2", "FG3", "FG4"] {
+                let res = stackState.focusStackResults[nonSelectedGID]
+                try KestrelVerifyRunner.expect(
+                    res?.isCompactedForPreview == true
+                        && res?.pixelWidth == 640
+                        && res?.pixelHeight == 480,
+                    "Expected non-selected saved Focus Stack \(nonSelectedGID) to be compacted with logical 640x480 preserved after .critical memory pressure (compacted=\(String(describing: res?.isCompactedForPreview)), size=\(String(describing: res?.pixelWidth))x\(String(describing: res?.pixelHeight)))"
+                )
+            }
+        }
+
+        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + persistent CIContext + 2-stage Gallery lookahead + sort toggle + interactive zoom preemption + 4-group auto-save & preview-compacted retention) verified"
     }
 
     /// RGB & luminance summary computed over a centered image patch.

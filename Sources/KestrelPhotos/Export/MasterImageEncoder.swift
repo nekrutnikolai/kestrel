@@ -28,11 +28,24 @@ public struct EncodedMasterResult: Sendable {
 
 /// Encodes merged Focus Stack and Panorama masters with inherited EXIF/TIFF/GPS and IPTC metadata.
 ///
-/// Uses Apple `ImageIO` (`CGImageDestination`) in Display P3 color space and supports:
-/// - `.heif10Bit`: `UTType.heic` with Display P3 color space and clean 8-bit HEIC / JPEG fallback.
+/// Uses Apple `ImageIO` (`CGImageDestination`) in Display P3 color space to preserve visual fidelity
+/// consistent with Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines), and supports:
+/// - `.heif10Bit`: `UTType.heic` with Display P3 color space and clean 8-bit HEIC / JPEG / LZW TIFF
+///   fallback for images within `maxHEICDimension` (`16,384 px`), or direct lossless 16-bit Display P3
+///   LZW TIFF encoding for ultra-wide panoramas exceeding `maxHEICDimension`.
 /// - `.tiff16Bit`: `UTType.tiff` with lossless LZW compression.
-/// - `.jpegFull`: `UTType.jpeg` at `0.96` compression quality.
+/// - `.jpegFull`: `UTType.jpeg` at `0.96` compression quality within `maxJPEGDimension` (`65,535 px`).
 public enum MasterImageEncoder {
+    /// Maximum pixel dimension supported by Apple Silicon hardware HEVC/HEIF (`AppleAVE2`) containers.
+    ///
+    /// Images whose longest edge exceeds this ceiling bypass HEIC encoding and route directly to
+    /// lossless 16-bit Display P3 LZW TIFF so Apple Photos ingest never receives a corrupt container.
+    public static let maxHEICDimension: Int = 16_384
+
+    /// Maximum pixel dimension supported by JPEG SOF0 `UInt16` frame headers.
+    public static let maxJPEGDimension: Int = 65_535
+
     private static let tiffCompressionLZW = 5
     private static let heicCompressionQuality: Double = 0.94
     private static let jpegCompressionQuality: Double = 0.96
@@ -55,10 +68,14 @@ public enum MasterImageEncoder {
     /// Encodes a `MergedMasterExportItem` to disk with full EXIF/TIFF/GPS inheritance and IPTC metadata.
     ///
     /// Note:
-    ///   If the primary HEIC destination rejects the input buffer (for example, when a 10-bit destination
-    ///   receives an 8-bit image on certain hardware/OS configurations), this encoder retries with an
-    ///   8-bit Display P3 HEIC and finally a full-quality JPEG, adjusting the returned file URL extension
-    ///   so the container and filename always match.
+    ///   - For `.heif10Bit` masters whose longest edge is within `maxHEICDimension` (`16,384 px`), the
+    ///     encoder attempts 10-bit Display P3 HEIC, then falls back through 8-bit Display P3 HEIC,
+    ///     full-quality JPEG, and lossless LZW TIFF if any destination fails or produces an invalid
+    ///     container.
+    ///   - For `.heif10Bit` ultra-wide masters exceeding `maxHEICDimension`, the encoder bypasses HEIC
+    ///     and lossy 8-bit JPEG downconversion and writes lossless 16-bit Display P3 LZW TIFF directly
+    ///     (falling back to full-quality JPEG if TIFF fails and dimensions fit within `maxJPEGDimension`).
+    ///   - The returned file URL extension always matches the actual finalized container `UTType`.
     ///
     /// Args:
     ///   item: Merged master payload containing the `CGImage`, title, keywords, caption, and optional reference asset.
@@ -76,11 +93,11 @@ public enum MasterImageEncoder {
         destinationURL: URL
     ) throws -> EncodedMasterResult {
         let baseMetadata = buildImageProperties(for: item)
-        let exceeds16BitDimensionLimit = max(item.cgImage.width, item.cgImage.height) > 65_535
+        let maxDimension = max(item.cgImage.width, item.cgImage.height)
 
         switch format {
         case .heif10Bit:
-            if !exceeds16BitDimensionLimit {
+            if maxDimension <= maxHEICDimension {
                 let heicURL = replacingExtension(of: destinationURL, with: "heic")
                 // Primary attempt: Display P3 preserving or promoting bit depth for 10-bit HEIC.
                 let wrotePrimary: Bool = autoreleasepool {
@@ -139,26 +156,54 @@ public enum MasterImageEncoder {
                 if wroteJPEG {
                     return EncodedMasterResult(url: jpegURL, utType: .jpeg, didFallbackFormat: true)
                 }
-            }
 
-            // Fallback 3: Lossless 16-bit LZW TIFF (handles ultra-wide >65,535 px full-sensor panoramas).
-            let tiffFallbackURL = replacingExtension(of: destinationURL, with: "tiff")
-            let wroteTIFF: Bool = autoreleasepool {
-                let tiffFallbackProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
-                    kCGImagePropertyPixelWidth: item.cgImage.width,
-                    kCGImagePropertyPixelHeight: item.cgImage.height
-                ]))
-                return writeImage(item.cgImage, to: tiffFallbackURL, utType: .tiff, properties: tiffFallbackProps)
-            }
-            if wroteTIFF {
-                return EncodedMasterResult(url: tiffFallbackURL, utType: .tiff, didFallbackFormat: true)
-            }
+                // Fallback 3: Lossless 16-bit LZW TIFF.
+                let tiffFallbackURL = replacingExtension(of: destinationURL, with: "tiff")
+                if writeLosslessTIFF(item.cgImage, to: tiffFallbackURL, baseMetadata: baseMetadata, promoteDisplayP3: true) {
+                    return EncodedMasterResult(url: tiffFallbackURL, utType: .tiff, didFallbackFormat: true)
+                }
 
-            throw LibraryExportError.encodingFailed(
-                title: item.title,
-                format: format,
-                reason: "HEIC (10-bit and 8-bit), JPEG, and TIFF ImageIO destinations all failed to finalize."
-            )
+                throw LibraryExportError.encodingFailed(
+                    title: item.title,
+                    format: format,
+                    reason: "HEIC (10-bit and 8-bit), JPEG, and TIFF ImageIO destinations all failed to finalize."
+                )
+            } else {
+                // Ultra-wide master (> 16,384 px): bypass hardware-capped HEIC and lossy 8-bit JPEG
+                // downconversion and write lossless 16-bit Display P3 LZW TIFF directly.
+                let tiffURL = replacingExtension(of: destinationURL, with: "tiff")
+                if writeLosslessTIFF(item.cgImage, to: tiffURL, baseMetadata: baseMetadata, promoteDisplayP3: true) {
+                    return EncodedMasterResult(url: tiffURL, utType: .tiff, didFallbackFormat: true)
+                }
+
+                // Secondary fallback: full-quality JPEG when within JPEG SOF0 65,535 px bounds.
+                if maxDimension <= maxJPEGDimension {
+                    let jpegURL = replacingExtension(of: destinationURL, with: "jpg")
+                    let wroteJPEG: Bool = autoreleasepool {
+                        let jpegImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 8, allowAlpha: false)
+                            ?? item.cgImage
+                        return writeImage(
+                            jpegImage,
+                            to: jpegURL,
+                            utType: .jpeg,
+                            properties: merging(baseMetadata, extra: [
+                                kCGImageDestinationLossyCompressionQuality: jpegCompressionQuality,
+                                kCGImagePropertyPixelWidth: jpegImage.width,
+                                kCGImagePropertyPixelHeight: jpegImage.height
+                            ])
+                        )
+                    }
+                    if wroteJPEG {
+                        return EncodedMasterResult(url: jpegURL, utType: .jpeg, didFallbackFormat: true)
+                    }
+                }
+
+                throw LibraryExportError.encodingFailed(
+                    title: item.title,
+                    format: format,
+                    reason: "Ultra-wide lossless LZW TIFF and fallback JPEG ImageIO destinations failed to finalize."
+                )
+            }
 
         case .tiff16Bit:
             let tiffURL = replacingExtension(of: destinationURL, with: "tiff")
@@ -196,7 +241,7 @@ public enum MasterImageEncoder {
             )
 
         case .jpegFull:
-            if !exceeds16BitDimensionLimit {
+            if maxDimension <= maxJPEGDimension {
                 let jpegURL = replacingExtension(of: destinationURL, with: "jpg")
                 let wroteJPEG: Bool = autoreleasepool {
                     let jpegImage = prepareDisplayP3Image(from: item.cgImage, targetBitsPerComponent: 8, allowAlpha: false)
@@ -219,14 +264,7 @@ public enum MasterImageEncoder {
 
             // Fallback: Lossless 16-bit LZW TIFF for ultra-wide panoramas exceeding JPEG's 65,535 px bound.
             let tiffFallbackURL = replacingExtension(of: destinationURL, with: "tiff")
-            let wroteTIFF: Bool = autoreleasepool {
-                let tiffFallbackProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
-                    kCGImagePropertyPixelWidth: item.cgImage.width,
-                    kCGImagePropertyPixelHeight: item.cgImage.height
-                ]))
-                return writeImage(item.cgImage, to: tiffFallbackURL, utType: .tiff, properties: tiffFallbackProps)
-            }
-            if wroteTIFF {
+            if writeLosslessTIFF(item.cgImage, to: tiffFallbackURL, baseMetadata: baseMetadata, promoteDisplayP3: true) {
                 return EncodedMasterResult(url: tiffFallbackURL, utType: .tiff, didFallbackFormat: true)
             }
 
@@ -347,6 +385,41 @@ public enum MasterImageEncoder {
         return parts.joined(separator: " — ")
     }
 
+    private static func writeLosslessTIFF(
+        _ cgImage: CGImage,
+        to url: URL,
+        baseMetadata: [CFString: Any],
+        promoteDisplayP3: Bool
+    ) -> Bool {
+        var converted = false
+        if promoteDisplayP3 {
+            let wrotePromoted: Bool = autoreleasepool {
+                let tiffImage = prepareDisplayP3Image(from: cgImage, targetBitsPerComponent: 16, allowAlpha: true)
+                    ?? cgImage
+                converted = tiffImage !== cgImage
+                let tiffProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
+                    kCGImagePropertyPixelWidth: tiffImage.width,
+                    kCGImagePropertyPixelHeight: tiffImage.height
+                ]))
+                return writeImage(tiffImage, to: url, utType: .tiff, properties: tiffProps)
+            }
+            if wrotePromoted {
+                return true
+            }
+            if !converted {
+                return false
+            }
+        }
+
+        return autoreleasepool {
+            let origProps = addingTIFFCompression(tiffCompressionLZW, to: merging(baseMetadata, extra: [
+                kCGImagePropertyPixelWidth: cgImage.width,
+                kCGImagePropertyPixelHeight: cgImage.height
+            ]))
+            return writeImage(cgImage, to: url, utType: .tiff, properties: origProps)
+        }
+    }
+
     private static func writeImage(
         _ cgImage: CGImage,
         to url: URL,
@@ -362,11 +435,26 @@ public enum MasterImageEncoder {
             return false
         }
         CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
-        let ok = CGImageDestinationFinalize(destination)
-        if !ok {
+        guard CGImageDestinationFinalize(destination) else {
             try? FileManager.default.removeItem(at: url)
+            return false
         }
-        return ok
+
+        // Verify the finalized container actually contains a decodable image with non-zero dimensions.
+        // Hardware HEIC encoders above hardware dimension limits can return true from finalize while
+        // producing a corrupt 0 x 0 container.
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
+              CGImageSourceGetCount(imageSource) > 0,
+              let writtenProperties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as NSDictionary?,
+              let pixelWidth = (writtenProperties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
+              let pixelHeight = (writtenProperties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue,
+              pixelWidth > 0,
+              pixelHeight > 0 else {
+            try? FileManager.default.removeItem(at: url)
+            return false
+        }
+        return true
     }
 
     private static func prepareDisplayP3Image(

@@ -546,10 +546,35 @@ private struct UnifiedActivityToolbarView: View {
                             .foregroundStyle(.secondary)
 
                         ForEach(finishedJobs, id: \.id) { job in
-                            finishedJobRow(job)
+                            finishedJobRow(job, workflow: workflow)
                         }
                     }
                 }
+            }
+
+            if let mastersAlbum = state.photosAlbums.first(where: { $0.title == "Kestrel Masters" }) {
+                Divider()
+
+                Button {
+                    state.showWildlifeProgressPopover = false
+                    state.showBackgroundMergesPopover = false
+                    state.clearAllFilters()
+                    state.openPhotosAlbum(mastersAlbum)
+                    state.workspaceMode = .gallery
+                } label: {
+                    HStack(spacing: 8) {
+                        Label("Open \"Kestrel Masters\" Album", systemImage: "photo.stack")
+                            .font(.caption.weight(.semibold))
+                        Spacer()
+                        Text("\(mastersAlbum.estimatedCount)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Browse all automatically saved Focus Stack and Panorama masters in Apple Photos")
             }
         }
         .padding(14)
@@ -673,31 +698,46 @@ private struct UnifiedActivityToolbarView: View {
         }
     }
 
-    private func finishedJobRow(_ job: BackgroundMergeJob) -> some View {
+    private func finishedJobRow(
+        _ job: BackgroundMergeJob,
+        workflow: ContextualWorkflowController
+    ) -> some View {
         let isFailed: Bool = {
             if case .failed = job.state { return true }
             return false
         }()
+        let isSaved = workflow.savedMasterGroupIDs.contains(job.groupID)
 
         return HStack(spacing: 8) {
-            Image(systemName: isFailed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                .font(.caption)
-                .foregroundStyle(isFailed ? Color.orange : Color.green)
-                .frame(width: 14)
+            Button {
+                state.jumpToMergedGroup(
+                    groupID: job.groupID,
+                    primaryAssetID: job.primaryAssetID
+                )
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isFailed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(isFailed ? Color.orange : Color.green)
+                        .frame(width: 14)
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(job.title)
-                    .font(.caption.weight(.medium))
-                    .lineLimit(1)
-                Text(job.stageSummary)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(job.title)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(isSaved && !isFailed ? "\(job.stageSummary) · Saved" : job.stageSummary)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            Spacer(minLength: 4)
-
-            Button("View Result") {
+            Button("View") {
                 state.jumpToMergedGroup(
                     groupID: job.groupID,
                     primaryAssetID: job.primaryAssetID
@@ -705,6 +745,7 @@ private struct UnifiedActivityToolbarView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.mini)
+            .help("Jump directly to this merged result in Loupe")
         }
     }
 }

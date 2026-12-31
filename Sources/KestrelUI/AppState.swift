@@ -238,6 +238,12 @@ public final class KestrelAppState {
             syncAndBoundCombinedMergedMasterCaches()
         }
     }
+    /// Group IDs whose newly merged Focus Stack or Panorama master is still awaiting completion
+    /// of its automatic `"Kestrel Masters"` save and must never be compacted or evicted prematurely.
+    public var unsavedMergedGroupIDs: Set<String> = []
+    /// Returned Apple Photos identifier (or saved file identifier) for each group's persisted
+    /// `"Kestrel Masters"` output, keyed by `PhotoGroup.id`.
+    public var savedMasterIdentifierByGroupID: [String: String] = [:]
     public var speciesPredictions: [String: SpeciesPrediction] = [:] {
         didSet {
             guard !isBatchMutatingSpeciesPredictions else { return }
@@ -496,7 +502,7 @@ public final class KestrelAppState {
     @ObservationIgnored private var speciesPredictionLRUOrder: [String] = []
     private var memoryWatchdog: UnifiedMemoryWatchdog?
 
-    private let maxCachedMergedMasters = 2
+    private let maxCachedMergedMasters = 16
     private let maxCachedSpeciesPredictions = 1_024
 
     private(set) var sourceGeneration: UInt64 = 0
@@ -641,7 +647,13 @@ public final class KestrelAppState {
 
         while (focusStackResults.count + panoramaResults.count) > maxCachedMergedMasters,
               !mergedMasterLRUOrder.isEmpty {
-            let evictIdx = mergedMasterLRUOrder.firstIndex(where: { $0.groupID != selectedGroupID }) ?? 0
+            guard let evictIdx = mergedMasterLRUOrder.firstIndex(where: {
+                $0.groupID != selectedGroupID && !unsavedMergedGroupIDs.contains($0.groupID)
+            }) ?? mergedMasterLRUOrder.firstIndex(where: {
+                $0.groupID != selectedGroupID
+            }) else {
+                break
+            }
             let victim = mergedMasterLRUOrder.remove(at: evictIdx)
             switch victim.kind {
             case .focusStack:
@@ -652,8 +664,81 @@ public final class KestrelAppState {
         }
     }
 
-    /// Stores a merged `FocusStackResult` under `groupID`, enforcing a combined `2`-master cap across
-    /// `focusStackResults` and `panoramaResults` while protecting `selectedGroupID`.
+    /// Marks `groupID` as holding an unsaved merged master whose `"Kestrel Masters"` export is
+    /// still in flight so memory pressure and LRU eviction never discard its full-resolution buffer.
+    ///
+    /// Args:
+    ///   groupID: Owning `PhotoGroup.id` whose merged master is awaiting persistence.
+    ///
+    /// Note:
+    ///   Aligned with Apple's Human Interface Guidelines
+    ///   (https://developer.apple.com/design/human-interface-guidelines) so generated user work is
+    ///   never lost before saving completes.
+    public func markMergedMasterUnsaved(for groupID: String) {
+        unsavedMergedGroupIDs.insert(groupID)
+    }
+
+    /// Clears the unsaved protection flag for `groupID` after its `"Kestrel Masters"` save succeeds
+    /// and immediately compacts the retained result down to its lightweight Display P3 preview if
+    /// `groupID` is not currently open in Loupe.
+    ///
+    /// Args:
+    ///   groupID: Owning `PhotoGroup.id` whose merged master finished saving.
+    ///
+    /// Note:
+    ///   Aligned with Apple's Human Interface Guidelines
+    ///   (https://developer.apple.com/design/human-interface-guidelines) to keep background queued
+    ///   results immediately viewable without holding multi-gigabyte 16-bit buffers in Unified Memory.
+    public func markMergedMasterSavedAndCompactIfBackground(for groupID: String) {
+        unsavedMergedGroupIDs.remove(groupID)
+        guard groupID != selectedGroupID else { return }
+        let wasPruning = isPruningBoundedResultCache
+        isPruningBoundedResultCache = true
+        defer { isPruningBoundedResultCache = wasPruning }
+        if let focus = focusStackResults[groupID], !focus.isCompactedForPreview {
+            focusStackResults[groupID] = focus.compactedForPreviewRetention()
+        }
+        if let pano = panoramaResults[groupID], !pano.isCompactedForPreview {
+            panoramaResults[groupID] = pano.compactedForPreviewRetention()
+        }
+    }
+
+    /// Compacts every saved merged Focus Stack and Panorama master in place to its lightweight
+    /// `displayPreviewImage`, preserving all entries for instant viewing while never touching
+    /// unsaved in-flight auto-saves.
+    ///
+    /// Args:
+    ///   includingSelected: When `true` (e.g., `.critical` memory pressure), also compacts the
+    ///     currently selected group's saved master instead of deleting it.
+    ///
+    /// Note:
+    ///   Aligned with Apple's Human Interface Guidelines
+    ///   (https://developer.apple.com/design/human-interface-guidelines) for graceful macOS memory
+    ///   management that preserves user-generated computational results.
+    public func compactSavedMergedMasters(includingSelected: Bool = false) {
+        let candidateGroupIDs = Set(focusStackResults.keys).union(panoramaResults.keys)
+        guard !candidateGroupIDs.isEmpty else { return }
+        let wasPruning = isPruningBoundedResultCache
+        isPruningBoundedResultCache = true
+        defer { isPruningBoundedResultCache = wasPruning }
+        for groupID in candidateGroupIDs {
+            if unsavedMergedGroupIDs.contains(groupID) {
+                continue
+            }
+            if !includingSelected && groupID == selectedGroupID {
+                continue
+            }
+            if let focus = focusStackResults[groupID], !focus.isCompactedForPreview {
+                focusStackResults[groupID] = focus.compactedForPreviewRetention()
+            }
+            if let pano = panoramaResults[groupID], !pano.isCompactedForPreview {
+                panoramaResults[groupID] = pano.compactedForPreviewRetention()
+            }
+        }
+    }
+
+    /// Stores a merged `FocusStackResult` under `groupID`, enforcing a combined `16`-master cap across
+    /// `focusStackResults` and `panoramaResults` while protecting `selectedGroupID` and unsaved auto-saves.
     func storeFocusStackResult(_ result: FocusStackResult, for groupID: String) {
         isPruningBoundedResultCache = true
         defer { isPruningBoundedResultCache = false }
@@ -666,8 +751,8 @@ public final class KestrelAppState {
         syncAndBoundCombinedMergedMasterCaches()
     }
 
-    /// Stores a stitched `PanoramaResult` under `groupID`, enforcing a combined `2`-master cap across
-    /// `focusStackResults` and `panoramaResults` while protecting `selectedGroupID`.
+    /// Stores a stitched `PanoramaResult` under `groupID`, enforcing a combined `16`-master cap across
+    /// `focusStackResults` and `panoramaResults` while protecting `selectedGroupID` and unsaved auto-saves.
     func storePanoramaResult(_ result: PanoramaResult, for groupID: String) {
         isPruningBoundedResultCache = true
         defer { isPruningBoundedResultCache = false }
@@ -1049,22 +1134,11 @@ public final class KestrelAppState {
             }
         }
 
-        // Evict any cached Focus Stack or Panorama masters whose groupID != selectedGroupID.
+        // Compact saved Focus Stack & Panorama masters in place down to their lightweight Display P3
+        // previews instead of deleting them, while never touching unsaved in-flight auto-saves so
+        // every queued result stays immediately viewable when returning to its group in Loupe.
         if !focusStackResults.isEmpty || !panoramaResults.isEmpty {
-            isPruningBoundedResultCache = true
-            for key in Array(focusStackResults.keys) where key != selectedGroupID {
-                focusStackResults.removeValue(forKey: key)
-            }
-            for key in Array(panoramaResults.keys) where key != selectedGroupID {
-                panoramaResults.removeValue(forKey: key)
-            }
-            mergedMasterLRUOrder.removeAll { entry in
-                switch entry.kind {
-                case .focusStack: return focusStackResults[entry.groupID] == nil
-                case .panorama: return panoramaResults[entry.groupID] == nil
-                }
-            }
-            isPruningBoundedResultCache = false
+            compactSavedMergedMasters(includingSelected: level >= .critical)
         }
 
         if level >= .critical {
@@ -2091,6 +2165,7 @@ public final class KestrelAppState {
     ///   primaryAssetID: Fallback member `PhotoAsset.id` used to locate the group if re-partitioned.
     public func jumpToMergedGroup(groupID: String, primaryAssetID: String?) {
         dismissCompletedMergeBanner()
+        showWildlifeProgressPopover = false
         showBackgroundMergesPopover = false
 
         var resolvedGroup = group(forID: groupID)
@@ -2104,6 +2179,13 @@ public final class KestrelAppState {
                 if let pano = panoramaResults[groupID], panoramaResults[ownerID] == nil {
                     storePanoramaResult(pano, for: ownerID)
                 }
+                if unsavedMergedGroupIDs.contains(groupID) {
+                    unsavedMergedGroupIDs.insert(ownerID)
+                }
+                if let savedID = savedMasterIdentifierByGroupID[groupID],
+                   savedMasterIdentifierByGroupID[ownerID] == nil {
+                    savedMasterIdentifierByGroupID[ownerID] = savedID
+                }
             }
         }
 
@@ -2111,8 +2193,17 @@ public final class KestrelAppState {
         if !filteredGroups.contains(where: { $0.id == targetGroup.id }) {
             clearAllFilters()
         }
-        ContextualWorkflowController.shared(for: self).hiddenMergedGroupIDs.remove(targetGroup.id)
+        let workflow = ContextualWorkflowController.shared(for: self)
+        workflow.hiddenMergedGroupIDs.remove(groupID)
+        workflow.hiddenMergedGroupIDs.remove(targetGroup.id)
+        if focusStackResults[targetGroup.id] != nil {
+            workflow.focusPreviewMode = .result
+        }
+        if panoramaResults[targetGroup.id] != nil {
+            workflow.panoramaPreviewMode = .result
+        }
         isCompareModeActive = false
+        resetViewportTransform()
         selectGroup(targetGroup)
         workspaceMode = .loupe
     }
@@ -2152,6 +2243,26 @@ public final class KestrelAppState {
         } catch {
             Self.logger.error("Failed to fetch Photos albums: \(error.localizedDescription)")
             errorMessage = error.localizedDescription
+        }
+    }
+
+    /// Quietly refreshes `photosAlbums` in the background without changing the active source,
+    /// assets, groups, selection, or presenting non-fatal error alerts.
+    ///
+    /// Note:
+    ///   Aligned with Apple's Human Interface Guidelines
+    ///   (https://developer.apple.com/design/human-interface-guidelines) so automatic `"Kestrel Masters"`
+    ///   saves appear immediately in the Sidebar without interrupting browsing.
+    public func refreshAlbumsQuietly() async {
+        guard photosAccess.canRead else { return }
+        do {
+            let refreshed = try await services.photoSource.fetchAlbums()
+            guard !Task.isCancelled else { return }
+            photosAlbums = refreshed
+        } catch is CancellationError {
+            return
+        } catch {
+            Self.logger.debug("Quiet Photos album refresh failed: \(error.localizedDescription)")
         }
     }
 
@@ -3046,6 +3157,8 @@ public final class KestrelAppState {
         for grp in groups where grp.assetIDs.contains(where: { deletedSet.contains($0) }) {
             focusStackResults.removeValue(forKey: grp.id)
             panoramaResults.removeValue(forKey: grp.id)
+            unsavedMergedGroupIDs.remove(grp.id)
+            savedMasterIdentifierByGroupID.removeValue(forKey: grp.id)
             if var excluded = excludedFocusSliceIDs[grp.id] {
                 excluded.subtract(deletedSet)
                 excludedFocusSliceIDs[grp.id] = excluded.isEmpty ? nil : excluded
@@ -3979,6 +4092,8 @@ public final class KestrelAppState {
         isSystemGroupUpdate = false
         focusStackResults.removeValue(forKey: groupID)
         panoramaResults.removeValue(forKey: groupID)
+        unsavedMergedGroupIDs.remove(groupID)
+        savedMasterIdentifierByGroupID.removeValue(forKey: groupID)
 
         var batchWrites: [CatalogBatchWrite] = []
         batchWrites.reserveCapacity(targetGroup.assetIDs.count)
@@ -4110,6 +4225,8 @@ public final class KestrelAppState {
             didChangeAnyGroup = true
             focusStackResults.removeValue(forKey: gid)
             panoramaResults.removeValue(forKey: gid)
+            unsavedMergedGroupIDs.remove(gid)
+            savedMasterIdentifierByGroupID.removeValue(forKey: gid)
             for assetID in oldGroup.assetIDs where seenAssets.insert(assetID).inserted {
                 previousOverrides[assetID] = asset(forID: assetID)?.groupKindOverride
                 affectedAssetIDs.append(assetID)
@@ -6886,7 +7003,10 @@ public final class KestrelAppState {
         // Allow in-flight background Focus Stack / Panorama merges (e.g., 120-slice stacks) to continue
         // across Apple Photos sub-album switches; only `cancelAllBackgroundTasks()` aborts them on teardown.
         let workflow = ContextualWorkflowController.shared(for: self)
-        let hasInFlightMerges = workflow.isMergingFocusStack || workflow.isStitchingPanorama
+        let hasInFlightMerges = workflow.isMergingFocusStack
+            || workflow.isStitchingPanorama
+            || !workflow.savingMasterGroupIDs.isEmpty
+            || !unsavedMergedGroupIDs.isEmpty
         InspectorSpeciesController.shared(for: self).cancelActiveTasks()
         LoupeCompareController.shared(for: self).teardown()
         thumbnailTasks.values.forEach { $0.cancel() }
@@ -6913,6 +7033,8 @@ public final class KestrelAppState {
             mergedMasterLRUOrder.removeAll()
             focusStackResults.removeAll()
             panoramaResults.removeAll()
+            unsavedMergedGroupIDs.removeAll()
+            savedMasterIdentifierByGroupID.removeAll()
         }
         speciesPredictionLRUOrder.removeAll()
         excludedFocusSliceIDs.removeAll()
