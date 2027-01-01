@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLite3
 
 /// Persisted record representing an Apple Photos library asset staged for single-batch deletion.
@@ -103,7 +104,7 @@ public struct PersistedAssetState: Equatable, Sendable {
 /// Single-row upsert payload used by `SidecarCatalog.saveStatesBatch(_:)` for atomic single-transaction batch writes.
 public struct CatalogBatchWrite: Sendable {
     public let assetID: String
-    public let pickState: PickState
+    public let pickStateUpdate: CatalogFieldUpdate<PickState>
     public let sharpnessUpdate: CatalogFieldUpdate<Double>
     public let speciesUpdate: CatalogFieldUpdate<String>
     public let favoriteUpdate: CatalogFieldUpdate<Bool>
@@ -115,9 +116,11 @@ public struct CatalogBatchWrite: Sendable {
     public let groupKindOverrideUpdate: CatalogFieldUpdate<GroupKind>
 
     /// Creates an explicit batch-upsert item for `SidecarCatalog.saveStatesBatch(_:)`.
+    ///
+    /// Legacy `pick_state` rows in SQLite stay untouched whenever `pickStateUpdate` is `.unchanged`.
     public init(
         assetID: String,
-        pickState: PickState,
+        pickStateUpdate: CatalogFieldUpdate<PickState> = .unchanged,
         sharpnessUpdate: CatalogFieldUpdate<Double> = .unchanged,
         speciesUpdate: CatalogFieldUpdate<String> = .unchanged,
         favoriteUpdate: CatalogFieldUpdate<Bool> = .unchanged,
@@ -129,7 +132,7 @@ public struct CatalogBatchWrite: Sendable {
         groupKindOverrideUpdate: CatalogFieldUpdate<GroupKind> = .unchanged
     ) {
         self.assetID = assetID
-        self.pickState = pickState
+        self.pickStateUpdate = pickStateUpdate
         self.sharpnessUpdate = sharpnessUpdate
         self.speciesUpdate = speciesUpdate
         self.favoriteUpdate = favoriteUpdate
@@ -163,6 +166,7 @@ public actor SidecarCatalog {
         }
     }
 
+    private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "SidecarCatalog")
     private nonisolated(unsafe) var db: OpaquePointer?
     public let databaseURL: URL
 
@@ -375,7 +379,7 @@ public actor SidecarCatalog {
         try saveStatesBatch([
             CatalogBatchWrite(
                 assetID: assetID,
-                pickState: pickState,
+                pickStateUpdate: .set(pickState),
                 sharpnessUpdate: sharpnessUpdate,
                 speciesUpdate: speciesUpdate,
                 favoriteUpdate: favoriteUpdate,
@@ -407,9 +411,9 @@ public actor SidecarCatalog {
         INSERT INTO asset_state (
             asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override, updated_at
         )
-        VALUES (?1, ?2, ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?18, ?20, ?5)
+        VALUES (?1, COALESCE(?2, 'undecided'), ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?18, ?20, ?5)
         ON CONFLICT(asset_id) DO UPDATE SET
-            pick_state = excluded.pick_state,
+            pick_state = CASE WHEN ?22 != 0 THEN COALESCE(?2, 'undecided') ELSE asset_state.pick_state END,
             sharpness_score = CASE WHEN ?6 != 0 THEN excluded.sharpness_score ELSE asset_state.sharpness_score END,
             species_label = CASE WHEN ?7 != 0 THEN excluded.species_label ELSE asset_state.species_label END,
             is_favorite = CASE WHEN ?9 != 0 THEN excluded.is_favorite ELSE asset_state.is_favorite END,
@@ -430,6 +434,7 @@ public actor SidecarCatalog {
 
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let now = Date().timeIntervalSince1970
+        let jsonEncoder = JSONEncoder()
 
         do {
             for item in writes {
@@ -437,7 +442,15 @@ public actor SidecarCatalog {
                 sqlite3_clear_bindings(stmt)
 
                 sqlite3_bind_text(stmt, 1, item.assetID, -1, transient)
-                sqlite3_bind_text(stmt, 2, item.pickState.rawValue, -1, transient)
+                switch item.pickStateUpdate {
+                case .unchanged:
+                    sqlite3_bind_null(stmt, 2)
+                    sqlite3_bind_int(stmt, 22, 0)
+                case let .set(pick):
+                    let raw = (pick ?? .undecided).rawValue
+                    sqlite3_bind_text(stmt, 2, raw, -1, transient)
+                    sqlite3_bind_int(stmt, 22, 1)
+                }
                 sqlite3_bind_double(stmt, 5, now)
 
                 switch item.sharpnessUpdate {
@@ -513,7 +526,7 @@ public actor SidecarCatalog {
                     sqlite3_bind_null(stmt, 18)
                     sqlite3_bind_int(stmt, 19, 0)
                 case let .set(optical):
-                    if let optical, let encoded = Self.encodeOpticalEXIF(optical) {
+                    if let optical, let encoded = Self.encodeOpticalEXIF(optical, encoder: jsonEncoder) {
                         sqlite3_bind_text(stmt, 18, encoded, -1, transient)
                     } else {
                         sqlite3_bind_null(stmt, 18)
@@ -556,29 +569,41 @@ public actor SidecarCatalog {
         guard let db else { throw CatalogError.openFailed("Database handle is closed") }
         guard !assetIDs.isEmpty else { return }
 
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let chunkSize = 400
         var start = 0
-        while start < assetIDs.count {
-            let end = min(start + chunkSize, assetIDs.count)
-            let slice = assetIDs[start..<end]
-            let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
-            let sql = "DELETE FROM asset_state WHERE asset_id IN (\(placeholders));"
+        do {
+            while start < assetIDs.count {
+                let end = min(start + chunkSize, assetIDs.count)
+                let slice = assetIDs[start..<end]
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+                let sql = "DELETE FROM asset_state WHERE asset_id IN (\(placeholders));"
 
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(stmt) }
+
+                for (offset, id) in slice.enumerated() {
+                    sqlite3_bind_text(stmt, Int32(offset + 1), id, -1, transient)
+                }
+                let rc = sqlite3_step(stmt)
+                guard rc == SQLITE_DONE else {
+                    throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                start = end
+            }
+            guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
                 throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
             }
-            defer { sqlite3_finalize(stmt) }
-
-            for (offset, id) in slice.enumerated() {
-                sqlite3_bind_text(stmt, Int32(offset + 1), id, -1, transient)
-            }
-            let rc = sqlite3_step(stmt)
-            guard rc == SQLITE_DONE else {
-                throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            start = end
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            throw error
         }
     }
 
@@ -667,6 +692,7 @@ public actor SidecarCatalog {
         into result: inout [String: PersistedAssetState],
         filterIDs: Set<String>?
     ) throws {
+        let jsonDecoder = JSONDecoder()
         while true {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
@@ -693,7 +719,7 @@ public actor SidecarCatalog {
                 let opticalColType = sqlite3_column_type(stmt, 9)
                 let opticalIndexed = opticalColType != SQLITE_NULL
                 let rawOptical: String? = opticalIndexed ? sqlite3_column_text(stmt, 9).map { String(cString: $0) } : nil
-                let opticalEXIF = decodeOpticalEXIF(rawOptical)
+                let opticalEXIF = decodeOpticalEXIF(rawOptical, decoder: jsonDecoder)
                 let rawGroupOverride: String? = sqlite3_column_type(stmt, 10) == SQLITE_NULL
                     ? nil
                     : sqlite3_column_text(stmt, 10).map { String(cString: $0) }
@@ -764,14 +790,14 @@ public actor SidecarCatalog {
         return NormalizedBoundingBox(x: x, y: y, width: w, height: h)
     }
 
-    private static func encodeOpticalEXIF(_ optical: PersistedOpticalEXIF) -> String? {
-        guard let data = try? JSONEncoder().encode(optical) else { return nil }
+    private static func encodeOpticalEXIF(_ optical: PersistedOpticalEXIF, encoder: JSONEncoder = JSONEncoder()) -> String? {
+        guard let data = try? encoder.encode(optical) else { return nil }
         return String(data: data, encoding: .utf8)
     }
 
-    private static func decodeOpticalEXIF(_ raw: String?) -> PersistedOpticalEXIF? {
+    private static func decodeOpticalEXIF(_ raw: String?, decoder: JSONDecoder = JSONDecoder()) -> PersistedOpticalEXIF? {
         guard let raw, !raw.isEmpty, let data = raw.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(PersistedOpticalEXIF.self, from: data)
+        return try? decoder.decode(PersistedOpticalEXIF.self, from: data)
     }
 
     // MARK: - User Classification Feedback Log (Misclassified Groups & Species)
@@ -810,7 +836,7 @@ public actor SidecarCatalog {
         } else {
             sqlite3_bind_null(stmt, 7)
         }
-        sqlite3_bind_int(stmt, 8, Int32(record.frameCount))
+        sqlite3_bind_int(stmt, 8, Int32(clamping: record.frameCount))
         if let note = record.note, !note.isEmpty {
             sqlite3_bind_text(stmt, 9, note, -1, transient)
         } else {
@@ -945,29 +971,38 @@ public actor SidecarCatalog {
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            Self.logger.error("Failed preparing loadStagedPhotoDeletions: \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
             return []
         }
         defer { sqlite3_finalize(stmt) }
 
         var records: [StagedPhotoDeletionRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let idPtr = sqlite3_column_text(stmt, 0),
-                  let localIDPtr = sqlite3_column_text(stmt, 1),
-                  let filenamePtr = sqlite3_column_text(stmt, 2) else {
-                continue
-            }
-            let assetID = String(cString: idPtr)
-            let localIdentifier = String(cString: localIDPtr)
-            let filename = String(cString: filenamePtr)
-            let stagedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
-            records.append(
-                StagedPhotoDeletionRecord(
-                    assetID: assetID,
-                    localIdentifier: localIdentifier,
-                    filename: filename,
-                    stagedAt: stagedAt
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                guard let idPtr = sqlite3_column_text(stmt, 0),
+                      let localIDPtr = sqlite3_column_text(stmt, 1),
+                      let filenamePtr = sqlite3_column_text(stmt, 2) else {
+                    continue
+                }
+                let assetID = String(cString: idPtr)
+                let localIdentifier = String(cString: localIDPtr)
+                let filename = String(cString: filenamePtr)
+                let stagedAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+                records.append(
+                    StagedPhotoDeletionRecord(
+                        assetID: assetID,
+                        localIdentifier: localIdentifier,
+                        filename: filename,
+                        stagedAt: stagedAt
+                    )
                 )
-            )
+            } else if rc == SQLITE_DONE {
+                break
+            } else {
+                Self.logger.error("Failed stepping loadStagedPhotoDeletions: \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
+                break
+            }
         }
         return records
     }
@@ -1032,28 +1067,40 @@ public actor SidecarCatalog {
         guard let db else { throw CatalogError.openFailed("Database handle is closed") }
         guard !assetIDs.isEmpty else { return }
 
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nil, nil, nil) == SQLITE_OK else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         let chunkSize = 400
         var start = 0
-        while start < assetIDs.count {
-            let end = min(start + chunkSize, assetIDs.count)
-            let slice = assetIDs[start..<end]
-            let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
-            let sql = "DELETE FROM staged_photo_deletions WHERE asset_id IN (\(placeholders));"
+        do {
+            while start < assetIDs.count {
+                let end = min(start + chunkSize, assetIDs.count)
+                let slice = assetIDs[start..<end]
+                let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
+                let sql = "DELETE FROM staged_photo_deletions WHERE asset_id IN (\(placeholders));"
 
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                    throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                defer { sqlite3_finalize(stmt) }
+
+                for (offset, id) in slice.enumerated() {
+                    sqlite3_bind_text(stmt, Int32(offset + 1), id, -1, transient)
+                }
+                guard sqlite3_step(stmt) == SQLITE_DONE else {
+                    throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+                }
+                start = end
+            }
+            guard sqlite3_exec(db, "COMMIT;", nil, nil, nil) == SQLITE_OK else {
                 throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
             }
-            defer { sqlite3_finalize(stmt) }
-
-            for (offset, id) in slice.enumerated() {
-                sqlite3_bind_text(stmt, Int32(offset + 1), id, -1, transient)
-            }
-            guard sqlite3_step(stmt) == SQLITE_DONE else {
-                throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
-            }
-            start = end
+        } catch {
+            _ = sqlite3_exec(db, "ROLLBACK;", nil, nil, nil)
+            throw error
         }
     }
 
@@ -1088,12 +1135,28 @@ public actor SidecarCatalog {
         let assetIDsJSON = String(data: assetIDsData, encoding: .utf8) ?? "[]"
 
         let sql = """
-        INSERT OR REPLACE INTO merged_masters (
+        INSERT INTO merged_masters (
             master_id, source_group_id, source_asset_ids_json, exported_asset_id,
             kind, projection, pixel_width, pixel_height, matched_feature_count,
             fused_slice_count, elapsed_seconds, alignment_map_path, coverage_map_path,
             display_preview_path, tile_pyramid_dir, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+        ON CONFLICT(master_id) DO UPDATE SET
+            source_group_id = excluded.source_group_id,
+            source_asset_ids_json = excluded.source_asset_ids_json,
+            exported_asset_id = COALESCE(excluded.exported_asset_id, merged_masters.exported_asset_id),
+            kind = excluded.kind,
+            projection = COALESCE(excluded.projection, merged_masters.projection),
+            pixel_width = excluded.pixel_width,
+            pixel_height = excluded.pixel_height,
+            matched_feature_count = excluded.matched_feature_count,
+            fused_slice_count = excluded.fused_slice_count,
+            elapsed_seconds = excluded.elapsed_seconds,
+            alignment_map_path = COALESCE(excluded.alignment_map_path, merged_masters.alignment_map_path),
+            coverage_map_path = COALESCE(excluded.coverage_map_path, merged_masters.coverage_map_path),
+            display_preview_path = COALESCE(excluded.display_preview_path, merged_masters.display_preview_path),
+            tile_pyramid_dir = COALESCE(excluded.tile_pyramid_dir, merged_masters.tile_pyramid_dir),
+            created_at = excluded.created_at;
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -1108,10 +1171,10 @@ public actor SidecarCatalog {
         Self.bindOptionalText(stmt, index: 4, value: record.exportedAssetID, transient: transient)
         sqlite3_bind_text(stmt, 5, record.kind.rawValue, -1, transient)
         Self.bindOptionalText(stmt, index: 6, value: record.projection?.rawValue, transient: transient)
-        sqlite3_bind_int(stmt, 7, Int32(record.pixelWidth))
-        sqlite3_bind_int(stmt, 8, Int32(record.pixelHeight))
-        sqlite3_bind_int(stmt, 9, Int32(record.matchedFeatureCount))
-        sqlite3_bind_int(stmt, 10, Int32(record.fusedSliceCount))
+        sqlite3_bind_int(stmt, 7, Int32(clamping: record.pixelWidth))
+        sqlite3_bind_int(stmt, 8, Int32(clamping: record.pixelHeight))
+        sqlite3_bind_int(stmt, 9, Int32(clamping: record.matchedFeatureCount))
+        sqlite3_bind_int(stmt, 10, Int32(clamping: record.fusedSliceCount))
         sqlite3_bind_double(stmt, 11, record.elapsedSeconds)
         Self.bindOptionalText(stmt, index: 12, value: record.alignmentMapPath, transient: transient)
         Self.bindOptionalText(stmt, index: 13, value: record.coverageMapPath, transient: transient)
@@ -1155,12 +1218,21 @@ public actor SidecarCatalog {
         LIMIT 1;
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            Self.logger.error("Failed preparing loadMergedMaster(exportedAssetID:): \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
+            return nil
+        }
         defer { sqlite3_finalize(stmt) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(stmt, 1, exportedAssetID, -1, transient)
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return Self.decodeMergedMasterRow(stmt)
+        let rc = sqlite3_step(stmt)
+        guard rc == SQLITE_ROW else {
+            if rc != SQLITE_DONE {
+                Self.logger.error("Failed stepping loadMergedMaster(exportedAssetID:): \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
+            }
+            return nil
+        }
+        return Self.decodeMergedMasterRow(stmt, decoder: JSONDecoder())
     }
 
     /// Looks up the most recent `MergedMasterRecord` for `sourceGroupID` (and optional `kind`).
@@ -1191,19 +1263,45 @@ public actor SidecarCatalog {
             """
         }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            Self.logger.error("Failed preparing loadMergedMaster(sourceGroupID:): \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
+            return nil
+        }
         defer { sqlite3_finalize(stmt) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         sqlite3_bind_text(stmt, 1, sourceGroupID, -1, transient)
         if let kind {
             sqlite3_bind_text(stmt, 2, kind.rawValue, -1, transient)
         }
-        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
-        return Self.decodeMergedMasterRow(stmt)
+        let rc = sqlite3_step(stmt)
+        guard rc == SQLITE_ROW else {
+            if rc != SQLITE_DONE {
+                Self.logger.error("Failed stepping loadMergedMaster(sourceGroupID:): \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
+            }
+            return nil
+        }
+        return Self.decodeMergedMasterRow(stmt, decoder: JSONDecoder())
+    }
+
+    /// Fallback lookup returning the newest `MergedMasterRecord` whose `sourceAssetIDs` overlaps `assetIDs`.
+    /// Used when refinement re-partitions a group and changes its deterministic `sourceGroupID`.
+    public func loadMergedMaster(
+        containingAnySourceAssetIDs assetIDs: [String],
+        kind: GroupKind? = nil
+    ) -> MergedMasterRecord? {
+        guard !assetIDs.isEmpty else { return nil }
+        let targetSet = Set(assetIDs)
+        for record in loadAllMergedMasters(limit: 5_000) {
+            if let kind, record.kind != kind { continue }
+            if record.sourceAssetIDs.contains(where: { targetSet.contains($0) }) {
+                return record
+            }
+        }
+        return nil
     }
 
     /// Loads all persisted `MergedMasterRecord` rows ordered newest-first.
-    public func loadAllMergedMasters(limit: Int = 500) -> [MergedMasterRecord] {
+    public func loadAllMergedMasters(limit: Int = 5_000) -> [MergedMasterRecord] {
         guard let db else { return [] }
         let sql = """
         SELECT master_id, source_group_id, source_asset_ids_json, exported_asset_id,
@@ -1215,13 +1313,25 @@ public actor SidecarCatalog {
         LIMIT ?1;
         """
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            Self.logger.error("Failed preparing loadAllMergedMasters: \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
+            return []
+        }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+        sqlite3_bind_int(stmt, 1, Int32(clamping: max(1, limit)))
+        let jsonDecoder = JSONDecoder()
         var rows: [MergedMasterRecord] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
-            if let rec = Self.decodeMergedMasterRow(stmt) {
-                rows.append(rec)
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                if let rec = Self.decodeMergedMasterRow(stmt, decoder: jsonDecoder) {
+                    rows.append(rec)
+                }
+            } else if rc == SQLITE_DONE {
+                break
+            } else {
+                Self.logger.error("Failed stepping loadAllMergedMasters: \(String(cString: sqlite3_errmsg(db)), privacy: .public)")
+                break
             }
         }
         return rows
@@ -1264,7 +1374,7 @@ public actor SidecarCatalog {
         return String(cString: ptr)
     }
 
-    private static func decodeMergedMasterRow(_ stmt: OpaquePointer) -> MergedMasterRecord? {
+    private static func decodeMergedMasterRow(_ stmt: OpaquePointer, decoder: JSONDecoder = JSONDecoder()) -> MergedMasterRecord? {
         guard let masterID = optionalColumnText(stmt, 0),
               let sourceGroupID = optionalColumnText(stmt, 1),
               let idsJSON = optionalColumnText(stmt, 2),
@@ -1273,7 +1383,7 @@ public actor SidecarCatalog {
             return nil
         }
         let ids: [String] = idsJSON.data(using: .utf8)
-            .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
+            .flatMap { try? decoder.decode([String].self, from: $0) } ?? []
         let exportedID = optionalColumnText(stmt, 3)
         let proj = optionalColumnText(stmt, 5).flatMap { PanoramaProjection(rawValue: $0) }
         return MergedMasterRecord(

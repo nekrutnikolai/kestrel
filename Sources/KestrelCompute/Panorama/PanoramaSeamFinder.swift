@@ -83,6 +83,14 @@ internal enum PanoramaSeamFinder {
 
         for frameIdx in orderedIndices {
             try Task.checkCancellation()
+            // Zero per-frame validity mask before evaluating this frame so stale pixels from prior
+            // frames never corrupt Graph-Cut source terminals, cut direction, or border gradients.
+            currentFrameValid.withUnsafeMutableBytes { buf in
+                if let base = buf.baseAddress, buf.count > 0 {
+                    memset(base, 0, buf.count)
+                }
+            }
+
             let frame = layout.frames[frameIdx]
             let proxy = proxies[frameIdx]
             let gain = frame.linearGain
@@ -90,10 +98,17 @@ internal enum PanoramaSeamFinder {
             let halfH = Double(frame.sourceHeight) * 0.5
             let invHalfDiagSq = 1.0 / max(1.0, halfW * halfW + halfH * halfH)
 
-            let bx0 = max(0, Int(floor(frame.canvasBounds.minX * scaleX)) - 1)
-            let by0 = max(0, Int(floor(frame.canvasBounds.minY * scaleY)) - 1)
-            let bx1 = min(seamW, Int(ceil(frame.canvasBounds.maxX * scaleX)) + 1)
-            let by1 = min(seamH, Int(ceil(frame.canvasBounds.maxY * scaleY)) + 1)
+            let rawMinX = frame.canvasBounds.minX * scaleX
+            let rawMinY = frame.canvasBounds.minY * scaleY
+            let rawMaxX = frame.canvasBounds.maxX * scaleX
+            let rawMaxY = frame.canvasBounds.maxY * scaleY
+            guard rawMinX.isFinite, rawMinY.isFinite, rawMaxX.isFinite, rawMaxY.isFinite else {
+                continue
+            }
+            let bx0 = max(0, min(seamW, Int(floor(rawMinX)) - 1))
+            let by0 = max(0, min(seamH, Int(floor(rawMinY)) - 1))
+            let bx1 = max(0, min(seamW, Int(ceil(rawMaxX)) + 1))
+            let by1 = max(0, min(seamH, Int(ceil(rawMaxY)) + 1))
             guard bx1 > bx0, by1 > by0 else { continue }
 
             var overlapMinX = seamW
@@ -225,16 +240,29 @@ internal enum PanoramaSeamFinder {
                     let colorCost = sqrt(dr * dr + dg * dg + db * db)
 
                     // Spatial gradient mismatch strongly discourages cutting across wildlife, branches, or rooflines.
-                    let rxIdx = row + min(x + 1, seamW - 1)
-                    let byIdx = nextY + x
-                    let rc = rxIdx * 3
-                    let bc = byIdx * 3
+                    // Guard neighbor reads so invalid/out-of-overlap border pixels do not inject artificial spikes.
+                    var gradDiffX: Float = 0.0
+                    if x + 1 < seamW {
+                        let rxIdx = row + (x + 1)
+                        if owners[rxIdx] >= 0 && currentFrameValid[rxIdx] != 0 {
+                            let rc = rxIdx * 3
+                            let gax = (compositeRGB[rc] - ar) + (compositeRGB[rc + 1] - ag) + (compositeRGB[rc + 2] - ab)
+                            let gbx = (currentFrameRGB[rc] - br) + (currentFrameRGB[rc + 1] - bg) + (currentFrameRGB[rc + 2] - bb)
+                            gradDiffX = abs(gax - gbx)
+                        }
+                    }
 
-                    let gax = (compositeRGB[rc] - ar) + (compositeRGB[rc + 1] - ag) + (compositeRGB[rc + 2] - ab)
-                    let gay = (compositeRGB[bc] - ar) + (compositeRGB[bc + 1] - ag) + (compositeRGB[bc + 2] - ab)
-                    let gbx = (currentFrameRGB[rc] - br) + (currentFrameRGB[rc + 1] - bg) + (currentFrameRGB[rc + 2] - bb)
-                    let gby = (currentFrameRGB[bc] - br) + (currentFrameRGB[bc + 1] - bg) + (currentFrameRGB[bc + 2] - bb)
-                    let gradCost = (abs(gax - gbx) + abs(gay - gby)) * 0.22
+                    var gradDiffY: Float = 0.0
+                    if y + 1 < seamH {
+                        let byIdx = nextY + x
+                        if owners[byIdx] >= 0 && currentFrameValid[byIdx] != 0 {
+                            let bc = byIdx * 3
+                            let gay = (compositeRGB[bc] - ar) + (compositeRGB[bc + 1] - ag) + (compositeRGB[bc + 2] - ab)
+                            let gby = (currentFrameRGB[bc] - br) + (currentFrameRGB[bc + 1] - bg) + (currentFrameRGB[bc + 2] - bb)
+                            gradDiffY = abs(gay - gby)
+                        }
+                    }
+                    let gradCost = (gradDiffX + gradDiffY) * 0.22
 
                     energy[oy * overlapW + ox] = colorCost + gradCost + 0.002
                 }
@@ -514,7 +542,9 @@ internal enum PanoramaSeamFinder {
                 if gx + 1 < gw {
                     let v = u + 1
                     if nodeActive[v] {
-                        let c = max(Int32(1), min(Int32(50_000), Int32(((eu + nodeEnergy[v]) * borderFactor * energyScale).rounded())))
+                        let rawCap = (eu + nodeEnergy[v]) * borderFactor * energyScale
+                        let clampedCap = rawCap.isFinite ? max(1.0, min(50_000.0, rawCap.rounded())) : 50_000.0
+                        let c = Int32(clampedCap)
                         capR[u] = c
                         capL[v] = c
                     }
@@ -522,7 +552,9 @@ internal enum PanoramaSeamFinder {
                 if gy + 1 < gh {
                     let v = u + gw
                     if nodeActive[v] {
-                        let c = max(Int32(1), min(Int32(50_000), Int32(((eu + nodeEnergy[v]) * borderFactor * energyScale).rounded())))
+                        let rawCap = (eu + nodeEnergy[v]) * borderFactor * energyScale
+                        let clampedCap = rawCap.isFinite ? max(1.0, min(50_000.0, rawCap.rounded())) : 50_000.0
+                        let c = Int32(clampedCap)
                         capD[u] = c
                         capU[v] = c
                     }

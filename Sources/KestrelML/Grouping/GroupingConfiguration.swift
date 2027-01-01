@@ -26,9 +26,6 @@ public struct GroupingConfiguration: Hashable, Sendable {
     /// Minimum normalized tile-sharpness L1 distribution shift to classify a 3+ frame locked-frame run as `.focusBracket`.
     public var focusShiftMinDistributionDelta: Double
 
-    /// Minimum normalized tile-sharpness L1 distribution shift for strong focus-plane sweeps.
-    public var strongFocusShiftMinDistributionDelta: Double
-
     /// Minimum normalized translation magnitude (`hypot(dx, dy)`) between consecutive panorama frames.
     public var panoramaMinTranslation: Double
 
@@ -89,8 +86,7 @@ public struct GroupingConfiguration: Hashable, Sendable {
     ///   tileGridSize: Tile grid resolution per axis for focus-shift detection, clamped to `8...16` (default `8`).
     ///   focusBracketMaxFeatureDistance: Max FeaturePrint distance for focus brackets (default `0.38`).
     ///   focusBracketMaxTranslation: Max normalized frame translation for focus brackets (default `0.015`).
-    ///   focusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for 3+ frame brackets (default `0.34`).
-    ///   strongFocusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for strong focus shifts (default `0.52`).
+    ///   focusShiftMinDistributionDelta: Min spatial focus-distribution L1 delta for 3+ frame brackets (default `0.22`).
     ///   panoramaMinTranslation: Min normalized shift per panorama step (default `0.16`).
     ///   panoramaMaxTranslation: Max normalized shift per panorama step (default `0.72`).
     ///   panoramaMinDirectionCosine: Min direction vector cosine between consecutive panorama steps (default `0.82`).
@@ -111,8 +107,7 @@ public struct GroupingConfiguration: Hashable, Sendable {
         tileGridSize: Int = 8,
         focusBracketMaxFeatureDistance: Double = 0.38,
         focusBracketMaxTranslation: Double = 0.015,
-        focusShiftMinDistributionDelta: Double = 0.34,
-        strongFocusShiftMinDistributionDelta: Double = 0.52,
+        focusShiftMinDistributionDelta: Double = 0.22,
         panoramaMinTranslation: Double = 0.16,
         panoramaMaxTranslation: Double = 0.72,
         panoramaMinDirectionCosine: Double = 0.82,
@@ -134,7 +129,6 @@ public struct GroupingConfiguration: Hashable, Sendable {
         self.focusBracketMaxFeatureDistance = focusBracketMaxFeatureDistance
         self.focusBracketMaxTranslation = focusBracketMaxTranslation
         self.focusShiftMinDistributionDelta = focusShiftMinDistributionDelta
-        self.strongFocusShiftMinDistributionDelta = strongFocusShiftMinDistributionDelta
         self.panoramaMinTranslation = panoramaMinTranslation
         self.panoramaMaxTranslation = panoramaMaxTranslation
         self.panoramaMinDirectionCosine = panoramaMinDirectionCosine
@@ -146,9 +140,9 @@ public struct GroupingConfiguration: Hashable, Sendable {
         self.panoramaMinCumulativeSpan = max(0.0, panoramaMinCumulativeSpan)
         self.burstRapidMaxFeatureDistance = burstRapidMaxFeatureDistance
         self.burstSimilarMaxFeatureDistance = burstSimilarMaxFeatureDistance
-        self.burstSharpnessWeight = burstSharpnessWeight
-        self.burstExposureWeight = burstExposureWeight
-        self.burstAestheticsWeight = burstAestheticsWeight
+        self.burstSharpnessWeight = (burstSharpnessWeight.isFinite && burstSharpnessWeight >= 0) ? burstSharpnessWeight : 0.75
+        self.burstExposureWeight = (burstExposureWeight.isFinite && burstExposureWeight >= 0) ? burstExposureWeight : 0.15
+        self.burstAestheticsWeight = (burstAestheticsWeight.isFinite && burstAestheticsWeight >= 0) ? burstAestheticsWeight : 0.10
     }
 }
 
@@ -208,45 +202,5 @@ public struct TileSharpnessProfile: Hashable, Sendable {
         self.peakTileIndex = peakTileIndex
         self.peakSharpness = peakSharpness
         self.meanSharpness = meanSharpness
-    }
-}
-
-/// Transparent component breakdown of a Stage 4 burst-ranking frame score.
-public struct BurstFrameScoreBreakdown: Hashable, Sendable {
-    /// Raw subject-masked sharpness returned by `VisionAnalyzer.scoreSubjectSharpness(of:)`.
-    public let rawSubjectSharpness: Double
-
-    /// Normalized subject sharpness component in `[0, 1]`.
-    public let sharpnessComponent: Double
-
-    /// Exposure clipping health component in `[0, 1]` (penalizes blown highlights and crushed shadows).
-    public let exposureHealth: Double
-
-    /// Framing and aesthetics component in `[0, 1]`.
-    public let framingAesthetics: Double
-
-    /// Final weighted composite quality score on a `0...100` scale.
-    public let compositeScore: Double
-
-    /// Creates a burst-ranking score breakdown.
-    ///
-    /// Args:
-    ///   rawSubjectSharpness: Raw gradient energy from `VisionAnalyzer.scoreSubjectSharpness(of:)`.
-    ///   sharpnessComponent: Normalized sharpness score in `[0, 1]`.
-    ///   exposureHealth: Exposure clipping health score in `[0, 1]`.
-    ///   framingAesthetics: Combined framing and aesthetics score in `[0, 1]`.
-    ///   compositeScore: Final weighted score in `0...100`.
-    public init(
-        rawSubjectSharpness: Double,
-        sharpnessComponent: Double,
-        exposureHealth: Double,
-        framingAesthetics: Double,
-        compositeScore: Double
-    ) {
-        self.rawSubjectSharpness = rawSubjectSharpness
-        self.sharpnessComponent = sharpnessComponent
-        self.exposureHealth = exposureHealth
-        self.framingAesthetics = framingAesthetics
-        self.compositeScore = compositeScore
     }
 }

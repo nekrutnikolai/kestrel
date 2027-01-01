@@ -573,18 +573,7 @@ public enum FocusStackShaders {
     }
 
     /// Evaluates a perceptually distinct Turbo-inspired spectral palette color for slice `idx`.
-    static inline float3 turboPalette(float t) {
-        float x = clamp(t, 0.0f, 1.0f);
-        float3 c0 = float3(0.11408901f, 0.06288341f, 0.22483372f);
-        float3 c1 = float3(6.71641950f, 3.18228675f, 7.57158159f);
-        float3 c2 = float3(-66.0940236f, -4.9279827f, -10.0943937f);
-        float3 c3 = float3(228.766079f, 25.0498669f, -91.5410533f);
-        float3 c4 = float3(-334.835156f, -69.3174971f, 288.585885f);
-        float3 c5 = float3(218.763722f, 67.5215057f, -305.204578f);
-        float3 c6 = float3(-52.8890348f, -21.5452736f, 110.517464f);
-        float3 col = c0 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * c6)))));
-        return clamp(col, float3(0.0f), float3(1.0f));
-    }
+    \(SpectralPalette.turboPaletteMSL)
 
     /// Renders a color-coded Focus Coverage Map showing which slice won each spatial pixel,
     /// subtly shaded by display-encoded fused luminance so subject anatomy stays readable.

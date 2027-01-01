@@ -15,6 +15,7 @@ private final class InsightsInteractionModel {
     var hoveredGearID: String?
     var hoveredClusterID: String?
     var showFamiliesMode: Bool = false
+    var mapCameraPosition: MapCameraPosition = .automatic
 }
 
 /// Interactive Shoot Insights & Sightings Map view (`⌘3`) scoped to the active shoot and toolbar filter.
@@ -128,8 +129,14 @@ public struct ShootInsightsView: View {
         snapshot: ShootInsightsSnapshot,
         assetsByID: [String: PhotoAsset]
     ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Map(initialPosition: .automatic) {
+        let currentMapSignature = mapSignature(for: snapshot.mapClusters)
+        return VStack(alignment: .leading, spacing: 8) {
+            Map(
+                position: Binding(
+                    get: { interaction.mapCameraPosition },
+                    set: { interaction.mapCameraPosition = $0 }
+                )
+            ) {
                 ForEach(snapshot.mapClusters) { cluster in
                     let coordinate = CLLocationCoordinate2D(
                         latitude: cluster.latitude,
@@ -165,7 +172,9 @@ public struct ShootInsightsView: View {
                     .annotationTitles(.hidden)
                 }
             }
-            .id(mapSignature(for: snapshot.mapClusters))
+            .onChange(of: currentMapSignature) { _, _ in
+                interaction.mapCameraPosition = .automatic
+            }
             .mapStyle(.standard(elevation: .realistic))
             .frame(height: 368)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))

@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${1:-release}"
 APP_NAME="Kestrel"
+APP_VERSION="${KESTREL_APP_VERSION:-0.2.0}"
+BUILD_NUMBER="${KESTREL_BUILD_NUMBER:-2}"
 APP_BUNDLE="${KESTREL_OUTPUT_APP_BUNDLE:-${ROOT_DIR}/dist/${APP_NAME}.app}"
 CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
@@ -11,17 +13,109 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
 JOBS_ARGS=(-j "${KESTREL_BUILD_JOBS:-4}")
 
-echo "==> Building KestrelApp (${CONFIG})..."
-swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox "${JOBS_ARGS[@]}" -c "${CONFIG}" --product KestrelApp
-BIN_DIR="$(swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox "${JOBS_ARGS[@]}" -c "${CONFIG}" --show-bin-path)"
-BIN_PATH="${BIN_DIR}/KestrelApp"
+TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/kestrel-bundle.XXXXXX")"
+trap 'rm -rf "${TMPDIR_WORK}"' EXIT
 
-if [[ ! -x "${BIN_PATH}" ]]; then
-  echo "Error: compiled binary not found at ${BIN_PATH}" >&2
+validate_model_pack() {
+  local pack_dir="$1"
+  if [[ ! -f "${pack_dir}/manifest.json" ]]; then
+    echo "Error: model pack missing manifest.json at ${pack_dir}" >&2
+    return 1
+  fi
+  for part in part0 part1 part2 part3; do
+    if [[ ! -d "${pack_dir}/${part}.mlmodelc" ]]; then
+      echo "Error: model pack missing ${part}.mlmodelc at ${pack_dir}" >&2
+      return 1
+    fi
+  done
+
+  python3 - "${pack_dir}" <<'PY'
+import hashlib, json, pathlib, sys
+
+pack = pathlib.Path(sys.argv[1])
+manifest_path = pack / "manifest.json"
+try:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"Error: invalid manifest.json in {pack}: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+for key in ("embeddingsFilename", "taxonomyFilename", "geoPriorFilename"):
+    name = manifest.get(key)
+    if name and not (pack / name).is_file():
+        print(f"Error: model pack missing {name} referenced by {key}", file=sys.stderr)
+        sys.exit(1)
+
+def verify_sha256(file_path: pathlib.Path, expected: str) -> None:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    actual = digest.hexdigest().lower()
+    if actual != expected.lower():
+        print(f"Error: SHA-256 mismatch for {file_path.name}: expected {expected}, got {actual}", file=sys.stderr)
+        sys.exit(1)
+
+verified = 0
+artifacts = manifest.get("artifacts")
+if isinstance(artifacts, list):
+    for art in artifacts:
+        if not isinstance(art, dict):
+            continue
+        filename = art.get("filename")
+        expected = art.get("sha256")
+        if filename and expected and (pack / filename).is_file():
+            verify_sha256(pack / filename, expected)
+            verified += 1
+
+sums_file = pack / "SHA256SUMS"
+if sums_file.is_file():
+    for raw in sums_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        expected, rel_name = parts[0], parts[1].lstrip("*")
+        target = pack / rel_name
+        if not target.is_file():
+            print(f"Error: SHA256SUMS references missing file {rel_name}", file=sys.stderr)
+            sys.exit(1)
+        verify_sha256(target, expected)
+        verified += 1
+
+if verified > 0:
+    print(f"==> Verified {verified} SHA-256 checksum(s) in {pack}")
+else:
+    print(f"==> Validated part0..part3 and manifest.json in {pack} (no SHA-256 entries present)")
+PY
+}
+
+echo "==> Building KestrelApp (${CONFIG})..."
+# Note: `--build-system native` is required on CLT-only macOS toolchains where SwiftPM's default
+# build system fails with an `XCBuild.SwiftBuildMessage` error without full Xcode.
+swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox "${JOBS_ARGS[@]}" -c "${CONFIG}" --product KestrelApp
+
+# Resolve the built binary directly to avoid a second `swift build` invocation.
+BIN_PATH=""
+if [[ -x "${ROOT_DIR}/.build/${CONFIG}/KestrelApp" ]]; then
+  BIN_PATH="${ROOT_DIR}/.build/${CONFIG}/KestrelApp"
+else
+  for candidate in "${ROOT_DIR}/.build/"*"/${CONFIG}/KestrelApp"; do
+    if [[ -x "${candidate}" ]]; then
+      BIN_PATH="${candidate}"
+      break
+    fi
+  done
+fi
+
+if [[ -z "${BIN_PATH}" || ! -x "${BIN_PATH}" ]]; then
+  echo "Error: compiled binary not found under ${ROOT_DIR}/.build for config '${CONFIG}'" >&2
   exit 1
 fi
 
-echo "==> Assembling ${APP_BUNDLE}..."
+echo "==> Assembling ${APP_BUNDLE} (v${APP_VERSION})..."
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 cp "${BIN_PATH}" "${MACOS_DIR}/${APP_NAME}"
@@ -30,10 +124,21 @@ chmod +x "${MACOS_DIR}/${APP_NAME}"
 # Optional: Embed pre-compiled BioCLIP 2.5 Neural Engine pack inside Kestrel.app/Contents/Resources/ModelPack
 # Set KESTREL_MODEL_PACK_DIR=/path/to/pack (or place pack at dist/model-pack) to build a batteries-included .app.
 MODEL_PACK_SRC="${KESTREL_MODEL_PACK_DIR:-${ROOT_DIR}/dist/model-pack}"
-if [[ -d "${MODEL_PACK_SRC}/part0.mlmodelc" && -d "${MODEL_PACK_SRC}/part3.mlmodelc" ]]; then
-  echo "==> Embedding BioCLIP 2.5 Neural Engine model pack from ${MODEL_PACK_SRC}..."
-  mkdir -p "${RESOURCES_DIR}/ModelPack"
-  cp -cR "${MODEL_PACK_SRC}/." "${RESOURCES_DIR}/ModelPack/" 2>/dev/null || cp -R "${MODEL_PACK_SRC}/." "${RESOURCES_DIR}/ModelPack/"
+if [[ -d "${MODEL_PACK_SRC}" && "${MODEL_PACK_SRC}" != "/nonexistent" ]]; then
+  if [[ -d "${MODEL_PACK_SRC}/part0.mlmodelc" || -f "${MODEL_PACK_SRC}/manifest.json" ]]; then
+    validate_model_pack "${MODEL_PACK_SRC}"
+    echo "==> Embedding BioCLIP 2.5 Neural Engine model pack from ${MODEL_PACK_SRC}..."
+    mkdir -p "${RESOURCES_DIR}/ModelPack"
+    cp -cR "${MODEL_PACK_SRC}/." "${RESOURCES_DIR}/ModelPack/" 2>/dev/null || cp -R "${MODEL_PACK_SRC}/." "${RESOURCES_DIR}/ModelPack/"
+    if [[ -f "${MODEL_PACK_SRC}/THIRD_PARTY_NOTICES.txt" ]]; then
+      cp "${MODEL_PACK_SRC}/THIRD_PARTY_NOTICES.txt" "${RESOURCES_DIR}/THIRD_PARTY_NOTICES.txt"
+    fi
+  fi
+fi
+
+# Also copy THIRD_PARTY_NOTICES.txt from default model-pack if present when bundling a lean app.
+if [[ ! -f "${RESOURCES_DIR}/THIRD_PARTY_NOTICES.txt" && -f "${ROOT_DIR}/dist/model-pack/THIRD_PARTY_NOTICES.txt" ]]; then
+  cp "${ROOT_DIR}/dist/model-pack/THIRD_PARTY_NOTICES.txt" "${RESOURCES_DIR}/THIRD_PARTY_NOTICES.txt"
 fi
 
 # Copy Dark & Light icon PNGs into Resources and generate Kestrel.icns
@@ -45,8 +150,7 @@ fi
 
 if [[ -f "${ICON_LIGHT}" ]]; then
   cp "${ICON_LIGHT}" "${RESOURCES_DIR}/KestrelIconLight.png"
-  ICONSET_DIR="${ROOT_DIR}/.build/Kestrel.iconset"
-  rm -rf "${ICONSET_DIR}"
+  ICONSET_DIR="${TMPDIR_WORK}/Kestrel.iconset"
   mkdir -p "${ICONSET_DIR}"
   for sz in 16 32 128 256 512; do
     sips -s format png -z "${sz}" "${sz}" "${ICON_LIGHT}" --out "${ICONSET_DIR}/icon_${sz}x${sz}.png" >/dev/null
@@ -80,10 +184,9 @@ for tag, name in chunks:
 out_path.write_bytes(b"icns" + struct.pack(">I", len(body) + 8) + bytes(body))
 PY
   fi
-  rm -rf "${ICONSET_DIR}"
 fi
 
-cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
+cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -103,9 +206,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>${BUILD_NUMBER}</string>
   <key>LSApplicationCategoryType</key>
   <string>public.app-category.photography</string>
   <key>LSMinimumSystemVersion</key>
@@ -148,7 +251,18 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> Ad-hoc signing ${APP_BUNDLE}..."
-codesign --force --sign - "${APP_BUNDLE}"
+# Support optional Developer ID signing while defaulting to ad-hoc signing for local builds.
+CODESIGN_IDENTITY="${KESTREL_CODESIGN_IDENTITY:--}"
+CODESIGN_ARGS=(--force --sign "${CODESIGN_IDENTITY}")
+if [[ "${CODESIGN_IDENTITY}" != "-" ]]; then
+  echo "==> Signing ${APP_BUNDLE} with Developer ID identity..."
+  CODESIGN_ARGS+=(--options runtime --timestamp)
+  if [[ -n "${KESTREL_ENTITLEMENTS:-}" && -f "${KESTREL_ENTITLEMENTS}" ]]; then
+    CODESIGN_ARGS+=(--entitlements "${KESTREL_ENTITLEMENTS}")
+  fi
+else
+  echo "==> Ad-hoc signing ${APP_BUNDLE}..."
+fi
+codesign "${CODESIGN_ARGS[@]}" "${APP_BUNDLE}"
 
 echo "==> Ready: ${APP_BUNDLE}"

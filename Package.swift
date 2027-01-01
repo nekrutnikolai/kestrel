@@ -52,7 +52,9 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("Photos"),
-                .linkedFramework("ImageIO")
+                .linkedFramework("ImageIO"),
+                .linkedFramework("CoreLocation"),
+                .linkedFramework("UniformTypeIdentifiers")
             ]
         ),
         // Pure frontend target: depends ONLY on KestrelCore contracts (zero compute/ML/PhotoKit coupling).
@@ -84,15 +86,6 @@ let package = Package(
                 "KestrelML",
                 "KestrelPhotos",
                 "KestrelUI"
-            ]
-        ),
-        .testTarget(
-            name: "KestrelTests",
-            dependencies: [
-                "KestrelCore",
-                "KestrelCompute",
-                "KestrelML",
-                "KestrelPhotos"
             ]
         )
     ]

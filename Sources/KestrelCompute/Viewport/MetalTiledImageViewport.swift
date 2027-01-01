@@ -114,135 +114,16 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
 
     /// Custom `MTKView` subclass implementing cursor-anchored exponential zoom, 120 Hz trackpad
     /// panning with inertial momentum, drag panning, and double-click `1:1` native resolution toggle.
-    public final class InteractiveTiledMTKView: MTKView {
-        weak var coordinator: Coordinator?
-        private var lastDragPoint: NSPoint?
-
-        public override var acceptsFirstResponder: Bool { false }
-
-        public override func setFrameSize(_ newSize: NSSize) {
-            super.setFrameSize(newSize)
-            syncPositiveDrawableSize()
-        }
-
-        public override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            syncPositiveDrawableSize()
-        }
-
-        public override func viewDidChangeBackingProperties() {
-            super.viewDidChangeBackingProperties()
-            syncPositiveDrawableSize()
-        }
-
-        private func syncPositiveDrawableSize() {
-            guard bounds.width >= 1.0, bounds.height >= 1.0 else { return }
-            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            let pixelW = round(bounds.width * scale)
-            let pixelH = round(bounds.height * scale)
-            guard pixelW >= 1.0, pixelH >= 1.0 else { return }
-            let target = CGSize(width: pixelW, height: pixelH)
-            if abs(drawableSize.width - target.width) > 0.5 || abs(drawableSize.height - target.height) > 0.5 {
-                drawableSize = target
-            }
-        }
-
-        /// Resigns active text-field focus (`NSText` / `NSTextView`) on canvas interaction per
-        /// Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
-        private func resignTextFieldFocusIfNeeded() {
-            if let responder = window?.firstResponder,
-               responder is NSText || responder is NSTextView {
-                window?.makeFirstResponder(nil)
-            }
-        }
-
-        /// Converts an AppKit event location into clamped `[-1, 1]²` Metal NDC coordinates.
-        public func cursorNDC(for event: NSEvent) -> SIMD2<Float> {
-            guard bounds.width >= 1.0, bounds.height >= 1.0 else { return .zero }
-            let local = convert(event.locationInWindow, from: nil)
-            let rawNDC = SIMD2<Float>(
-                (Float(local.x - bounds.origin.x) / max(Float(bounds.width), 1.0)) * 2.0 - 1.0,
-                (Float(local.y - bounds.origin.y) / max(Float(bounds.height), 1.0)) * 2.0 - 1.0
-            )
-            return simd_clamp(rawNDC, SIMD2<Float>(repeating: -1.0), SIMD2<Float>(repeating: 1.0))
-        }
-
-        /// Handles cursor-anchored trackpad pinch magnification gestures.
-        public override func magnify(with event: NSEvent) {
-            resignTextFieldFocusIfNeeded()
-            coordinator?.applyExponentialZoom(
-                exponentDelta: Float(event.magnification),
-                anchorNDC: cursorNDC(for: event),
-                in: self
-            )
-        }
-
-        /// Handles `⌥`/`⌘` + scroll cursor-anchored exponential zoom and 120 Hz two-finger trackpad panning.
-        public override func scrollWheel(with event: NSEvent) {
-            if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
-                let step = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06)
-                if (coordinator?.currentZoom ?? 1.0) > 1.005 || abs(step) > 0.0001 {
-                    resignTextFieldFocusIfNeeded()
-                }
-                coordinator?.applyExponentialZoom(
-                    exponentDelta: step,
-                    anchorNDC: cursorNDC(for: event),
-                    in: self
-                )
-            } else {
-                let scale: Float = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
-                let deltaPointsX = Float(event.scrollingDeltaX) * scale
-                let deltaPointsY = Float(event.scrollingDeltaY) * scale
-                guard abs(deltaPointsX) >= 0.01 || abs(deltaPointsY) >= 0.01 else { return }
-
-                if (coordinator?.currentZoom ?? 1.0) > 1.005 {
-                    resignTextFieldFocusIfNeeded()
-                }
-                let w = max(Float(bounds.width), 1.0)
-                let h = max(Float(bounds.height), 1.0)
-                coordinator?.applyPanDelta(
-                    dx: deltaPointsX * 2.0 / w,
-                    dy: -deltaPointsY * 2.0 / h,
-                    in: self
-                )
-            }
-        }
-
-        /// Handles cursor-anchored double-click `Fit <-> true 1:1 native resolution` toggling and click-drag panning.
-        public override func mouseDown(with event: NSEvent) {
-            resignTextFieldFocusIfNeeded()
-            if event.clickCount == 2 {
-                coordinator?.handleDoubleClick(anchorNDC: cursorNDC(for: event), in: self)
-                lastDragPoint = nil
-            } else {
-                lastDragPoint = convert(event.locationInWindow, from: nil)
-            }
-        }
-
-        /// Pans smoothly at 120 Hz while dragging across a zoomed panorama.
-        public override func mouseDragged(with event: NSEvent) {
-            let current = convert(event.locationInWindow, from: nil)
-            if let prev = lastDragPoint {
-                let w = max(Float(bounds.width), 1.0)
-                let h = max(Float(bounds.height), 1.0)
-                coordinator?.applyPanDelta(
-                    dx: Float(current.x - prev.x) * 2.0 / w,
-                    dy: Float(current.y - prev.y) * 2.0 / h,
-                    in: self
-                )
-            }
-            lastDragPoint = current
-        }
-
-        public override func mouseUp(with event: NSEvent) {
-            lastDragPoint = nil
+    public final class InteractiveTiledMTKView: BaseInteractiveMTKView {
+        weak var coordinator: Coordinator? {
+            didSet { interactiveCoordinator = coordinator }
         }
     }
 
     /// `@MainActor` `MTKViewDelegate` owning authoritative gesture state, the bounded `128 MB` LRU
     /// tile cache, and the concurrent background JPEG tile decoder.
     @MainActor
-    public final class Coordinator: NSObject, MTKViewDelegate {
+    public final class Coordinator: NSObject, MTKViewDelegate, InteractiveViewportCoordinator {
         private struct TileKey: Hashable, Sendable {
             let level: Int
             let col: Int
@@ -262,6 +143,12 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
             let tileCenter: SIMD2<Float>
         }
 
+        private struct PendingBindingSync {
+            let generation: UInt64
+            let zoom: Float
+            let pan: SIMD2<Float>
+        }
+
         private static let maxCacheBytes: Int = 128 * 1_024 * 1_024
         private static let maxConcurrentDecodes: Int = 4
         private static let bindingSyncIntervalSeconds: CFAbsoluteTime = 0.08
@@ -278,13 +165,21 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
         private(set) var currentPan: SIMD2<Float> = .zero
         private var lastSyncedZoom: Float = 1.0
         private var lastSyncedPan: SIMD2<Float> = .zero
+        private var syncGeneration: UInt64 = 0
+        private var unacknowledgedSyncs: [PendingBindingSync] = []
         private var lastSyncTime: CFAbsoluteTime = 0.0
         private var trailingSyncTask: Task<Void, Never>?
         private var lastReportedDrawableSize: CGSize = .zero
 
-        // Resident fallback overview texture (reused while `fallbackImage` identity is unchanged).
+        // Resident mipmapped fallback overview texture rasterized off `@MainActor`.
         private var lastFallbackImage: CGImage?
         private var fallbackTexture: MTLTexture?
+        private var fallbackUploadGeneration: UInt64 = 0
+        private var fallbackUploadTask: Task<Void, Never>?
+
+        // Offscreen `.rgba16Float` screen-space render target allocated only while `focusPeaking` is enabled
+        // so Sobel peaking runs across the continuous stitched frame with zero tile-boundary grid lines.
+        private var peakingRenderTarget: MTLTexture?
 
         // Disk-backed tile pyramid state and bounded 128 MB LRU cache.
         private var activePyramidDirectory: URL?
@@ -298,13 +193,31 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
         private var inFlightTasks: [TileKey: Task<Void, Never>] = [:]
         private var failedKeys: Set<TileKey> = []
 
+        var interactiveZoomScale: Float { currentZoom }
+
         init(parent: MetalTiledImageViewport) {
             self.parent = parent
-            self.currentZoom = max(1.0, parent.zoomScale)
-            self.currentPan = parent.panOffset
+            self.currentZoom = max(1.0, parent.zoomScale.isFinite ? parent.zoomScale : 1.0)
+            self.currentPan = (parent.panOffset.x.isFinite && parent.panOffset.y.isFinite) ? parent.panOffset : .zero
             self.lastSyncedZoom = self.currentZoom
             self.lastSyncedPan = self.currentPan
             super.init()
+        }
+
+        /// Validates that a decoded `PanoramaTilePyramidManifest` has strictly positive geometry.
+        private static func validatedManifest(_ manifest: PanoramaTilePyramidManifest?) -> PanoramaTilePyramidManifest? {
+            guard let manifest,
+                  manifest.tileSize > 0,
+                  manifest.levelCount > 0,
+                  manifest.width > 0,
+                  manifest.height > 0 else {
+                return nil
+            }
+            let l0 = manifest.levelDimensions(level: 0)
+            guard l0.width > 0, l0.height > 0, l0.cols > 0, l0.rows > 0 else {
+                return nil
+            }
+            return manifest
         }
 
         /// Applies updated SwiftUI configuration without overwriting active in-gesture transform state.
@@ -315,36 +228,101 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
         ) {
             parent = nextParent
 
+            let sanitizedManifest = Self.validatedManifest(nextParent.manifest)
             let pyramidChanged = activePyramidDirectory != nextParent.pyramidDirectory
-                || activeManifest != nextParent.manifest
+                || activeManifest != sanitizedManifest
             if pyramidChanged || forceInitialSync {
                 resetTileState()
                 activePyramidDirectory = nextParent.pyramidDirectory
-                activeManifest = nextParent.manifest
+                activeManifest = sanitizedManifest
+            }
+
+            if !nextParent.focusPeaking {
+                peakingRenderTarget = nil
             }
 
             if forceInitialSync || nextParent.fallbackImage !== lastFallbackImage {
                 lastFallbackImage = nextParent.fallbackImage
-                if let img = nextParent.fallbackImage {
-                    fallbackTexture = Self.makeBGRA8Texture(from: img, metalContext: nextParent.metalContext)
-                } else {
+                fallbackUploadTask?.cancel()
+                fallbackUploadTask = nil
+                fallbackUploadGeneration &+= 1
+                let uploadGen = fallbackUploadGeneration
+
+                if pyramidChanged || nextParent.fallbackImage == nil {
                     fallbackTexture = nil
+                }
+
+                if let img = nextParent.fallbackImage {
+                    let metalContext = nextParent.metalContext
+                    fallbackUploadTask = Task { @MainActor [weak self, weak view] in
+                        let decoded = await Task.detached(priority: .userInitiated) { () -> SendableTexture? in
+                            guard !Task.isCancelled else { return nil }
+                            return autoreleasepool {
+                                guard let tex = TextureUploadHelper.makeBGRA8Texture(
+                                    from: img,
+                                    metalContext: metalContext,
+                                    interpolationQuality: .high,
+                                    mipmapped: true
+                                ) else {
+                                    return nil
+                                }
+                                return SendableTexture(tex)
+                            }
+                        }.value
+                        guard !Task.isCancelled,
+                              let self,
+                              uploadGen == self.fallbackUploadGeneration else {
+                            return
+                        }
+                        self.fallbackUploadTask = nil
+                        if let decoded {
+                            self.fallbackTexture = decoded.texture
+                            let targetView: MTKView? = view ?? self.currentView
+                            targetView?.needsDisplay = true
+                        }
+                    }
                 }
             }
 
-            let externalZoomChanged = abs(nextParent.zoomScale - lastSyncedZoom) > Self.externalBindingEpsilon
-            let externalPanChanged = simd_distance(nextParent.panOffset, lastSyncedPan) > Self.externalBindingEpsilon
-            if forceInitialSync || externalZoomChanged || externalPanChanged {
+            let incomingZoom = nextParent.zoomScale.isFinite ? nextParent.zoomScale : 1.0
+            let incomingPan = (nextParent.panOffset.x.isFinite && nextParent.panOffset.y.isFinite)
+                ? nextParent.panOffset
+                : .zero
+
+            let matchesLatestSync = abs(incomingZoom - lastSyncedZoom) <= Self.externalBindingEpsilon
+                && simd_distance(incomingPan, lastSyncedPan) <= Self.externalBindingEpsilon
+            if matchesLatestSync {
+                unacknowledgedSyncs.removeAll(keepingCapacity: true)
+            }
+
+            // Ignore stale SwiftUI echoes of earlier gesture sync generations to prevent snap-back jitter.
+            var isStaleEcho = false
+            if !forceInitialSync && !matchesLatestSync {
+                if let matchIdx = unacknowledgedSyncs.lastIndex(where: {
+                    abs(incomingZoom - $0.zoom) <= Self.externalBindingEpsilon
+                        && simd_distance(incomingPan, $0.pan) <= Self.externalBindingEpsilon
+                }) {
+                    let matchedGen = unacknowledgedSyncs[matchIdx].generation
+                    unacknowledgedSyncs.removeAll { $0.generation <= matchedGen }
+                    isStaleEcho = true
+                }
+            }
+
+            if forceInitialSync || (!matchesLatestSync && !isStaleEcho) {
+                trailingSyncTask?.cancel()
+                trailingSyncTask = nil
+                unacknowledgedSyncs.removeAll(keepingCapacity: true)
+
                 let fitScale = computeFitScale(in: view)
                 let maxZoom = maxZoomScale(in: view)
-                let clampedZoom = max(1.0, min(maxZoom, nextParent.zoomScale))
+                let clampedZoom = max(1.0, min(maxZoom, incomingZoom))
                 let clampedPan = (clampedZoom <= 1.005)
                     ? .zero
-                    : clampPan(nextParent.panOffset, zoom: clampedZoom, fitScale: fitScale)
+                    : clampPan(incomingPan, zoom: clampedZoom, fitScale: fitScale)
                 currentZoom = clampedZoom
                 currentPan = clampedPan
-                lastSyncedZoom = nextParent.zoomScale
-                lastSyncedPan = nextParent.panOffset
+                lastSyncedZoom = clampedZoom
+                lastSyncedPan = clampedPan
             }
         }
 
@@ -352,6 +330,11 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
         func tearDown() {
             trailingSyncTask?.cancel()
             trailingSyncTask = nil
+            fallbackUploadTask?.cancel()
+            fallbackUploadTask = nil
+            fallbackUploadGeneration &+= 1
+            unacknowledgedSyncs.removeAll(keepingCapacity: false)
+            peakingRenderTarget = nil
             resetTileState()
             activePyramidDirectory = nil
             activeManifest = nil
@@ -524,8 +507,15 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
 
         private func commitBindingSync(at timestamp: CFAbsoluteTime) {
             lastSyncTime = timestamp
+            syncGeneration &+= 1
             lastSyncedZoom = currentZoom
             lastSyncedPan = currentPan
+            unacknowledgedSyncs.append(
+                PendingBindingSync(generation: syncGeneration, zoom: currentZoom, pan: currentPan)
+            )
+            if unacknowledgedSyncs.count > 16 {
+                unacknowledgedSyncs.removeFirst(unacknowledgedSyncs.count - 16)
+            }
             parent.zoomScale = currentZoom
             parent.panOffset = currentPan
         }
@@ -553,13 +543,65 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
             view.needsDisplay = true
         }
 
+        /// Returns a lazily allocated offscreen `.rgba16Float` render target matching `view.drawableSize`
+        /// for seamless screen-space Sobel focus peaking across tile and mip boundaries.
+        private func resolvePeakingRenderTarget(width: Int, height: Int) -> MTLTexture? {
+            let clampedW = max(1, min(TextureUploadHelper.maxMetalTextureDimension, width))
+            let clampedH = max(1, min(TextureUploadHelper.maxMetalTextureDimension, height))
+            if let existing = peakingRenderTarget,
+               existing.width == clampedW,
+               existing.height == clampedH {
+                return existing
+            }
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float,
+                width: clampedW,
+                height: clampedH,
+                mipmapped: false
+            )
+            desc.usage = [.renderTarget, .shaderRead]
+            desc.storageMode = .private
+            let created = parent.metalContext.device.makeTexture(descriptor: desc)
+            peakingRenderTarget = created
+            return created
+        }
+
         /// Encodes a back-to-front Display P3 frame: fallback preview -> cached coarser mip tiles -> cached desired-level tiles.
+        ///
+        /// When `focusPeaking` is enabled, composites the tiled layers into an offscreen `.rgba16Float`
+        /// target first and runs Sobel focus peaking in a single screen-space post-pass so tile and mip
+        /// boundaries produce zero artificial grid lines.
         public func draw(in view: MTKView) {
             guard view.drawableSize.width >= 1.0, view.drawableSize.height >= 1.0 else { return }
             guard let drawable = view.currentDrawable,
-                  let rpd = view.currentRenderPassDescriptor,
-                  let commandBuffer = parent.metalContext.commandQueue.makeCommandBuffer(),
-                  let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else {
+                  let viewRPD = view.currentRenderPassDescriptor,
+                  let commandBuffer = parent.metalContext.commandQueue.makeCommandBuffer() else {
+                return
+            }
+
+            let drawableW = max(1, Int(view.drawableSize.width.rounded()))
+            let drawableH = max(1, Int(view.drawableSize.height.rounded()))
+            let useScreenSpacePeaking = parent.focusPeaking
+            let offscreenTarget: MTLTexture? = useScreenSpacePeaking
+                ? resolvePeakingRenderTarget(width: drawableW, height: drawableH)
+                : nil
+            if !useScreenSpacePeaking {
+                peakingRenderTarget = nil
+            }
+
+            let sceneRPD: MTLRenderPassDescriptor
+            if let target = offscreenTarget {
+                let rpd = MTLRenderPassDescriptor()
+                rpd.colorAttachments[0].texture = target
+                rpd.colorAttachments[0].loadAction = .clear
+                rpd.colorAttachments[0].storeAction = .store
+                rpd.colorAttachments[0].clearColor = view.clearColor
+                sceneRPD = rpd
+            } else {
+                sceneRPD = viewRPD
+            }
+
+            guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: sceneRPD) else {
                 return
             }
 
@@ -569,17 +611,21 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                 : clampPan(currentPan, zoom: currentZoom, fitScale: fitScale)
             let halfExtent = fitScale * currentZoom
             let exposureEV = parent.exposureEV
-            let focusPeakingWeight: Float = parent.focusPeaking ? 0.85 : 0.0
+            let tilePassFocusPeaking: Float = (offscreenTarget != nil) ? 0.0 : (parent.focusPeaking ? 0.85 : 0.0)
+            let seamOverlapNDC = SIMD2<Float>(
+                0.5 / max(Float(drawableW), 1.0),
+                0.5 / max(Float(drawableH), 1.0)
+            )
 
             encoder.setRenderPipelineState(parent.metalContext.viewportPipeline)
 
-            // Pass 1: Full-image fallback layer prevents blank or black gaps while high-res tiles stream in.
+            // Pass 1: Full-image mipmapped fallback layer prevents blank or black gaps while high-res tiles stream in.
             if let fallbackTex = fallbackTexture {
                 var uniforms = ViewportUniforms(
                     scale: halfExtent,
                     pan: clampedPan,
                     exposureEV: exposureEV,
-                    focusPeaking: focusPeakingWeight,
+                    focusPeaking: tilePassFocusPeaking,
                     texelSize: SIMD2<Float>(
                         1.0 / Float(max(fallbackTex.width, 1)),
                         1.0 / Float(max(fallbackTex.height, 1))
@@ -595,7 +641,16 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
             var visibleKeys = Set<TileKey>()
             var missingDesired: [(key: TileKey, distSq: Float)] = []
 
-            if let manifest = activeManifest, activePyramidDirectory != nil {
+            if let manifest = activeManifest,
+               activePyramidDirectory != nil,
+               manifest.tileSize > 0,
+               manifest.levelCount > 0,
+               manifest.width > 0,
+               manifest.height > 0,
+               halfExtent.x > 1e-6,
+               halfExtent.y > 1e-6,
+               halfExtent.x.isFinite,
+               halfExtent.y.isFinite {
                 accessTick &+= 1
                 let tick = accessTick
                 let viewW = max(Float(view.drawableSize.width), 1.0)
@@ -609,7 +664,8 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                 let vMin = max(0.0, (1.0 - ( 1.0 - clampedPan.y) / halfExtent.y) * 0.5)
                 let vMax = min(1.0, (1.0 - (-1.0 - clampedPan.y) / halfExtent.y) * 0.5)
 
-                if uMax > uMin && vMax > vMin {
+                if uMin.isFinite && uMax.isFinite && vMin.isFinite && vMax.isFinite
+                    && uMax > uMin && vMax > vMin {
                     // Draw any cached coarser levels from coarsest down to desiredLevel + 1.
                     if desiredLevel + 1 < manifest.levelCount {
                         for level in stride(from: manifest.levelCount - 1, through: desiredLevel + 1, by: -1) {
@@ -620,6 +676,7 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                                 vMin: vMin, vMax: vMax,
                                 halfExtent: halfExtent,
                                 clampedPan: clampedPan,
+                                seamOverlapNDC: seamOverlapNDC,
                                 tick: tick
                             )
                             for entry in entries {
@@ -628,7 +685,7 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                                     entry,
                                     encoder: encoder,
                                     exposureEV: exposureEV,
-                                    focusPeaking: focusPeakingWeight
+                                    focusPeaking: tilePassFocusPeaking
                                 )
                             }
                         }
@@ -636,54 +693,86 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
 
                     // Draw cached desired-level tiles and queue missing visible tiles closest to center first.
                     let dims = manifest.levelDimensions(level: desiredLevel)
-                    let tileSizeF = Float(manifest.tileSize)
-                    let colStart = max(0, min(dims.cols - 1, Int(floor((uMin * Float(dims.width)) / tileSizeF))))
-                    let colEnd = max(0, min(dims.cols - 1, Int(floor(max(0.0, uMax * Float(dims.width) - 1e-4) / tileSizeF))))
-                    let rowStart = max(0, min(dims.rows - 1, Int(floor((vMin * Float(dims.height)) / tileSizeF))))
-                    let rowEnd = max(0, min(dims.rows - 1, Int(floor(max(0.0, vMax * Float(dims.height) - 1e-4) / tileSizeF))))
+                    if let bounds = visibleTileBounds(
+                        dims: dims,
+                        tileSize: manifest.tileSize,
+                        uMin: uMin, uMax: uMax,
+                        vMin: vMin, vMax: vMax
+                    ) {
+                        let centerPxX = ((uMin + uMax) * 0.5) * Float(dims.width)
+                        let centerPxY = ((vMin + vMax) * 0.5) * Float(dims.height)
 
-                    let centerPxX = ((uMin + uMax) * 0.5) * Float(dims.width)
-                    let centerPxY = ((vMin + vMax) * 0.5) * Float(dims.height)
-
-                    for row in rowStart...rowEnd {
-                        for col in colStart...colEnd {
-                            let key = TileKey(level: desiredLevel, col: col, row: row)
-                            visibleKeys.insert(key)
-                            if var cached = tileCache[key] {
-                                cached.lastUsedTick = tick
-                                tileCache[key] = cached
-                                let entry = makeTileDrawEntry(
-                                    key: key,
-                                    texture: cached.texture,
-                                    dims: dims,
-                                    tileSize: manifest.tileSize,
-                                    halfExtent: halfExtent,
-                                    clampedPan: clampedPan
-                                )
-                                encodeTileQuad(
-                                    entry,
-                                    encoder: encoder,
-                                    exposureEV: exposureEV,
-                                    focusPeaking: focusPeakingWeight
-                                )
-                            } else if !failedKeys.contains(key) {
-                                let x0 = Float(col * manifest.tileSize)
-                                let x1 = Float(min(dims.width, (col + 1) * manifest.tileSize))
-                                let y0 = Float(row * manifest.tileSize)
-                                let y1 = Float(min(dims.height, (row + 1) * manifest.tileSize))
-                                let dx = ((x0 + x1) * 0.5) - centerPxX
-                                let dy = ((y0 + y1) * 0.5) - centerPxY
-                                missingDesired.append((key: key, distSq: dx * dx + dy * dy))
+                        for row in bounds.rowStart...bounds.rowEnd {
+                            for col in bounds.colStart...bounds.colEnd {
+                                let key = TileKey(level: desiredLevel, col: col, row: row)
+                                visibleKeys.insert(key)
+                                if var cached = tileCache[key] {
+                                    cached.lastUsedTick = tick
+                                    tileCache[key] = cached
+                                    let entry = makeTileDrawEntry(
+                                        key: key,
+                                        texture: cached.texture,
+                                        dims: dims,
+                                        tileSize: manifest.tileSize,
+                                        halfExtent: halfExtent,
+                                        clampedPan: clampedPan,
+                                        seamOverlapNDC: seamOverlapNDC
+                                    )
+                                    encodeTileQuad(
+                                        entry,
+                                        encoder: encoder,
+                                        exposureEV: exposureEV,
+                                        focusPeaking: tilePassFocusPeaking
+                                    )
+                                } else if !failedKeys.contains(key) {
+                                    let x0 = Float(col * manifest.tileSize)
+                                    let x1 = Float(min(dims.width, (col + 1) * manifest.tileSize))
+                                    let y0 = Float(row * manifest.tileSize)
+                                    let y1 = Float(min(dims.height, (row + 1) * manifest.tileSize))
+                                    let dx = ((x0 + x1) * 0.5) - centerPxX
+                                    let dy = ((y0 + y1) * 0.5) - centerPxY
+                                    missingDesired.append((key: key, distSq: dx * dx + dy * dy))
+                                }
                             }
                         }
                     }
                 }
             }
 
-            lastVisibleKeys = visibleKeys
             encoder.endEncoding()
+
+            // Screen-space focus-peaking post-pass across the continuous composited frame.
+            if let target = offscreenTarget,
+               let postEncoder = commandBuffer.makeRenderCommandEncoder(descriptor: viewRPD) {
+                var postUniforms = ViewportUniforms(
+                    scale: SIMD2<Float>(1.0, 1.0),
+                    pan: .zero,
+                    exposureEV: 0.0,
+                    focusPeaking: 0.85,
+                    texelSize: SIMD2<Float>(
+                        1.0 / Float(max(target.width, 1)),
+                        1.0 / Float(max(target.height, 1))
+                    )
+                )
+                postEncoder.setRenderPipelineState(parent.metalContext.viewportPipeline)
+                postEncoder.setVertexBytes(&postUniforms, length: MemoryLayout<ViewportUniforms>.stride, index: 0)
+                postEncoder.setFragmentBytes(&postUniforms, length: MemoryLayout<ViewportUniforms>.stride, index: 0)
+                postEncoder.setFragmentTexture(target, index: 0)
+                postEncoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+                postEncoder.endEncoding()
+            }
+
+            lastVisibleKeys = visibleKeys
             commandBuffer.present(drawable)
             commandBuffer.commit()
+
+            // Cancel any off-screen in-flight tile decodes immediately so visible tiles win decode slots on pan/zoom.
+            if !inFlightTasks.isEmpty {
+                let offscreenKeys = inFlightTasks.keys.filter { !visibleKeys.contains($0) }
+                for staleKey in offscreenKeys {
+                    inFlightTasks.removeValue(forKey: staleKey)?.cancel()
+                }
+            }
 
             if !missingDesired.isEmpty {
                 missingDesired.sort { $0.distSq < $1.distSq }
@@ -696,6 +785,35 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
             }
         }
 
+        /// Computes clamped, non-empty visible tile index bounds, returning `nil` on degenerate inputs
+        /// so `Range` bounds can never trap (`lowerBound <= upperBound`).
+        private func visibleTileBounds(
+            dims: (width: Int, height: Int, cols: Int, rows: Int),
+            tileSize: Int,
+            uMin: Float, uMax: Float,
+            vMin: Float, vMax: Float
+        ) -> (colStart: Int, colEnd: Int, rowStart: Int, rowEnd: Int)? {
+            guard tileSize > 0,
+                  dims.width > 0, dims.height > 0,
+                  dims.cols > 0, dims.rows > 0,
+                  uMin.isFinite, uMax.isFinite, vMin.isFinite, vMax.isFinite,
+                  uMax > uMin, vMax > vMin else {
+                return nil
+            }
+            let tileSizeF = Float(tileSize)
+            let rawColStart = Int(floor((uMin * Float(dims.width)) / tileSizeF))
+            let rawColEnd = Int(floor(max(0.0, uMax * Float(dims.width) - 1e-4) / tileSizeF))
+            let rawRowStart = Int(floor((vMin * Float(dims.height)) / tileSizeF))
+            let rawRowEnd = Int(floor(max(0.0, vMax * Float(dims.height) - 1e-4) / tileSizeF))
+
+            let colStart = max(0, min(dims.cols - 1, rawColStart))
+            let colEnd = max(colStart, min(dims.cols - 1, rawColEnd))
+            let rowStart = max(0, min(dims.rows - 1, rawRowStart))
+            let rowEnd = max(rowStart, min(dims.rows - 1, rawRowEnd))
+            guard colStart <= colEnd, rowStart <= rowEnd else { return nil }
+            return (colStart, colEnd, rowStart, rowEnd)
+        }
+
         private func collectCachedVisibleTiles(
             level: Int,
             manifest: PanoramaTilePyramidManifest,
@@ -703,18 +821,22 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
             vMin: Float, vMax: Float,
             halfExtent: SIMD2<Float>,
             clampedPan: SIMD2<Float>,
+            seamOverlapNDC: SIMD2<Float>,
             tick: UInt64
         ) -> [TileDrawEntry] {
             let dims = manifest.levelDimensions(level: level)
-            let tileSizeF = Float(manifest.tileSize)
-            let colStart = max(0, min(dims.cols - 1, Int(floor((uMin * Float(dims.width)) / tileSizeF))))
-            let colEnd = max(0, min(dims.cols - 1, Int(floor(max(0.0, uMax * Float(dims.width) - 1e-4) / tileSizeF))))
-            let rowStart = max(0, min(dims.rows - 1, Int(floor((vMin * Float(dims.height)) / tileSizeF))))
-            let rowEnd = max(0, min(dims.rows - 1, Int(floor(max(0.0, vMax * Float(dims.height) - 1e-4) / tileSizeF))))
+            guard let bounds = visibleTileBounds(
+                dims: dims,
+                tileSize: manifest.tileSize,
+                uMin: uMin, uMax: uMax,
+                vMin: vMin, vMax: vMax
+            ) else {
+                return []
+            }
 
             var entries: [TileDrawEntry] = []
-            for row in rowStart...rowEnd {
-                for col in colStart...colEnd {
+            for row in bounds.rowStart...bounds.rowEnd {
+                for col in bounds.colStart...bounds.colEnd {
                     let key = TileKey(level: level, col: col, row: row)
                     if var cached = tileCache[key] {
                         cached.lastUsedTick = tick
@@ -726,7 +848,8 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                                 dims: dims,
                                 tileSize: manifest.tileSize,
                                 halfExtent: halfExtent,
-                                clampedPan: clampedPan
+                                clampedPan: clampedPan,
+                                seamOverlapNDC: seamOverlapNDC
                             )
                         )
                     }
@@ -741,7 +864,8 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
             dims: (width: Int, height: Int, cols: Int, rows: Int),
             tileSize: Int,
             halfExtent: SIMD2<Float>,
-            clampedPan: SIMD2<Float>
+            clampedPan: SIMD2<Float>,
+            seamOverlapNDC: SIMD2<Float>
         ) -> TileDrawEntry {
             let x0 = key.col * tileSize
             let x1 = min(dims.width, x0 + tileSize)
@@ -756,9 +880,18 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
             let v1 = Float(y1) / lhF
 
             let ndcLeft = (-1.0 + 2.0 * u0) * halfExtent.x + clampedPan.x
-            let ndcRight = (-1.0 + 2.0 * u1) * halfExtent.x + clampedPan.x
+            var ndcRight = (-1.0 + 2.0 * u1) * halfExtent.x + clampedPan.x
             let ndcTop = (1.0 - 2.0 * v0) * halfExtent.y + clampedPan.y
-            let ndcBottom = (1.0 - 2.0 * v1) * halfExtent.y + clampedPan.y
+            var ndcBottom = (1.0 - 2.0 * v1) * halfExtent.y + clampedPan.y
+
+            // Overlap interior tile boundaries by ~0.25 screen pixel so floating-point rounding never
+            // opens a 1-px seam crack between adjacent tile quads.
+            if x1 < dims.width {
+                ndcRight += seamOverlapNDC.x
+            }
+            if y1 < dims.height {
+                ndcBottom -= seamOverlapNDC.y
+            }
 
             return TileDrawEntry(
                 key: key,
@@ -822,7 +955,12 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                         guard let source = CGImageSourceCreateWithURL(tileURL as CFURL, options),
                               let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options),
                               !Task.isCancelled,
-                              let tex = Self.makeBGRA8Texture(from: cgImage, metalContext: metalContext) else {
+                              let tex = TextureUploadHelper.makeBGRA8Texture(
+                                  from: cgImage,
+                                  metalContext: metalContext,
+                                  interpolationQuality: .none,
+                                  mipmapped: false
+                              ) else {
                             return nil
                         }
                         return SendableTexture(tex)
@@ -837,11 +975,13 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                     }
                     guard let self else { return }
                     guard generation == self.activeGeneration else { return }
-                    self.inFlightTasks.removeValue(forKey: candidate)
+                    if !Task.isCancelled {
+                        self.inFlightTasks.removeValue(forKey: candidate)
+                    }
 
                     if let sendable = decoded {
                         let tex = sendable.texture
-                        let byteSize = max(tex.allocatedSize, tex.width * tex.height * 4)
+                        let byteSize = TextureCache.estimatedByteSize(for: tex)
                         self.accessTick &+= 1
                         if let existing = self.tileCache.removeValue(forKey: candidate) {
                             self.cacheBytes -= existing.byteSize
@@ -858,7 +998,7 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                         self.failedKeys.insert(candidate)
                     }
 
-                    if let activeView = view ?? self.currentView {
+                    if !Task.isCancelled, let activeView = view ?? self.currentView {
                         self.pumpDecodeQueue(for: activeView)
                     }
                 }
@@ -894,116 +1034,6 @@ public struct MetalTiledImageViewport: NSViewRepresentable {
                 }
                 cacheBytes = max(0, cacheBytes - removed.byteSize)
             }
-        }
-
-        /// Rasterizes a `CGImage` into a non-mipmapped Display P3 `.bgra8Unorm` Unified-Memory `MTLTexture`.
-        private nonisolated static func makeBGRA8Texture(
-            from cgImage: CGImage,
-            metalContext: MetalContext
-        ) -> MTLTexture? {
-            let srcW = cgImage.width
-            let srcH = cgImage.height
-            guard srcW >= 1, srcH >= 1 else { return nil }
-
-            let device = metalContext.device
-            let maxTextureDim = 16_384
-            let maxSide = max(srcW, srcH)
-            let dstW: Int
-            let dstH: Int
-            let scaled: Bool
-            if maxSide > maxTextureDim {
-                let scale = Double(maxTextureDim) / Double(maxSide)
-                dstW = max(1, Int((Double(srcW) * scale).rounded()))
-                dstH = max(1, Int((Double(srcH) * scale).rounded()))
-                scaled = true
-            } else {
-                dstW = srcW
-                dstH = srcH
-                scaled = false
-            }
-
-            let linearAlign = device.minimumLinearTextureAlignment(for: .bgra8Unorm)
-            let bufferAlign = device.minimumTextureBufferAlignment(for: .bgra8Unorm)
-            let rowAlignment = max(64, max(linearAlign, bufferAlign))
-            let unalignedRowBytes = dstW * 4
-            let rowBytes = ((unalignedRowBytes + rowAlignment - 1) / rowAlignment) * rowAlignment
-            let imageBytes = rowBytes * dstH
-            let pageSize = max(4_096, Int(getpagesize()))
-            let alignedBufferLength = ((imageBytes + pageSize - 1) / pageSize) * pageSize
-
-            let desc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .bgra8Unorm,
-                width: dstW,
-                height: dstH,
-                mipmapped: false
-            )
-            desc.usage = .shaderRead
-            desc.storageMode = .shared
-
-            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-
-            if let sharedBuffer = device.makeBuffer(length: alignedBufferLength, options: .storageModeShared) {
-                let ptr = sharedBuffer.contents()
-                guard let ctx = CGContext(
-                    data: ptr,
-                    width: dstW,
-                    height: dstH,
-                    bitsPerComponent: 8,
-                    bytesPerRow: rowBytes,
-                    space: metalContext.displayP3ColorSpace,
-                    bitmapInfo: bitmapInfo
-                ) else {
-                    return nil
-                }
-                ctx.interpolationQuality = scaled ? .high : .none
-                ctx.setBlendMode(.copy)
-                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
-
-                if let zeroCopyTexture = sharedBuffer.makeTexture(
-                    descriptor: desc,
-                    offset: 0,
-                    bytesPerRow: rowBytes
-                ) {
-                    return zeroCopyTexture
-                }
-
-                guard let texture = device.makeTexture(descriptor: desc) else { return nil }
-                texture.replace(
-                    region: MTLRegionMake2D(0, 0, dstW, dstH),
-                    mipmapLevel: 0,
-                    withBytes: ptr,
-                    bytesPerRow: rowBytes
-                )
-                return texture
-            }
-
-            guard let texture = device.makeTexture(descriptor: desc) else { return nil }
-            var staging = [UInt8](repeating: 0, count: imageBytes)
-            let ok = staging.withUnsafeMutableBytes { rawBuf -> Bool in
-                guard let baseAddress = rawBuf.baseAddress,
-                      let ctx = CGContext(
-                          data: baseAddress,
-                          width: dstW,
-                          height: dstH,
-                          bitsPerComponent: 8,
-                          bytesPerRow: rowBytes,
-                          space: metalContext.displayP3ColorSpace,
-                          bitmapInfo: bitmapInfo
-                      ) else {
-                    return false
-                }
-                ctx.interpolationQuality = scaled ? .high : .none
-                ctx.setBlendMode(.copy)
-                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
-                texture.replace(
-                    region: MTLRegionMake2D(0, 0, dstW, dstH),
-                    mipmapLevel: 0,
-                    withBytes: baseAddress,
-                    bytesPerRow: rowBytes
-                )
-                return true
-            }
-            return ok ? texture : nil
         }
     }
 }

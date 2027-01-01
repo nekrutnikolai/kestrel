@@ -1,9 +1,11 @@
 import CryptoKit
 import Foundation
+import os
 
 /// Recursively scans local folders and SD cards for RAW and standard photographic files,
 /// extracting Tier 1 EXIF metadata with bounded concurrency and cancellation support.
 public struct FolderScanner: Sendable {
+    private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "FolderScanner")
     /// Maximum number of files inspected concurrently during a folder scan.
     public let maxConcurrentFiles: Int
 
@@ -51,7 +53,7 @@ public struct FolderScanner: Sendable {
         guard !candidateURLs.isEmpty else { return [] }
 
         let limit = min(maxConcurrentFiles, candidateURLs.count)
-        return try await withThrowingTaskGroup(of: PhotoAsset.self, returning: [PhotoAsset].self) { group in
+        var results = try await withThrowingTaskGroup(of: PhotoAsset?.self, returning: [PhotoAsset].self) { group in
             var nextIndex = 0
 
             for _ in 0..<limit {
@@ -59,27 +61,79 @@ public struct FolderScanner: Sendable {
                 nextIndex += 1
                 group.addTask {
                     try Task.checkCancellation()
-                    return try Self.inspectFile(at: url)
+                    return Self.inspectFileIgnoringReadErrors(at: url)
                 }
             }
 
-            var results: [PhotoAsset] = []
-            results.reserveCapacity(candidateURLs.count)
+            var collected: [PhotoAsset] = []
+            collected.reserveCapacity(candidateURLs.count)
 
-            while let asset = try await group.next() {
-                results.append(asset)
+            while let maybeAsset = try await group.next() {
+                if let asset = maybeAsset {
+                    collected.append(asset)
+                }
                 if nextIndex < candidateURLs.count {
                     let url = candidateURLs[nextIndex]
                     nextIndex += 1
                     group.addTask {
                         try Task.checkCancellation()
-                        return try Self.inspectFile(at: url)
+                        return Self.inspectFileIgnoringReadErrors(at: url)
                     }
                 }
             }
 
-            results.sort(by: PhotoAsset.chronologicalOrder)
-            return results
+            return collected
+        }
+
+        // Deterministic chronological order, disambiguating byte-identical copies in separate subfolders.
+        results.sort { lhs, rhs in
+            if lhs.metadata.captureDate != rhs.metadata.captureDate {
+                return PhotoAsset.chronologicalOrder(lhs, rhs)
+            }
+            return Self.originPath(for: lhs) < Self.originPath(for: rhs)
+        }
+        var seenIDs = Set<String>(minimumCapacity: results.count)
+        for idx in results.indices {
+            let asset = results[idx]
+            if seenIDs.insert(asset.id).inserted {
+                continue
+            }
+            let pathDigest = SHA256.hash(data: Data(Self.originPath(for: asset).utf8))
+                .prefix(4)
+                .map { String(format: "%02x", $0) }
+                .joined()
+            var disambiguated = "\(asset.id)-\(pathDigest)"
+            var counter = 2
+            while !seenIDs.insert(disambiguated).inserted {
+                disambiguated = "\(asset.id)-\(pathDigest)-\(counter)"
+                counter += 1
+            }
+            results[idx] = PhotoAsset(
+                id: disambiguated,
+                filename: asset.filename,
+                origin: asset.origin,
+                metadata: asset.metadata
+            )
+        }
+        results.sort(by: PhotoAsset.chronologicalOrder)
+        return results
+    }
+
+    private static func originPath(for asset: PhotoAsset) -> String {
+        switch asset.origin {
+        case let .localFile(url):
+            return url.path
+        case let .photoLibrary(localIdentifier):
+            return localIdentifier
+        }
+    }
+
+    private static func inspectFileIgnoringReadErrors(at url: URL) -> PhotoAsset? {
+        do {
+            return try inspectFile(at: url)
+        } catch {
+            logger.warning("Skipping unreadable file \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
         }
     }
 

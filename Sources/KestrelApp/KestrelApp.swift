@@ -46,8 +46,9 @@ final class KestrelAppDelegate: NSObject, NSApplicationDelegate {
         switch alert.runModal() {
         case .alertFirstButtonReturn:
             Task { @MainActor in
-                _ = await appState.commitStagedPhotoDeletions()
-                sender.reply(toApplicationShouldTerminate: true)
+                let deletedCount = await appState.commitStagedPhotoDeletions()
+                let shouldTerminate = deletedCount > 0 || appState.stagedPhotoDeletionCount == 0
+                sender.reply(toApplicationShouldTerminate: shouldTerminate)
             }
             return .terminateLater
         case .alertSecondButtonReturn:
@@ -163,6 +164,35 @@ struct KestrelApp: App {
                 }
                 .keyboardShortcut("1", modifiers: [.command, .option])
 
+                Button("Zoom In") {
+                    let current = max(appState.zoomScale, 1.0)
+                    let maxZoom = max(16.0, appState.true100PercentZoomScale() * 2.0)
+                    let next = min(maxZoom, max(1.0, current * 1.25))
+                    appState.zoomScale = next
+                    if next > 1.05 {
+                        appState.upgradeToFullSensorIfNeeded()
+                    }
+                }
+                .keyboardShortcut("=", modifiers: [.command])
+                .disabled(appState.assets.isEmpty || appState.workspaceMode != .loupe)
+
+                Button("Zoom Out") {
+                    let current = max(appState.zoomScale, 1.0)
+                    let next = max(1.0, current / 1.25)
+                    appState.zoomScale = next
+                    if next <= 1.005 {
+                        appState.panOffset = .zero
+                    } else {
+                        let maxPan = max(0.0, next - 1.0)
+                        appState.panOffset = SIMD2<Float>(
+                            max(-maxPan, min(maxPan, appState.panOffset.x)),
+                            max(-maxPan, min(maxPan, appState.panOffset.y))
+                        )
+                    }
+                }
+                .keyboardShortcut("-", modifiers: [.command])
+                .disabled(appState.assets.isEmpty || appState.workspaceMode != .loupe)
+
                 Button("Zoom to Fit") {
                     appState.resetViewportTransform()
                 }
@@ -171,7 +201,7 @@ struct KestrelApp: App {
                 Button("Toggle Focus Peaking") {
                     appState.showFocusPeaking.toggle()
                 }
-                .keyboardShortcut("f", modifiers: [.command, .control])
+                .keyboardShortcut("f", modifiers: [.command, .option])
             }
 
             CommandMenu("Photos") {
@@ -212,7 +242,14 @@ struct KestrelApp: App {
                 Divider()
 
                 Button("Keep Only Current Frame") {
-                    appState.triggerKeepOnlySelectedInGroup(confirmLocalTrash: appState.confirmLocalTrashWithDialog)
+                    if appState.isCompareModeActive {
+                        LoupeCompareController.shared(for: appState).keepWinnerAndDeleteRest(
+                            state: appState,
+                            confirmLocalTrash: appState.confirmLocalTrashWithDialog
+                        )
+                    } else {
+                        appState.triggerKeepOnlySelectedInGroup(confirmLocalTrash: appState.confirmLocalTrashWithDialog)
+                    }
                 }
                 .keyboardShortcut(.delete, modifiers: [.option])
                 .disabled(
@@ -225,7 +262,6 @@ struct KestrelApp: App {
                 Button(appState.workspaceMode == .gallery ? "Delete Group…" : "Delete Photo…") {
                     appState.deleteSelectedPhotoOrGroup(confirmLocalTrash: appState.confirmLocalTrashWithDialog)
                 }
-                .keyboardShortcut(.delete, modifiers: [])
                 .disabled(
                     appState.assets.isEmpty
                         || appState.isAnyModalPopoverOpen

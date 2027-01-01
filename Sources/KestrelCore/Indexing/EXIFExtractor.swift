@@ -251,10 +251,13 @@ public enum EXIFExtractor {
             return nil
         }
 
-        let secFields = parts[5].split(separator: ".")
+        let rawSecondToken = parts[5]
+        let hasTrailingZ = rawSecondToken.hasSuffix("Z") || rawSecondToken.hasSuffix("z")
+        let cleanSecondToken = hasTrailingZ ? rawSecondToken.dropLast() : rawSecondToken
+        let secFields = cleanSecondToken.split(separator: ".")
         guard let second = Int(secFields[0]) else { return nil }
 
-        let timeZone = parseTimeZoneOffset(offsetString) ?? TimeZone.current
+        let timeZone = parseTimeZoneOffset(offsetString) ?? (hasTrailingZ ? TimeZone(secondsFromGMT: 0) : nil) ?? TimeZone.current
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
 

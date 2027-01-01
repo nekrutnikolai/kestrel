@@ -189,7 +189,7 @@ public enum ShootInsightsAggregator {
     /// Computes an `Insights` snapshot over the given visible groups and assets.
     ///
     /// Args:
-    ///   groups: Visible `PhotoGroup` collection (respecting active toolbar filters such as `Picked`).
+    ///   groups: Visible `PhotoGroup` collection (respecting active search filters such as `Favorites`).
     ///   assetsByID: Lookup dictionary mapping `PhotoAsset.id` to `PhotoAsset`.
     ///   predictionsByAssetID: Optional detailed `SpeciesPrediction` lookup keyed by `PhotoAsset.id`.
     ///
@@ -203,6 +203,7 @@ public enum ShootInsightsAggregator {
         guard !groups.isEmpty else { return .empty }
 
         var totalPhotos = 0
+        var nonEmptyGroupCount = 0
         var favoritePhotos = 0
         var staleGPSCount = 0
 
@@ -255,18 +256,16 @@ public enum ShootInsightsAggregator {
 
                 // 1. Group-level Species & Family Sighting tally (1 burst = 1 wildlife sighting).
                 if groupSpeciesLabel == nil {
-                    if let pred = predictionsByAssetID[member.id] {
-                        if pred.primary.isWildlife {
-                            groupSpeciesLabel = pred.primary.commonName
-                            groupScientific = pred.primary.scientificName
-                            groupTaxon = pred.primary.taxonomicGroup
-                            if let fam = pred.primary.familyName, !fam.isEmpty {
-                                groupFamilyLabel = fam
-                            } else if pred.primary.rank == .family {
-                                groupFamilyLabel = pred.primary.scientificName.isEmpty ? pred.primary.commonName : pred.primary.scientificName
-                            } else if let savedFam = member.speciesFamily, !savedFam.isEmpty {
-                                groupFamilyLabel = savedFam
-                            }
+                    if let pred = predictionsByAssetID[member.id], pred.primary.isWildlife {
+                        groupSpeciesLabel = pred.primary.commonName
+                        groupScientific = pred.primary.scientificName
+                        groupTaxon = pred.primary.taxonomicGroup
+                        if let fam = pred.primary.familyName, !fam.isEmpty {
+                            groupFamilyLabel = fam
+                        } else if pred.primary.rank == .family {
+                            groupFamilyLabel = pred.primary.scientificName.isEmpty ? pred.primary.commonName : pred.primary.scientificName
+                        } else if let savedFam = member.speciesFamily, !savedFam.isEmpty {
+                            groupFamilyLabel = savedFam
                         }
                     } else if let label = member.speciesLabel, !label.isEmpty {
                         groupSpeciesLabel = label
@@ -292,6 +291,7 @@ public enum ShootInsightsAggregator {
 
             guard let fallbackPrimary = firstMember, memberCount > 0 else { continue }
             totalPhotos &+= memberCount
+            nonEmptyGroupCount &+= 1
 
             if let speciesLabel = groupSpeciesLabel {
                 var entry = speciesMap[speciesLabel] ?? SpeciesAccum(scientificName: groupScientific, taxonGroup: groupTaxon)
@@ -340,7 +340,7 @@ public enum ShootInsightsAggregator {
         for step in coarseSteps where resolvedClusters.count > 200 {
             var merged: [String: GridAccum] = [:]
             merged.reserveCapacity(min(resolvedClusters.count, 256))
-            for (_, child) in resolvedClusters {
+            for (_, child) in resolvedClusters.sorted(by: { $0.key < $1.key }) {
                 let meanLat = child.sumLat / Double(max(child.count, 1))
                 let meanLon = child.sumLon / Double(max(child.count, 1))
                 let qLat = Int((meanLat / step).rounded())
@@ -440,7 +440,7 @@ public enum ShootInsightsAggregator {
 
         return ShootInsightsSnapshot(
             totalPhotos: totalPhotos,
-            totalGroups: groups.count,
+            totalGroups: nonEmptyGroupCount,
             favoritePhotos: favoritePhotos,
             staleGPSExcludedCount: staleGPSCount,
             mapClusters: mapClusters,

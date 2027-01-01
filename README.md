@@ -10,7 +10,7 @@
 
 **Kestrel** is a native, Apple Silicon hardware-accelerated macOS photography app for **group-first RAW triage**, **sub-8 ms arrow-key scrubbing at 100,000+ photo scale**, **Metal focus stacking**, **panorama stitching**, **biological & scene search (`⌘F`)**, and **offline Neural Engine wildlife species identification**—designed strictly around [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines).
 
-> **Status:** Production Local Release (`dist/Kestrel.app` & `dist/Kestrel-Installer.pkg`) — Built, Decoupled & Verified on Apple M2 Metal GPU + 100% Neural Engine
+> **Status:** v0.2.0 Local Release (`dist/Kestrel.app` & `dist/Kestrel-Installer.pkg`) — Built, Decoupled & Verified via `KestrelVerify` on Apple M2 Metal GPU + 100% Neural Engine
 > **Design & Code Standards:** UI follows [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines); `KestrelUI` is 100% decoupled from backend compute/ML/PhotoKit modules via `KestrelCore` contracts; Swift source code uses Google-style docstrings (`Args:`, `Returns:`, `Throws:`, `Note:`).
 
 ---
@@ -102,6 +102,8 @@ flowchart TD
 | `←` / `→` | Step previous / next photo freely backward and forward across groups in Loupe (entering Loupe automatically releases `⌘F` search text focus for uninterrupted sub-8 ms 3-tier scrubbing) |
 | `↑` / `↓` | Jump previous / next photo group |
 | `F` or `.` | Toggle **Favorite** (`♥`, synced live to Apple Photos `PHAsset.isFavorite`) |
+| `⌥⌘F` | Toggle **Focus Peaking** overlay (mip-aware Sobel edge peaking; screen-space pass on tiled panoramas) |
+| `⌘+` / `⌘-` | **Zoom In / Out** in Loupe and tiled deep-zoom panoramas |
 | `Space` or `Z` | Toggle **Fit ↔ 100% 1:1 Pixel Loupe** (pinch, `⌥`/`⌘`-scroll, and double-click `1:1` zoom anchor directly onto the mouse cursor; two-finger trackpad scroll pans smoothly while zoomed on both RAW and merged Focus Stack / Panorama canvases) |
 | `C` | Toggle **2-Up Synced 100% Compare** (**`Keep Only Winner`** or `⌥⌫` keeps the winning frame and reversibly stages/moves all other burst frames to Recently Deleted / Trash; `F` / `.` toggles Favorite; includes `Swap` & `Pin Left`; switching groups automatically exits Compare and clears the pinned candidate) |
 | `⌥⌫` (`Option+Delete`) | **Keep Only This / Keep Only Winner** — keeps the current frame (or Compare winner) and reversibly stages/moves all other frames in the active group to **Apple Photos Recently Deleted** or **macOS Finder Trash** |
@@ -120,7 +122,7 @@ flowchart TD
 Kestrel builds out of the box on Apple Silicon Macs (`arm64`, macOS 15+) using either Xcode or Apple Command Line Tools (`swift 6+`):
 
 ```bash
-# 1. Run the full verification & hardware telemetry suite (CPU, Memory, Metal GPU, 100% ANE & 100k-photo scale)
+# 1. Run the canonical verification & hardware telemetry suite (pass --require-gpu / --require-ane to fail on skips or CPU fallback)
 swift run --build-system native --disable-sandbox KestrelVerify
 
 # 2. Bundle the optimized (-O) standalone macOS app (embeds the 36,059-species BioCLIP 2.5 ANE pack when dist/model-pack is present)
@@ -136,8 +138,10 @@ open dist/Kestrel.app
 If you are building from a fresh clone without `dist/model-pack/`, you can assemble the 4-part Core ML ANE model pack and 36,059-taxon embedding bank from public BioCLIP 2.5 weights using:
 
 ```bash
-python3 docs/research/species-id/code/build_kestrel_pack.py --output dist/model-pack
+python3 docs/research/species-id/code/build_kestrel_pack.py dist/model-pack
 ```
+
+> Third-party model weight and dataset attributions for the pack are documented in [dist/model-pack/THIRD_PARTY_NOTICES.txt](dist/model-pack/THIRD_PARTY_NOTICES.txt).
 
 At runtime, `SpeciesModelPackManager` automatically discovers the model pack with zero manual configuration from:
 1. `Kestrel.app/Contents/Resources/ModelPack/` (embedded inside the app bundle)

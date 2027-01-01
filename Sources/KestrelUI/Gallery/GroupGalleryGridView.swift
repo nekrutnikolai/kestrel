@@ -780,9 +780,11 @@ private struct GroupGalleryTile: View {
         .task(id: "\(displayedAsset?.id ?? primaryAsset?.id ?? "")-\(displayedThumbnail == nil)") {
             guard displayedThumbnail == nil, let target = displayedAsset ?? primaryAsset else { return }
             state.requestThumbnailIfNeeded(for: target, isPrefetch: false)
-            // Self-healing retry while the tile remains visible on screen in case a rapid multi-page
-            // scroll jump temporarily overflowed `pendingThumbnailQueue` or background ranking switched keyframes.
-            while !Task.isCancelled && state.thumbnails[target.id] == nil {
+            // Bounded self-healing retry while the tile remains visible on screen in case a rapid
+            // multi-page scroll jump temporarily overflowed `pendingThumbnailQueue` or ranking switched keyframes.
+            var remainingAttempts = 8
+            while remainingAttempts > 0 && !Task.isCancelled && state.thumbnails[target.id] == nil {
+                remainingAttempts -= 1
                 try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled, state.thumbnails[target.id] == nil else { break }
                 state.requestThumbnailIfNeeded(for: target, isPrefetch: false)

@@ -409,14 +409,32 @@ public struct SpeciesTaxonomyBank: Sendable {
     ///   `SpeciesIDError.invalidTaxonomyBank` if no valid taxonomy/embedding files exist or dimensions mismatch.
     public static func load(from directoryURL: URL) throws -> SpeciesTaxonomyBank {
         let fm = FileManager.default
-        let manifestURL = directoryURL.appendingPathComponent("manifest.json")
-        let manifest = (try? Data(contentsOf: manifestURL)).flatMap {
-            try? JSONDecoder().decode(SpeciesModelPackManifest.self, from: $0)
+        let canonicalRoot = directoryURL.resolvingSymlinksInPath()
+
+        let manifest: SpeciesModelPackManifest?
+        let manifestURL = try validatedPackFileURL(relativePath: "manifest.json", in: canonicalRoot)
+        if fm.fileExists(atPath: manifestURL.path) {
+            let manifestData = try Data(contentsOf: manifestURL)
+            manifest = try? JSONDecoder().decode(SpeciesModelPackManifest.self, from: manifestData)
+        } else {
+            manifest = nil
         }
+
+        // Validate all manifest-referenced relative paths up front to block traversal/symlink escapes.
+        if let relTax = manifest?.taxonomyFilename {
+            _ = try validatedPackFileURL(relativePath: relTax, in: canonicalRoot)
+        }
+        if let relEmb = manifest?.embeddingsFilename {
+            _ = try validatedPackFileURL(relativePath: relEmb, in: canonicalRoot)
+        }
+        if let relGeo = manifest?.geoPriorFilename {
+            _ = try validatedPackFileURL(relativePath: relGeo, in: canonicalRoot)
+        }
+
         let dim = manifest?.embeddingDimension ?? BioCLIPNeuralEngineEncoder.embeddingDimension
 
         // Option A: Combined JSON bank (`species_bank.json`).
-        let combinedURL = directoryURL.appendingPathComponent("species_bank.json")
+        let combinedURL = try validatedPackFileURL(relativePath: "species_bank.json", in: canonicalRoot)
         if fm.fileExists(atPath: combinedURL.path) {
             let data = try Data(contentsOf: combinedURL)
             let decoded = try JSONDecoder().decode(CombinedJSONBank.self, from: data)
@@ -435,9 +453,12 @@ public struct SpeciesTaxonomyBank: Sendable {
                 taxa.append(entry.taxon)
             }
 
-            let geo = decoded.geoPrior.map {
-                OfflineGeoPriorStore(cells: $0.cells ?? [], nationalCounts: $0.nationalCounts ?? [:])
-            } ?? loadOptionalGeoPrior(in: directoryURL, manifest: manifest)
+            let geo: OfflineGeoPriorStore
+            if let inlineGeo = decoded.geoPrior {
+                geo = OfflineGeoPriorStore(cells: inlineGeo.cells ?? [], nationalCounts: inlineGeo.nationalCounts ?? [:])
+            } else {
+                geo = try loadOptionalGeoPrior(in: canonicalRoot, manifest: manifest)
+            }
 
             return try SpeciesTaxonomyBank(
                 taxa: taxa,
@@ -449,7 +470,8 @@ public struct SpeciesTaxonomyBank: Sendable {
         }
 
         // Option B: Separate `species_taxonomy.json` + binary FP16/FP32 matrix.
-        let taxonomyURL = directoryURL.appendingPathComponent(manifest?.taxonomyFilename ?? "species_taxonomy.json")
+        let taxonomyRelativePath = manifest?.taxonomyFilename ?? "species_taxonomy.json"
+        let taxonomyURL = try validatedPackFileURL(relativePath: taxonomyRelativePath, in: canonicalRoot)
         guard fm.fileExists(atPath: taxonomyURL.path) else {
             throw SpeciesIDError.invalidTaxonomyBank("No species_bank.json or species_taxonomy.json found in \(directoryURL.path).")
         }
@@ -463,13 +485,19 @@ public struct SpeciesTaxonomyBank: Sendable {
             "species_embeddings.f32"
         ].compactMap { $0 }
 
-        guard let embeddingsURL = candidateEmbeddingNames
-            .map({ directoryURL.appendingPathComponent($0) })
-            .first(where: { fm.fileExists(atPath: $0.path) }) else {
+        var resolvedEmbeddingsURL: URL?
+        for candidateName in candidateEmbeddingNames {
+            let candidateURL = try validatedPackFileURL(relativePath: candidateName, in: canonicalRoot)
+            if fm.fileExists(atPath: candidateURL.path) {
+                resolvedEmbeddingsURL = candidateURL
+                break
+            }
+        }
+        guard let embeddingsURL = resolvedEmbeddingsURL else {
             throw SpeciesIDError.invalidTaxonomyBank("No binary species embeddings file found in \(directoryURL.path).")
         }
 
-        let rawMatrixData = try Data(contentsOf: embeddingsURL)
+        let rawMatrixData = try Data(contentsOf: embeddingsURL, options: .mappedIfSafe)
         let expectedFloats = taxa.count * dim
         let matrixFloats: [Float]
 
@@ -478,22 +506,44 @@ public struct SpeciesTaxonomyBank: Sendable {
                 Array(raw.bindMemory(to: Float.self))
             }
         } else if rawMatrixData.count == expectedFloats * MemoryLayout<Float16>.size {
-            matrixFloats = rawMatrixData.withUnsafeBytes { raw in
-                let fp16 = raw.bindMemory(to: Float16.self)
-                var out = [Float](repeating: 0, count: expectedFloats)
-                for i in 0..<expectedFloats {
-                    out[i] = Float(fp16[i])
+            var out = [Float](repeating: 0, count: expectedFloats)
+            let convError: vImage_Error = rawMatrixData.withUnsafeBytes { srcRaw in
+                out.withUnsafeMutableBytes { dstRaw in
+                    guard let srcBase = srcRaw.baseAddress, let dstBase = dstRaw.baseAddress else {
+                        return kvImageNullPointerArgument
+                    }
+                    var srcBuffer = vImage_Buffer(
+                        data: UnsafeMutableRawPointer(mutating: srcBase),
+                        height: vImagePixelCount(taxa.count),
+                        width: vImagePixelCount(dim),
+                        rowBytes: dim * MemoryLayout<Float16>.stride
+                    )
+                    var dstBuffer = vImage_Buffer(
+                        data: dstBase,
+                        height: vImagePixelCount(taxa.count),
+                        width: vImagePixelCount(dim),
+                        rowBytes: dim * MemoryLayout<Float>.stride
+                    )
+                    return vImageConvert_Planar16FtoPlanarF(&srcBuffer, &dstBuffer, 0)
                 }
-                return out
             }
+            if convError != kvImageNoError {
+                rawMatrixData.withUnsafeBytes { raw in
+                    let fp16 = raw.bindMemory(to: Float16.self)
+                    for i in 0..<expectedFloats {
+                        out[i] = Float(fp16[i])
+                    }
+                }
+            }
+            matrixFloats = out
         } else {
             throw SpeciesIDError.invalidTaxonomyBank(
                 "Binary embeddings size \(rawMatrixData.count) bytes does not match \(taxa.count) × \(dim) in FP16 or FP32."
             )
         }
 
-        let geo = loadOptionalGeoPrior(in: directoryURL, manifest: manifest)
-        let negURL = directoryURL.appendingPathComponent("negative_prompts.json")
+        let geo = try loadOptionalGeoPrior(in: canonicalRoot, manifest: manifest)
+        let negURL = try validatedPackFileURL(relativePath: "negative_prompts.json", in: canonicalRoot)
         let negatives = (try? Data(contentsOf: negURL)).flatMap {
             try? JSONDecoder().decode([[Float]].self, from: $0)
         } ?? []
@@ -628,9 +678,62 @@ public struct SpeciesTaxonomyBank: Sendable {
         return bestIndex
     }
 
-    private static func loadOptionalGeoPrior(in directoryURL: URL, manifest: SpeciesModelPackManifest?) -> OfflineGeoPriorStore {
+    /// Computes cosine similarity (`vDSP_dotpr`) between a single unit-normalized crop embedding
+    /// and `taxa[taxonIndex]`'s row in `embeddingsRowMajor`.
+    public func taxonSimilarity(taxonIndex: Int, cropEmbedding: [Float]) -> Float? {
+        guard taxonIndex >= 0, taxonIndex < taxa.count, cropEmbedding.count == embeddingDimension else {
+            return nil
+        }
+        let rowOffset = taxonIndex * embeddingDimension
+        guard rowOffset + embeddingDimension <= embeddingsRowMajor.count else {
+            return nil
+        }
+        var dot: Float = 0
+        embeddingsRowMajor.withUnsafeBufferPointer { matrixPtr in
+            guard let matrixBase = matrixPtr.baseAddress else { return }
+            let taxonRow = matrixBase.advanced(by: rowOffset)
+            cropEmbedding.withUnsafeBufferPointer { embPtr in
+                guard let embBase = embPtr.baseAddress else { return }
+                vDSP_dotpr(taxonRow, 1, embBase, 1, &dot, vDSP_Length(embeddingDimension))
+            }
+        }
+        return dot.isFinite ? dot : nil
+    }
+
+    /// Validates that a manifest-referenced relative path contains no traversal/backslash/absolute prefixes
+    /// and resolves strictly inside `canonicalRoot` after symlink resolution.
+    internal static func validatedPackFileURL(relativePath: String, in rootDirectory: URL) throws -> URL {
+        let trimmed = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
+            throw SpeciesIDError.invalidTaxonomyBank("Unsafe model pack relative path '\(relativePath)'.")
+        }
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        for comp in components {
+            if comp.isEmpty || comp == "." || comp == ".." {
+                throw SpeciesIDError.invalidTaxonomyBank("Unsafe path traversal component in '\(relativePath)'.")
+            }
+        }
+
+        let canonicalRootURL = rootDirectory.resolvingSymlinksInPath()
+        let canonicalRootPath = canonicalRootURL.path
+        let requiredPrefix = canonicalRootPath.hasSuffix("/") ? canonicalRootPath : canonicalRootPath + "/"
+        let candidateURL = canonicalRootURL.appendingPathComponent(trimmed)
+        let resolvedPath = candidateURL.resolvingSymlinksInPath().path
+        guard resolvedPath.hasPrefix(requiredPrefix) else {
+            throw SpeciesIDError.invalidTaxonomyBank("Path '\(relativePath)' escapes model pack directory.")
+        }
+        return candidateURL
+    }
+
+    private static func loadOptionalGeoPrior(
+        in directoryURL: URL,
+        manifest: SpeciesModelPackManifest?
+    ) throws -> OfflineGeoPriorStore {
         let filename = manifest?.geoPriorFilename ?? "geo_prior.json"
-        let url = directoryURL.appendingPathComponent(filename)
+        let url = try validatedPackFileURL(relativePath: filename, in: directoryURL)
         guard let data = try? Data(contentsOf: url),
               let payload = try? JSONDecoder().decode(GeoPriorFilePayload.self, from: data) else {
             return OfflineGeoPriorStore()

@@ -184,6 +184,25 @@ public final class PhotosLibraryService: @unchecked Sendable {
         let metadata: EXIFMetadata
     }
 
+    private struct RAWRingState: Sendable {
+        var entries: [RecentRAWEntry] = []
+        var inUseCounts: [URL: Int] = [:]
+        var pendingRemoval: Set<URL> = []
+    }
+
+    private final class ChangeObserverBridge: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sendable {
+        weak var owner: PhotosLibraryService?
+
+        init(owner: PhotosLibraryService) {
+            self.owner = owner
+            super.init()
+        }
+
+        func photoLibraryDidChange(_ changeInstance: PHChange) {
+            owner?.handlePhotoLibraryChange(changeInstance)
+        }
+    }
+
     private struct UncheckedSendableBox<Value>: @unchecked Sendable {
         let value: Value
     }
@@ -267,7 +286,9 @@ public final class PhotosLibraryService: @unchecked Sendable {
     private let assetCache = OSAllocatedUnfairLock<BoundedAssetCache>(initialState: BoundedAssetCache())
     private let adjustmentCache = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
     private let preheatLock = OSAllocatedUnfairLock<PreheatState>(initialState: PreheatState())
-    private let rawRingLock = OSAllocatedUnfairLock<[RecentRAWEntry]>(initialState: [])
+    private let preheatQueue = DispatchQueue(label: "com.kestrel.photos.preheat", qos: .userInitiated)
+    private let rawRingLock = OSAllocatedUnfairLock<RAWRingState>(initialState: RAWRingState())
+    private let changeObserverLock = OSAllocatedUnfairLock<ChangeObserverBridge?>(initialState: nil)
     private let opticalMetadataGate = OpticalMetadataXPCGate(maxConcurrent: maxConcurrentOpticalMetadataProbes)
     private let rawRingDirectory: URL
 
@@ -283,7 +304,81 @@ public final class PhotosLibraryService: @unchecked Sendable {
     }
 
     deinit {
+        if let observer = changeObserverLock.withLock({ existing -> ChangeObserverBridge? in
+            let current = existing
+            existing = nil
+            return current
+        }) {
+            PHPhotoLibrary.shared().unregisterChangeObserver(observer)
+        }
         try? FileManager.default.removeItem(at: rawRingDirectory)
+    }
+
+    private func registerChangeObserverIfNeeded() {
+        guard currentAccessState().canRead else { return }
+        let observerToRegister: ChangeObserverBridge? = changeObserverLock.withLock { existing in
+            if existing != nil { return nil }
+            let bridge = ChangeObserverBridge(owner: self)
+            existing = bridge
+            return bridge
+        }
+        if let observerToRegister {
+            PHPhotoLibrary.shared().register(observerToRegister)
+        }
+    }
+
+    private func handlePhotoLibraryChange(_ changeInstance: PHChange) {
+        let snapshot = assetCache.withLock { cache in
+            UncheckedSendableBox(value: cache.byID)
+        }
+        var changedIDs = Set<String>()
+        var deletedIDs = Set<String>()
+        var updatedAssets: [(String, PHAsset)] = []
+
+        for (id, phAsset) in snapshot.value {
+            if let details = changeInstance.changeDetails(for: phAsset) {
+                if details.objectWasDeleted {
+                    deletedIDs.insert(id)
+                    changedIDs.insert(id)
+                } else if details.assetContentChanged {
+                    changedIDs.insert(id)
+                    if let updated = details.objectAfterChanges {
+                        updatedAssets.append((id, updated))
+                    }
+                } else if let updated = details.objectAfterChanges {
+                    updatedAssets.append((id, updated))
+                }
+            }
+        }
+
+        let deletedIDsSnapshot = deletedIDs
+        let updatedAssetsSnapshot = updatedAssets
+        let changedIDsSnapshot = changedIDs
+        if !deletedIDsSnapshot.isEmpty || !updatedAssetsSnapshot.isEmpty {
+            assetCache.withLock { cache in
+                for id in deletedIDsSnapshot {
+                    cache.byID.removeValue(forKey: id)
+                }
+                if !deletedIDsSnapshot.isEmpty {
+                    cache.order.removeAll { deletedIDsSnapshot.contains($0) }
+                }
+                for (id, asset) in updatedAssetsSnapshot {
+                    cache.byID[id] = asset
+                }
+            }
+        }
+
+        adjustmentCache.withLock { adj in
+            // Invalidate any asset reported changed/deleted, plus any cached ID without a live PHAsset proxy
+            // (so edits on evicted-proxy assets can never leave stale adjustment flags).
+            for id in changedIDsSnapshot {
+                adj.removeValue(forKey: id)
+            }
+            let orphanedIDs = adj.keys.filter { snapshot.value[$0] == nil }
+            for id in orphanedIDs {
+                adj.removeValue(forKey: id)
+            }
+        }
     }
 
     private static func sweepStaleTemporaryFiles(excluding ownRingDirectory: URL) {
@@ -417,6 +512,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
     /// instance registered with `startCachingImages`, and calls `stopCachingImagesForAllAssets()`.
     ///
     /// Safe against cancelling one-shot loads because all one-shot requests execute through `PHImageManager.default()`.
+    /// Dispatches PhotoKit XPC calls onto `preheatQueue` so callers never block on `photolibraryd`.
     private func resetPreheatWindow() {
         let existingManager = managerLock.withLock { $0 }
         let previousBox = preheatLock.withLock { state -> UncheckedSendableBox<([PHAsset], CGSize, PHImageRequestOptions?)> in
@@ -424,17 +520,20 @@ public final class PhotosLibraryService: @unchecked Sendable {
             state = PreheatState()
             return UncheckedSendableBox(value: previous)
         }
-        let (oldAssets, oldTargetSize, oldOptions) = previousBox.value
         guard let existingManager else { return }
-        if !oldAssets.isEmpty, let oldOptions, oldTargetSize.width > 0, oldTargetSize.height > 0 {
-            existingManager.stopCachingImages(
-                for: oldAssets,
-                targetSize: oldTargetSize,
-                contentMode: .aspectFit,
-                options: oldOptions
-            )
+        let boxedManager = UncheckedSendableBox(value: existingManager)
+        preheatQueue.async {
+            let (oldAssets, oldTargetSize, oldOptions) = previousBox.value
+            if !oldAssets.isEmpty, let oldOptions, oldTargetSize.width > 0, oldTargetSize.height > 0 {
+                boxedManager.value.stopCachingImages(
+                    for: oldAssets,
+                    targetSize: oldTargetSize,
+                    contentMode: .aspectFit,
+                    options: oldOptions
+                )
+            }
+            boxedManager.value.stopCachingImagesForAllAssets()
         }
-        existingManager.stopCachingImagesForAllAssets()
     }
 
     /// Releases in-memory `PHAsset` proxies, adjustment state, active `PHCachingImageManager` preheat
@@ -447,10 +546,17 @@ public final class PhotosLibraryService: @unchecked Sendable {
         adjustmentCache.withLock { cache in
             cache.removeAll()
         }
-        let ringURLs = rawRingLock.withLock { entries -> [URL] in
-            let urls = entries.map(\.cachedURL)
-            entries.removeAll()
-            return urls
+        let ringURLs = rawRingLock.withLock { state -> [URL] in
+            var immediateDeletes: [URL] = []
+            for entry in state.entries {
+                if state.inUseCounts[entry.cachedURL, default: 0] == 0 {
+                    immediateDeletes.append(entry.cachedURL)
+                } else {
+                    state.pendingRemoval.insert(entry.cachedURL)
+                }
+            }
+            state.entries.removeAll()
+            return immediateDeletes
         }
         let fm = FileManager.default
         for url in ringURLs {
@@ -478,12 +584,19 @@ public final class PhotosLibraryService: @unchecked Sendable {
             cache.trim(to: targetAssetCap)
         }
         let keepClones = keepFocusedOnly ? 1 : 0
-        let evictedURLs = rawRingLock.withLock { entries -> [URL] in
-            guard entries.count > keepClones else { return [] }
-            let dropCount = entries.count - keepClones
-            let urls = entries.prefix(dropCount).map(\.cachedURL)
-            entries.removeFirst(dropCount)
-            return urls
+        let evictedURLs = rawRingLock.withLock { state -> [URL] in
+            guard state.entries.count > keepClones else { return [] }
+            let dropCount = state.entries.count - keepClones
+            var immediateDeletes: [URL] = []
+            for entry in state.entries.prefix(dropCount) {
+                if state.inUseCounts[entry.cachedURL, default: 0] == 0 {
+                    immediateDeletes.append(entry.cachedURL)
+                } else {
+                    state.pendingRemoval.insert(entry.cachedURL)
+                }
+            }
+            state.entries.removeFirst(dropCount)
+            return immediateDeletes
         }
         let fm = FileManager.default
         for url in evictedURLs {
@@ -540,6 +653,13 @@ public final class PhotosLibraryService: @unchecked Sendable {
         }
 
         let targetSize = CGSize(width: targetPixelSize, height: targetPixelSize)
+        preheatQueue.async { [weak self] in
+            guard let self else { return }
+            self.applyPreheatWindowOnQueue(orderedUnique: orderedUnique, targetSize: targetSize)
+        }
+    }
+
+    private func applyPreheatWindowOnQueue(orderedUnique: [String], targetSize: CGSize) {
         let candidateIDsToResolve = preheatLock.withLock { state -> [String] in
             if state.targetSize != targetSize {
                 return orderedUnique
@@ -677,7 +797,16 @@ public final class PhotosLibraryService: @unchecked Sendable {
     ///   or `nil` if the asset does not exist or the task is cancelled.
     public func loadOpticalMetadata(localIdentifier: String) async -> EXIFMetadata? {
         if Task.isCancelled { return nil }
-        guard let phAsset = resolvePHAsset(localIdentifier: localIdentifier) else {
+        let cachedAsset = assetCache.withLock { $0.byID[localIdentifier] }
+        let phAsset: PHAsset?
+        if let cachedAsset {
+            phAsset = cachedAsset
+        } else {
+            phAsset = await Task.detached(priority: .userInitiated) { [weak self] in
+                self?.resolvePHAsset(localIdentifier: localIdentifier)
+            }.value
+        }
+        guard let phAsset else {
             return nil
         }
         let fallbackDate = phAsset.creationDate
@@ -720,76 +849,97 @@ public final class PhotosLibraryService: @unchecked Sendable {
         fallbackSize: (width: Int, height: Int),
         fallbackLocation: (latitude: Double, longitude: Double)?
     ) async -> EXIFMetadata? {
-        struct Gate {
+        if Task.isCancelled { return nil }
+
+        struct Gate: Sendable {
             var resumed = false
             var cancelled = false
             var requestID: PHContentEditingInputRequestID?
+            var continuation: CheckedContinuation<EXIFMetadata?, Never>?
         }
         let gate = OSAllocatedUnfairLock(initialState: Gate())
         let boxedAsset = UncheckedSendableBox(value: phAsset)
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<EXIFMetadata?, Never>) in
+                let alreadyCancelled = gate.withLock { state -> Bool in
+                    if state.cancelled {
+                        state.resumed = true
+                        return true
+                    }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+
                 let options = PHContentEditingInputRequestOptions()
                 options.isNetworkAccessAllowed = false
                 // Returning `true` prevents PhotoKit from rendering adjustments into a temporary JPEG.
                 options.canHandleAdjustmentData = { _ in true }
 
                 let reqID = boxedAsset.value.requestContentEditingInput(with: options) { input, _ in
-                    let shouldResume = gate.withLock { state -> Bool in
-                        guard !state.resumed else { return false }
+                    let cont = gate.withLock { state -> CheckedContinuation<EXIFMetadata?, Never>? in
+                        guard !state.resumed else { return nil }
                         state.resumed = true
-                        return true
+                        let saved = state.continuation
+                        state.continuation = nil
+                        return saved
                     }
-                    guard shouldResume else { return }
+                    guard let cont else { return }
 
                     guard let fileURL = input?.fullSizeImageURL else {
-                        continuation.resume(returning: nil)
+                        cont.resume(returning: nil)
                         return
                     }
 
                     DispatchQueue.global(qos: .utility).async {
                         let meta: EXIFMetadata = autoreleasepool {
-                            var headerWidth: Int?
-                            var headerHeight: Int?
-                            let sourceOpts = Self.uncachedImageSourceOptions
-                            if let imageSource = CGImageSourceCreateWithURL(fileURL as CFURL, sourceOpts),
-                               let props = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, sourceOpts) as? [CFString: Any] {
-                                headerWidth = props[kCGImagePropertyPixelWidth] as? Int
-                                headerHeight = props[kCGImagePropertyPixelHeight] as? Int
-                            }
-                            var extracted = EXIFExtractor.extract(from: fileURL)
-                            if extracted.captureDate == nil { extracted.captureDate = fallbackDate }
-                            if extracted.pixelWidth == nil {
-                                extracted.pixelWidth = headerWidth ?? (fallbackSize.width > 0 ? fallbackSize.width : nil)
-                            }
-                            if extracted.pixelHeight == nil {
-                                extracted.pixelHeight = headerHeight ?? (fallbackSize.height > 0 ? fallbackSize.height : nil)
-                            }
-                            if extracted.latitude == nil { extracted.latitude = fallbackLocation?.latitude }
-                            if extracted.longitude == nil { extracted.longitude = fallbackLocation?.longitude }
-                            return extracted
+                            Self.extractEXIFWithFallbacks(
+                                from: fileURL,
+                                fallbackDate: fallbackDate,
+                                fallbackSize: fallbackSize,
+                                fallbackLocation: fallbackLocation,
+                                forceRAW: nil,
+                                includeImageIOHeaderSize: true
+                            )
                         }
-                        continuation.resume(returning: meta)
+                        cont.resume(returning: meta)
                     }
                 }
 
-                let cancelNow = gate.withLock { state -> PHContentEditingInputRequestID? in
+                let cancelAction = gate.withLock { state -> (PHContentEditingInputRequestID?, CheckedContinuation<EXIFMetadata?, Never>?) in
                     state.requestID = reqID
-                    return state.cancelled ? reqID : nil
+                    guard state.cancelled else { return (nil, nil) }
+                    if !state.resumed, let saved = state.continuation {
+                        state.resumed = true
+                        state.continuation = nil
+                        return (reqID, saved)
+                    }
+                    return (reqID, nil)
                 }
-                if let cancelID = cancelNow {
+                if let cancelID = cancelAction.0 {
                     boxedAsset.value.cancelContentEditingInputRequest(cancelID)
                 }
+                cancelAction.1?.resume(returning: nil)
             }
         } onCancel: {
-            let cancelID = gate.withLock { state -> PHContentEditingInputRequestID? in
+            let cancelAction = gate.withLock { state -> (PHContentEditingInputRequestID?, CheckedContinuation<EXIFMetadata?, Never>?) in
                 state.cancelled = true
-                return state.requestID
+                let reqID = state.requestID
+                if !state.resumed, let saved = state.continuation {
+                    state.resumed = true
+                    state.continuation = nil
+                    return (reqID, saved)
+                }
+                return (reqID, nil)
             }
-            if let cancelID {
+            if let cancelID = cancelAction.0 {
                 boxedAsset.value.cancelContentEditingInputRequest(cancelID)
             }
+            cancelAction.1?.resume(returning: nil)
         }
     }
 
@@ -807,7 +957,11 @@ public final class PhotosLibraryService: @unchecked Sendable {
     ///   The resulting `PhotosAccessState` after the user responds to the system prompt.
     public func requestAccess() async -> PhotosAccessState {
         let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        return PhotosAccessState(status)
+        let state = PhotosAccessState(status)
+        if state.canRead {
+            registerChangeObserverIfNeeded()
+        }
+        return state
     }
 
     /// Fetches curated Smart Albums (All Photos, RAW, Favorites, Panoramas) and user albums off the main actor.
@@ -830,6 +984,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
         guard currentAccessState().canRead else {
             throw PhotosServiceError.unauthorized
         }
+        registerChangeObserverIfNeeded()
 
         return try await Task.detached(priority: .userInitiated) {
             try autoreleasepool {
@@ -924,6 +1079,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
         guard currentAccessState().canRead else {
             throw PhotosServiceError.unauthorized
         }
+        registerChangeObserverIfNeeded()
 
         return try await Task.detached(priority: .userInitiated) {
             try autoreleasepool {
@@ -1070,16 +1226,30 @@ public final class PhotosLibraryService: @unchecked Sendable {
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = allowNetworkAccess
 
-        struct Gate {
+        struct Gate: Sendable {
             var resumed = false
             var cancelled = false
             var stopFurtherCallbacks = false
             var requestID: PHImageRequestID?
+            var continuation: CheckedContinuation<CGImage, Error>?
         }
         let gate = OSAllocatedUnfairLock(initialState: Gate())
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CGImage, Error>) in
+                let alreadyCancelled = gate.withLock { state -> Bool in
+                    if state.cancelled {
+                        state.resumed = true
+                        return true
+                    }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+
                 let reqID = manager.requestImage(
                     for: phAsset,
                     targetSize: targetSize,
@@ -1092,27 +1262,32 @@ public final class PhotosLibraryService: @unchecked Sendable {
 
                     // Never ignore error or cancel callbacks even when `isDegraded` is set (prevents continuation leak).
                     if !isCancelled && error == nil && isDegraded {
+                        // Never accept a nil degraded callback; wait for the next image delivery.
+                        guard let nsImage = image else {
+                            return
+                        }
                         if !fastFormat {
                             return
                         }
-                        if isLargeScrubPreview {
-                            guard let nsImage = image,
-                                  Self.maxPixelDimension(of: nsImage) >= Self.minScrubOpportunisticDimension else {
-                                return
-                            }
+                        if isLargeScrubPreview,
+                           Self.maxPixelDimension(of: nsImage) < Self.minScrubOpportunisticDimension {
+                            return
                         }
                     }
 
-                    let claim = gate.withLock { state -> (shouldResume: Bool, earlyCancelID: PHImageRequestID?, wasTaskCancelled: Bool) in
-                        guard !state.resumed else { return (false, nil, state.cancelled) }
+                    let claim = gate.withLock { state -> (continuation: CheckedContinuation<CGImage, Error>?, earlyCancelID: PHImageRequestID?, wasTaskCancelled: Bool) in
+                        guard !state.resumed, let saved = state.continuation else {
+                            return (nil, nil, state.cancelled)
+                        }
                         state.resumed = true
+                        state.continuation = nil
                         if isDegraded && !isCancelled && error == nil {
                             state.stopFurtherCallbacks = true
-                            return (true, state.requestID, state.cancelled)
+                            return (saved, state.requestID, state.cancelled)
                         }
-                        return (true, nil, state.cancelled)
+                        return (saved, nil, state.cancelled)
                     }
-                    guard claim.shouldResume else { return }
+                    guard let cont = claim.continuation else { return }
 
                     if let earlyCancelID = claim.earlyCancelID {
                         manager.cancelImageRequest(earlyCancelID)
@@ -1120,22 +1295,22 @@ public final class PhotosLibraryService: @unchecked Sendable {
 
                     if isCancelled {
                         if claim.wasTaskCancelled {
-                            continuation.resume(throwing: CancellationError())
+                            cont.resume(throwing: CancellationError())
                         } else {
                             // Spurious PhotoKit internal cancel (not initiated by Swift Task cancellation):
                             // report as retryable `PhotosServiceError` so batch loops never treat it as user cancel.
-                            continuation.resume(
+                            cont.resume(
                                 throwing: PhotosServiceError.imageDataUnavailable("PhotoKit cancelled image request")
                             )
                         }
                         return
                     }
                     if let error {
-                        continuation.resume(throwing: PhotosServiceError.imageDataUnavailable(error.localizedDescription))
+                        cont.resume(throwing: PhotosServiceError.imageDataUnavailable(error.localizedDescription))
                         return
                     }
                     guard let nsImage = image else {
-                        continuation.resume(throwing: PhotosServiceError.imageDataUnavailable("No thumbnail image returned"))
+                        cont.resume(throwing: PhotosServiceError.imageDataUnavailable("No thumbnail image returned"))
                         return
                     }
 
@@ -1145,31 +1320,50 @@ public final class PhotosLibraryService: @unchecked Sendable {
                             Self.extractBitmapCGImage(from: boxedImage.value)
                         }
                         if let cgImage {
-                            continuation.resume(returning: cgImage)
+                            cont.resume(returning: cgImage)
                         } else {
-                            continuation.resume(
+                            cont.resume(
                                 throwing: PhotosServiceError.imageDataUnavailable("No thumbnail image returned")
                             )
                         }
                     }
                 }
 
-                let cancelImmediately = gate.withLock { state -> PHImageRequestID? in
+                let cancelAction = gate.withLock { state -> (PHImageRequestID?, CheckedContinuation<CGImage, Error>?) in
                     state.requestID = reqID
-                    return (state.cancelled || state.stopFurtherCallbacks) ? reqID : nil
+                    if state.cancelled {
+                        if !state.resumed, let saved = state.continuation {
+                            state.resumed = true
+                            state.continuation = nil
+                            return (reqID, saved)
+                        }
+                        return (reqID, nil)
+                    }
+                    if state.stopFurtherCallbacks {
+                        return (reqID, nil)
+                    }
+                    return (nil, nil)
                 }
-                if let cancelID = cancelImmediately {
+                if let cancelID = cancelAction.0 {
                     manager.cancelImageRequest(cancelID)
                 }
+                cancelAction.1?.resume(throwing: CancellationError())
             }
         } onCancel: {
-            let reqID = gate.withLock { state -> PHImageRequestID? in
+            let cancelAction = gate.withLock { state -> (PHImageRequestID?, CheckedContinuation<CGImage, Error>?) in
                 state.cancelled = true
-                return state.requestID
+                let reqID = state.requestID
+                if !state.resumed, let saved = state.continuation {
+                    state.resumed = true
+                    state.continuation = nil
+                    return (reqID, saved)
+                }
+                return (reqID, nil)
             }
-            if let reqID {
-                manager.cancelImageRequest(reqID)
+            if let cancelID = cancelAction.0 {
+                manager.cancelImageRequest(cancelID)
             }
+            cancelAction.1?.resume(throwing: CancellationError())
         }
     }
 
@@ -1188,11 +1382,9 @@ public final class PhotosLibraryService: @unchecked Sendable {
         let extracted: CGImage?
         if let direct = nsImage.cgImage(forProposedRect: nil, context: nil, hints: nil) {
             extracted = direct
-        } else if let tiff = nsImage.tiffRepresentation,
-                  let bitmapRep = NSBitmapImageRep(data: tiff) {
-            extracted = bitmapRep.cgImage
         } else {
-            extracted = nil
+            // Avoid `nsImage.tiffRepresentation` off the main thread; inspect existing bitmap reps directly.
+            extracted = nsImage.representations.compactMap { ($0 as? NSBitmapImageRep)?.cgImage }.first
         }
         guard let cgImage = extracted else { return nil }
 
@@ -1249,9 +1441,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> LoadedPhotoPayload {
         try Task.checkCancellation()
-        guard let phAsset = resolvePHAsset(localIdentifier: localIdentifier) else {
-            throw PhotosServiceError.assetNotFound
-        }
+        registerChangeObserverIfNeeded()
 
         let knownAdjusted = adjustmentCache.withLock { $0[localIdentifier] }
         if !preferRenderedEdits || knownAdjusted == false {
@@ -1260,21 +1450,25 @@ public final class PhotosLibraryService: @unchecked Sendable {
             }
         }
 
-        let resources = PHAssetResource.assetResources(for: phAsset)
-        let hasRenderedEdits = resources.contains { res in
-            res.type == .fullSizePhoto || res.type == .adjustmentData
-        }
-        adjustmentCache.withLock { cache in
-            cache[localIdentifier] = hasRenderedEdits
-        }
+        // Detach synchronous PhotoKit XPC calls (`PHAsset.fetchAssets`, `PHAssetResource.assetResources`)
+        // off the caller's thread.
+        let metadataBox: UncheckedSendableBox<(PHAsset, [PHAssetResource], Bool)> = try await Task.detached(priority: .userInitiated) { [weak self] in
+            try Task.checkCancellation()
+            guard let self, let phAsset = self.resolvePHAsset(localIdentifier: localIdentifier) else {
+                throw PhotosServiceError.assetNotFound
+            }
+            let resources = PHAssetResource.assetResources(for: phAsset)
+            let hasRenderedEdits = resources.contains { res in
+                res.type == .fullSizePhoto || res.type == .adjustmentData
+            }
+            self.adjustmentCache.withLock { cache in
+                cache[localIdentifier] = hasRenderedEdits
+            }
+            return UncheckedSendableBox(value: (phAsset, resources, hasRenderedEdits))
+        }.value
 
-        let rawResource = resources.first { res in
-            (res.type == .photo || res.type == .alternatePhoto) &&
-            EXIFExtractor.isRAWIdentifier(utiString: res.uniformTypeIdentifier, filename: res.originalFilename)
-        } ?? resources.first { res in
-            res.type != .fullSizePhoto &&
-            EXIFExtractor.isRAWIdentifier(utiString: res.uniformTypeIdentifier, filename: res.originalFilename)
-        }
+        let (phAsset, resources, hasRenderedEdits) = metadataBox.value
+        let rawResource = Self.findRAWResource(in: resources)
         let fallbackSize = (width: phAsset.pixelWidth, height: phAsset.pixelHeight)
         let fallbackLoc = phAsset.location.map { (latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude) }
         let primaryFilename = rawResource?.originalFilename
@@ -1325,72 +1519,54 @@ public final class PhotosLibraryService: @unchecked Sendable {
                 let safeExt = !localExt.isEmpty ? localExt : (!resourceExt.isEmpty ? resourceExt : "dng")
                 let resolvedFilename = rawResource?.originalFilename ?? primaryFilename
                 let resolvedUTI = rawResource?.uniformTypeIdentifier
-                let tempURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("kestrel-ph-\(UUID().uuidString).\(safeExt)")
+                let boxedAsset = UncheckedSendableBox(value: phAsset)
 
-                do {
-                    try FileManager.default.copyItem(at: localFullURL, to: tempURL)
-                    var meta: EXIFMetadata = autoreleasepool {
-                        EXIFExtractor.extract(from: tempURL)
+                let clonedPayload: LoadedPhotoPayload? = await Task.detached(priority: .userInitiated) { [weak self] in
+                    guard let self else { return nil }
+                    let tempURL = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("kestrel-ph-\(UUID().uuidString).\(safeExt)")
+                    do {
+                        try FileManager.default.copyItem(at: localFullURL, to: tempURL)
+                        return self.cacheAndWrapRAWPayload(
+                            localID: localIdentifier,
+                            tempURL: tempURL,
+                            safeExtension: safeExt,
+                            filename: resolvedFilename,
+                            uti: resolvedUTI,
+                            phAsset: boxedAsset.value
+                        )
+                    } catch {
+                        try? FileManager.default.removeItem(at: tempURL)
+                        return nil
                     }
-                    if meta.captureDate == nil { meta.captureDate = phAsset.creationDate }
-                    if meta.pixelWidth == nil { meta.pixelWidth = fallbackSize.width }
-                    if meta.pixelHeight == nil { meta.pixelHeight = fallbackSize.height }
-                    if meta.latitude == nil { meta.latitude = fallbackLoc?.latitude }
-                    if meta.longitude == nil { meta.longitude = fallbackLoc?.longitude }
-                    meta.isRAW = true
+                }.value
 
-                    storeInRAWRingBuffer(
-                        localID: localIdentifier,
-                        sourceURL: tempURL,
-                        safeExtension: safeExt,
-                        filename: resolvedFilename,
-                        uti: resolvedUTI,
-                        metadata: meta
-                    )
+                if let clonedPayload {
                     onProgress?(1.0)
-
-                    return .rawFile(
-                        url: tempURL,
-                        filename: resolvedFilename,
-                        uti: resolvedUTI,
-                        metadata: meta
-                    )
-                } catch {
-                    try? FileManager.default.removeItem(at: tempURL)
+                    return clonedPayload
                 }
             }
         }
 
         if let rawResource {
-            let ext = (rawResource.originalFilename as NSString).pathExtension
+            let rawFilename = rawResource.originalFilename
+            let rawUTI = rawResource.uniformTypeIdentifier
+            let ext = (rawFilename as NSString).pathExtension
             let safeExt = ext.isEmpty ? "dng" : ext
             let tempURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("kestrel-ph-\(UUID().uuidString).\(safeExt)")
-            try await streamResourceToFile(rawResource, destinationURL: tempURL, onProgress: onProgress)
-            var meta: EXIFMetadata = autoreleasepool {
-                EXIFExtractor.extract(from: tempURL)
-            }
-            if meta.captureDate == nil { meta.captureDate = phAsset.creationDate }
-            if meta.latitude == nil { meta.latitude = fallbackLoc?.latitude }
-            if meta.longitude == nil { meta.longitude = fallbackLoc?.longitude }
-            meta.isRAW = true
-
-            storeInRAWRingBuffer(
-                localID: localIdentifier,
-                sourceURL: tempURL,
-                safeExtension: safeExt,
-                filename: rawResource.originalFilename,
-                uti: rawResource.uniformTypeIdentifier,
-                metadata: meta
-            )
-
-            return .rawFile(
-                url: tempURL,
-                filename: rawResource.originalFilename,
-                uti: rawResource.uniformTypeIdentifier,
-                metadata: meta
-            )
+            try await Self.streamResourceToFile(rawResource, destinationURL: tempURL, onProgress: onProgress)
+            let boxedAsset = UncheckedSendableBox(value: phAsset)
+            return await Task.detached(priority: .userInitiated) { [self] in
+                self.cacheAndWrapRAWPayload(
+                    localID: localIdentifier,
+                    tempURL: tempURL,
+                    safeExtension: safeExt,
+                    filename: rawFilename,
+                    uti: rawUTI,
+                    phAsset: boxedAsset.value
+                )
+            }.value
         }
 
         let requestedVersion: PHImageRequestOptionsVersion = preferRenderedEdits ? .current : .unadjusted
@@ -1436,6 +1612,7 @@ public final class PhotosLibraryService: @unchecked Sendable {
     ///   asset has Apple Photos edits, is unavailable locally, or the task is cancelled.
     public func cloneLocalOriginalFileIfAvailable(localIdentifier: String) async -> URL? {
         if Task.isCancelled { return nil }
+        registerChangeObserverIfNeeded()
 
         let knownAdjusted = adjustmentCache.withLock { $0[localIdentifier] }
         if knownAdjusted == true {
@@ -1446,17 +1623,23 @@ public final class PhotosLibraryService: @unchecked Sendable {
             return cachedURL
         }
 
-        guard let phAsset = resolvePHAsset(localIdentifier: localIdentifier) else {
-            return nil
-        }
+        let probeBox = await Task.detached(priority: .userInitiated) { [weak self] () -> UncheckedSendableBox<(PHAsset, [PHAssetResource], Bool)>? in
+            guard let self, !Task.isCancelled,
+                  let phAsset = self.resolvePHAsset(localIdentifier: localIdentifier) else {
+                return nil
+            }
+            let resources = PHAssetResource.assetResources(for: phAsset)
+            let hasRenderedEdits = resources.contains { res in
+                res.type == .fullSizePhoto || res.type == .adjustmentData
+            }
+            self.adjustmentCache.withLock { cache in
+                cache[localIdentifier] = hasRenderedEdits
+            }
+            return UncheckedSendableBox(value: (phAsset, resources, hasRenderedEdits))
+        }.value
 
-        let resources = PHAssetResource.assetResources(for: phAsset)
-        let hasRenderedEdits = resources.contains { res in
-            res.type == .fullSizePhoto || res.type == .adjustmentData
-        }
-        adjustmentCache.withLock { cache in
-            cache[localIdentifier] = hasRenderedEdits
-        }
+        guard let probeBox else { return nil }
+        let (phAsset, resources, hasRenderedEdits) = probeBox.value
         if hasRenderedEdits {
             return nil
         }
@@ -1470,56 +1653,118 @@ public final class PhotosLibraryService: @unchecked Sendable {
         }
         if Task.isCancelled { return nil }
 
-        let rawResource = resources.first { res in
+        let boxedAsset = UncheckedSendableBox(value: phAsset)
+        let boxedResources = UncheckedSendableBox(value: resources)
+        return await Task.detached(priority: .userInitiated) { [weak self] () -> URL? in
+            guard let self, !Task.isCancelled else { return nil }
+            let rawResource = Self.findRAWResource(in: boxedResources.value)
+            let isRAW = (rawResource != nil) || EXIFExtractor.isRAWURL(localFullURL)
+            let localExt = localFullURL.pathExtension
+            let resourceExt = (rawResource?.originalFilename as NSString?)?.pathExtension ?? ""
+            let safeExt = !localExt.isEmpty ? localExt : (!resourceExt.isEmpty ? resourceExt : (isRAW ? "dng" : "jpg"))
+            let tempURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kestrel-ph-\(UUID().uuidString).\(safeExt)")
+
+            do {
+                try FileManager.default.copyItem(at: localFullURL, to: tempURL)
+            } catch {
+                try? FileManager.default.removeItem(at: tempURL)
+                return nil
+            }
+
+            if isRAW {
+                let resolvedFilename = rawResource?.originalFilename
+                    ?? boxedResources.value.first?.originalFilename
+                    ?? "Photo_\(String(localIdentifier.prefix(8)))"
+                _ = self.cacheAndWrapRAWPayload(
+                    localID: localIdentifier,
+                    tempURL: tempURL,
+                    safeExtension: safeExt,
+                    filename: resolvedFilename,
+                    uti: rawResource?.uniformTypeIdentifier,
+                    phAsset: boxedAsset.value
+                )
+            }
+
+            return tempURL
+        }.value
+    }
+
+    private static func findRAWResource(in resources: [PHAssetResource]) -> PHAssetResource? {
+        resources.first { res in
             (res.type == .photo || res.type == .alternatePhoto) &&
             EXIFExtractor.isRAWIdentifier(utiString: res.uniformTypeIdentifier, filename: res.originalFilename)
         } ?? resources.first { res in
             res.type != .fullSizePhoto &&
             EXIFExtractor.isRAWIdentifier(utiString: res.uniformTypeIdentifier, filename: res.originalFilename)
         }
+    }
 
-        let isRAW = (rawResource != nil) || EXIFExtractor.isRAWURL(localFullURL)
-        let localExt = localFullURL.pathExtension
-        let resourceExt = (rawResource?.originalFilename as NSString?)?.pathExtension ?? ""
-        let safeExt = !localExt.isEmpty ? localExt : (!resourceExt.isEmpty ? resourceExt : (isRAW ? "dng" : "jpg"))
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("kestrel-ph-\(UUID().uuidString).\(safeExt)")
-
-        do {
-            try FileManager.default.copyItem(at: localFullURL, to: tempURL)
-        } catch {
-            try? FileManager.default.removeItem(at: tempURL)
-            return nil
-        }
-
-        if isRAW {
-            let fallbackSize = (width: phAsset.pixelWidth, height: phAsset.pixelHeight)
-            let fallbackLoc = phAsset.location.map { (latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude) }
-            let resolvedFilename = rawResource?.originalFilename
-                ?? resources.first?.originalFilename
-                ?? "Photo_\(String(localIdentifier.prefix(8)))"
-            let resolvedUTI = rawResource?.uniformTypeIdentifier
-            var meta: EXIFMetadata = autoreleasepool {
-                EXIFExtractor.extract(from: tempURL)
+    private static func extractEXIFWithFallbacks(
+        from fileURL: URL,
+        fallbackDate: Date?,
+        fallbackSize: (width: Int, height: Int),
+        fallbackLocation: (latitude: Double, longitude: Double)?,
+        forceRAW: Bool?,
+        includeImageIOHeaderSize: Bool = false
+    ) -> EXIFMetadata {
+        var headerWidth: Int?
+        var headerHeight: Int?
+        if includeImageIOHeaderSize {
+            let sourceOpts = Self.uncachedImageSourceOptions
+            if let imageSource = CGImageSourceCreateWithURL(fileURL as CFURL, sourceOpts),
+               let props = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, sourceOpts) as? [CFString: Any] {
+                headerWidth = props[kCGImagePropertyPixelWidth] as? Int
+                headerHeight = props[kCGImagePropertyPixelHeight] as? Int
             }
-            if meta.captureDate == nil { meta.captureDate = phAsset.creationDate }
-            if meta.pixelWidth == nil { meta.pixelWidth = fallbackSize.width }
-            if meta.pixelHeight == nil { meta.pixelHeight = fallbackSize.height }
-            if meta.latitude == nil { meta.latitude = fallbackLoc?.latitude }
-            if meta.longitude == nil { meta.longitude = fallbackLoc?.longitude }
-            meta.isRAW = true
+        }
+        var meta = EXIFExtractor.extract(from: fileURL)
+        if meta.captureDate == nil { meta.captureDate = fallbackDate }
+        if meta.pixelWidth == nil {
+            meta.pixelWidth = headerWidth ?? (fallbackSize.width > 0 ? fallbackSize.width : nil)
+        }
+        if meta.pixelHeight == nil {
+            meta.pixelHeight = headerHeight ?? (fallbackSize.height > 0 ? fallbackSize.height : nil)
+        }
+        if meta.latitude == nil { meta.latitude = fallbackLocation?.latitude }
+        if meta.longitude == nil { meta.longitude = fallbackLocation?.longitude }
+        if let forceRAW { meta.isRAW = forceRAW }
+        return meta
+    }
 
-            storeInRAWRingBuffer(
-                localID: localIdentifier,
-                sourceURL: tempURL,
-                safeExtension: safeExt,
-                filename: resolvedFilename,
-                uti: resolvedUTI,
-                metadata: meta
+    private func cacheAndWrapRAWPayload(
+        localID: String,
+        tempURL: URL,
+        safeExtension: String,
+        filename: String,
+        uti: String?,
+        phAsset: PHAsset
+    ) -> LoadedPhotoPayload {
+        let fallbackSize = (width: phAsset.pixelWidth, height: phAsset.pixelHeight)
+        let fallbackLoc = phAsset.location.map { (latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude) }
+        let meta: EXIFMetadata = autoreleasepool {
+            Self.extractEXIFWithFallbacks(
+                from: tempURL,
+                fallbackDate: phAsset.creationDate,
+                fallbackSize: fallbackSize,
+                fallbackLocation: fallbackLoc,
+                forceRAW: true
             )
         }
-
-        return tempURL
+        storeInRAWRingBuffer(
+            localID: localID,
+            sourceURL: tempURL,
+            safeExtension: safeExtension,
+            filename: filename,
+            uti: uti,
+            metadata: meta
+        )
+        return .rawFile(
+            url: tempURL,
+            filename: filename,
+            uti: uti,
+            metadata: meta
+        )
     }
 
     /// Resolves the local on-disk `fullSizeImageURL` for a `PHAsset` via `PHContentEditingInput`
@@ -1614,44 +1859,75 @@ public final class PhotosLibraryService: @unchecked Sendable {
     }
 
     /// Attempts an instant `< 0.1 ms` APFS copy-on-write clone from the 4-entry RAW LRU ring buffer.
+    /// All disk I/O runs outside `rawRingLock` using a pin count to prevent concurrent eviction deletes.
     private func cloneCachedRAWIfAvailable(localIdentifier: String) -> LoadedPhotoPayload? {
-        rawRingLock.withLock { entries -> LoadedPhotoPayload? in
-            let fm = FileManager.default
-            guard let index = entries.firstIndex(where: { $0.localID == localIdentifier }) else {
+        let pinned = rawRingLock.withLock { state -> RecentRAWEntry? in
+            guard let index = state.entries.firstIndex(where: { $0.localID == localIdentifier }) else {
                 return nil
             }
-            let entry = entries[index]
-            guard fm.fileExists(atPath: entry.cachedURL.path) else {
-                entries.remove(at: index)
+            let entry = state.entries[index]
+            guard !state.pendingRemoval.contains(entry.cachedURL) else {
                 return nil
             }
+            state.inUseCounts[entry.cachedURL, default: 0] += 1
+            state.entries.remove(at: index)
+            state.entries.append(entry)
+            return entry
+        }
+        guard let entry = pinned else { return nil }
 
-            let cachedExt = entry.cachedURL.pathExtension
-            let fallbackExt = (entry.filename as NSString).pathExtension
-            let safeExt = !cachedExt.isEmpty ? cachedExt : (!fallbackExt.isEmpty ? fallbackExt : "dng")
-            let callerTempURL = fm.temporaryDirectory
-                .appendingPathComponent("kestrel-ph-\(UUID().uuidString).\(safeExt)")
+        let fm = FileManager.default
+        let cachedExt = entry.cachedURL.pathExtension
+        let fallbackExt = (entry.filename as NSString).pathExtension
+        let safeExt = !cachedExt.isEmpty ? cachedExt : (!fallbackExt.isEmpty ? fallbackExt : "dng")
+        let callerTempURL = fm.temporaryDirectory
+            .appendingPathComponent("kestrel-ph-\(UUID().uuidString).\(safeExt)")
 
+        var copySucceeded = false
+        if fm.fileExists(atPath: entry.cachedURL.path) {
             do {
                 try fm.copyItem(at: entry.cachedURL, to: callerTempURL)
-                entries.remove(at: index)
-                entries.append(entry)
-                return .rawFile(
-                    url: callerTempURL,
-                    filename: entry.filename,
-                    uti: entry.uti,
-                    metadata: entry.metadata
-                )
+                copySucceeded = true
             } catch {
                 try? fm.removeItem(at: callerTempURL)
-                entries.remove(at: index)
-                try? fm.removeItem(at: entry.cachedURL)
-                return nil
             }
         }
+
+        let didCopy = copySucceeded
+        let urlToDelete: URL? = rawRingLock.withLock { state in
+            let remaining = (state.inUseCounts[entry.cachedURL] ?? 1) - 1
+            if remaining <= 0 {
+                state.inUseCounts.removeValue(forKey: entry.cachedURL)
+            } else {
+                state.inUseCounts[entry.cachedURL] = remaining
+            }
+
+            if !didCopy {
+                state.entries.removeAll { $0.cachedURL == entry.cachedURL }
+                state.pendingRemoval.insert(entry.cachedURL)
+            }
+
+            if remaining <= 0 && state.pendingRemoval.contains(entry.cachedURL) {
+                state.pendingRemoval.remove(entry.cachedURL)
+                return entry.cachedURL
+            }
+            return nil
+        }
+        if let urlToDelete {
+            try? fm.removeItem(at: urlToDelete)
+        }
+
+        guard copySucceeded else { return nil }
+        return .rawFile(
+            url: callerTempURL,
+            filename: entry.filename,
+            uti: entry.uti,
+            metadata: entry.metadata
+        )
     }
 
     /// Inserts an APFS copy-on-write clone of a newly streamed or cloned RAW file into the 4-entry LRU ring buffer.
+    /// All disk I/O runs outside `rawRingLock`.
     private func storeInRAWRingBuffer(
         localID: String,
         sourceURL: URL,
@@ -1660,29 +1936,34 @@ public final class PhotosLibraryService: @unchecked Sendable {
         uti: String?,
         metadata: EXIFMetadata
     ) {
+        let fm = FileManager.default
         let ringDirectory = self.rawRingDirectory
         let cachedURL = ringDirectory.appendingPathComponent("ring-\(UUID().uuidString).\(safeExtension)")
 
-        let evictedURLs: [URL] = rawRingLock.withLock { entries in
-            let fm = FileManager.default
-            var toDelete: [URL] = []
-            do {
-                try fm.createDirectory(at: ringDirectory, withIntermediateDirectories: true)
-                try fm.copyItem(at: sourceURL, to: cachedURL)
-            } catch {
-                try? fm.removeItem(at: cachedURL)
-                return []
-            }
+        do {
+            try fm.createDirectory(at: ringDirectory, withIntermediateDirectories: true)
+            try fm.copyItem(at: sourceURL, to: cachedURL)
+        } catch {
+            try? fm.removeItem(at: cachedURL)
+            return
+        }
 
-            entries.removeAll { existing in
+        let evictedURLs: [URL] = rawRingLock.withLock { state in
+            var toDelete: [URL] = []
+
+            state.entries.removeAll { existing in
                 if existing.localID == localID {
-                    toDelete.append(existing.cachedURL)
+                    if state.inUseCounts[existing.cachedURL, default: 0] == 0 {
+                        toDelete.append(existing.cachedURL)
+                    } else {
+                        state.pendingRemoval.insert(existing.cachedURL)
+                    }
                     return true
                 }
                 return false
             }
 
-            entries.append(
+            state.entries.append(
                 RecentRAWEntry(
                     localID: localID,
                     cachedURL: cachedURL,
@@ -1692,25 +1973,41 @@ public final class PhotosLibraryService: @unchecked Sendable {
                 )
             )
 
-            while entries.count > Self.maxRecentRAWEntries {
-                let evicted = entries.removeFirst()
-                toDelete.append(evicted.cachedURL)
+            while state.entries.count > Self.maxRecentRAWEntries {
+                let evicted = state.entries.removeFirst()
+                if state.inUseCounts[evicted.cachedURL, default: 0] == 0 {
+                    toDelete.append(evicted.cachedURL)
+                } else {
+                    state.pendingRemoval.insert(evicted.cachedURL)
+                }
             }
             return toDelete
         }
 
         for url in evictedURLs {
-            try? FileManager.default.removeItem(at: url)
+            try? fm.removeItem(at: url)
         }
     }
 
-    private func streamResourceToFile(
+    /// Streams a `PHAssetResource` directly to `destinationURL` using a serial write queue so disk I/O
+    /// never executes inside `OSAllocatedUnfairLock`. Immediately cancels PhotoKit on write error and
+    /// guarantees the continuation resumes exactly once on completion, error, or cancellation.
+    static func streamResourceToFile(
         _ resource: PHAssetResource,
         destinationURL: URL,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws {
-        FileManager.default.createFile(atPath: destinationURL.path, contents: nil)
-        let fileHandle = try FileHandle(forWritingTo: destinationURL)
+        try Task.checkCancellation()
+        guard FileManager.default.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw PhotosServiceError.imageDataUnavailable("Failed to create temporary file at '\(destinationURL.path)'")
+        }
+        let fileHandle: FileHandle
+        do {
+            fileHandle = try FileHandle(forWritingTo: destinationURL)
+        } catch {
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw PhotosServiceError.imageDataUnavailable("Failed to open file for writing: \(error.localizedDescription)")
+        }
 
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true
@@ -1720,70 +2017,149 @@ public final class PhotosLibraryService: @unchecked Sendable {
             }
         }
 
-        struct Gate {
+        struct Gate: Sendable {
             var resumed = false
             var cancelled = false
             var requestID: PHAssetResourceDataRequestID?
             var writeError: Error?
-            var handleClosed = false
+            var continuation: CheckedContinuation<Void, Error>?
         }
+        final class HandleBox: @unchecked Sendable {
+            let handle: FileHandle
+            var isClosed = false
+            init(_ handle: FileHandle) { self.handle = handle }
+            func closeIfOpen() {
+                if !isClosed {
+                    try? handle.close()
+                    isClosed = true
+                }
+            }
+        }
+
         let gate = OSAllocatedUnfairLock(initialState: Gate())
+        let handleBox = HandleBox(fileHandle)
+        let writeQueue = DispatchQueue(label: "com.kestrel.photos.stream-write", qos: .userInitiated)
         let resourceManager = PHAssetResourceManager.default()
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let alreadyCancelled = gate.withLock { state -> Bool in
+                    if state.cancelled {
+                        state.resumed = true
+                        return true
+                    }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    writeQueue.async {
+                        handleBox.closeIfOpen()
+                        try? FileManager.default.removeItem(at: destinationURL)
+                    }
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+
                 let reqID = resourceManager.requestData(
                     for: resource,
                     options: options,
                     dataReceivedHandler: { chunk in
-                        gate.withLock { state in
-                            guard !state.cancelled, !state.handleClosed, state.writeError == nil else { return }
+                        let shouldWrite = gate.withLock { state in
+                            !state.cancelled && state.writeError == nil
+                        }
+                        guard shouldWrite else { return }
+                        writeQueue.async {
+                            let stillActive = gate.withLock { state in
+                                !state.cancelled && state.writeError == nil
+                            }
+                            guard stillActive, !handleBox.isClosed else { return }
                             do {
-                                try fileHandle.write(contentsOf: chunk)
+                                try handleBox.handle.write(contentsOf: chunk)
                             } catch {
-                                state.writeError = error
+                                let cancelID = gate.withLock { state -> PHAssetResourceDataRequestID? in
+                                    if state.writeError == nil {
+                                        state.writeError = error
+                                    }
+                                    return state.requestID
+                                }
+                                if let cancelID {
+                                    resourceManager.cancelDataRequest(cancelID)
+                                }
                             }
                         }
                     },
                     completionHandler: { error in
-                        let outcome = gate.withLock { state -> (shouldResume: Bool, cancelled: Bool, writeErr: Error?) in
-                            if !state.handleClosed {
-                                try? fileHandle.close()
-                                state.handleClosed = true
+                        writeQueue.async {
+                            handleBox.closeIfOpen()
+                            let outcome = gate.withLock { state -> (continuation: CheckedContinuation<Void, Error>?, cancelled: Bool, writeErr: Error?) in
+                                guard !state.resumed, let saved = state.continuation else {
+                                    return (nil, state.cancelled, state.writeError)
+                                }
+                                state.resumed = true
+                                state.continuation = nil
+                                return (saved, state.cancelled, state.writeError)
                             }
-                            guard !state.resumed else { return (false, state.cancelled, state.writeError) }
-                            state.resumed = true
-                            return (true, state.cancelled, state.writeError)
-                        }
-                        guard outcome.shouldResume else { return }
+                            guard let cont = outcome.continuation else { return }
 
-                        if outcome.cancelled {
-                            try? FileManager.default.removeItem(at: destinationURL)
-                            continuation.resume(throwing: CancellationError())
-                        } else if let err = error ?? outcome.writeErr {
-                            try? FileManager.default.removeItem(at: destinationURL)
-                            continuation.resume(throwing: PhotosServiceError.imageDataUnavailable(err.localizedDescription))
-                        } else {
-                            continuation.resume()
+                            if outcome.cancelled {
+                                try? FileManager.default.removeItem(at: destinationURL)
+                                cont.resume(throwing: CancellationError())
+                            } else if let err = error ?? outcome.writeErr {
+                                try? FileManager.default.removeItem(at: destinationURL)
+                                cont.resume(throwing: PhotosServiceError.imageDataUnavailable(err.localizedDescription))
+                            } else {
+                                cont.resume()
+                            }
                         }
                     }
                 )
 
-                let cancelImmediately = gate.withLock { state -> PHAssetResourceDataRequestID? in
+                let cancelAction = gate.withLock { state -> (PHAssetResourceDataRequestID?, CheckedContinuation<Void, Error>?) in
                     state.requestID = reqID
-                    return state.cancelled ? reqID : nil
+                    if state.cancelled {
+                        if !state.resumed, let saved = state.continuation {
+                            state.resumed = true
+                            state.continuation = nil
+                            return (reqID, saved)
+                        }
+                        return (reqID, nil)
+                    }
+                    if state.writeError != nil {
+                        return (reqID, nil)
+                    }
+                    return (nil, nil)
                 }
-                if let cancelID = cancelImmediately {
+                if let cancelID = cancelAction.0 {
                     resourceManager.cancelDataRequest(cancelID)
+                }
+                if let cont = cancelAction.1 {
+                    writeQueue.async {
+                        handleBox.closeIfOpen()
+                        try? FileManager.default.removeItem(at: destinationURL)
+                    }
+                    cont.resume(throwing: CancellationError())
                 }
             }
         } onCancel: {
-            let reqID = gate.withLock { state -> PHAssetResourceDataRequestID? in
+            let cancelAction = gate.withLock { state -> (PHAssetResourceDataRequestID?, CheckedContinuation<Void, Error>?) in
                 state.cancelled = true
-                return state.requestID
+                let reqID = state.requestID
+                if !state.resumed, let saved = state.continuation {
+                    state.resumed = true
+                    state.continuation = nil
+                    return (reqID, saved)
+                }
+                return (reqID, nil)
             }
-            if let reqID {
-                resourceManager.cancelDataRequest(reqID)
+            if let cancelID = cancelAction.0 {
+                resourceManager.cancelDataRequest(cancelID)
+            }
+            if let cont = cancelAction.1 {
+                writeQueue.async {
+                    handleBox.closeIfOpen()
+                    try? FileManager.default.removeItem(at: destinationURL)
+                }
+                cont.resume(throwing: CancellationError())
             }
         }
     }
@@ -1793,6 +2169,8 @@ public final class PhotosLibraryService: @unchecked Sendable {
         version: PHImageRequestOptionsVersion = .current,
         onProgress: (@Sendable (Double) -> Void)?
     ) async throws -> (data: Data, uti: String?, orientation: CGImagePropertyOrientation) {
+        if Task.isCancelled { throw CancellationError() }
+
         let manager = PHImageManager.default()
         let options = PHImageRequestOptions()
         options.version = version
@@ -1804,54 +2182,84 @@ public final class PhotosLibraryService: @unchecked Sendable {
             }
         }
 
-        struct Gate {
+        typealias ImageDataResult = (data: Data, uti: String?, orientation: CGImagePropertyOrientation)
+        struct Gate: Sendable {
             var resumed = false
             var cancelled = false
             var requestID: PHImageRequestID?
+            var continuation: CheckedContinuation<ImageDataResult, Error>?
         }
         let gate = OSAllocatedUnfairLock(initialState: Gate())
 
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<ImageDataResult, Error>) in
+                let alreadyCancelled = gate.withLock { state -> Bool in
+                    if state.cancelled {
+                        state.resumed = true
+                        return true
+                    }
+                    state.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+
                 let reqID = manager.requestImageDataAndOrientation(for: phAsset, options: options) { data, dataUTI, orientation, info in
                     let isCancelled = (info?[PHImageCancelledKey] as? Bool) ?? false
                     let error = info?[PHImageErrorKey] as? Error
 
-                    let shouldResume = gate.withLock { state -> Bool in
-                        guard !state.resumed else { return false }
+                    let cont = gate.withLock { state -> CheckedContinuation<ImageDataResult, Error>? in
+                        guard !state.resumed, let saved = state.continuation else { return nil }
                         state.resumed = true
-                        return true
+                        state.continuation = nil
+                        return saved
                     }
-                    guard shouldResume else { return }
+                    guard let cont else { return }
 
                     if isCancelled {
-                        continuation.resume(throwing: CancellationError())
+                        cont.resume(throwing: CancellationError())
                         return
                     }
                     if let data {
-                        continuation.resume(returning: (data, dataUTI, orientation))
+                        cont.resume(returning: (data, dataUTI, orientation))
                     } else {
                         let msg = error?.localizedDescription ?? "Unavailable (possibly offline in iCloud)"
-                        continuation.resume(throwing: PhotosServiceError.imageDataUnavailable(msg))
+                        cont.resume(throwing: PhotosServiceError.imageDataUnavailable(msg))
                     }
                 }
 
-                let cancelImmediately = gate.withLock { state -> PHImageRequestID? in
+                let cancelAction = gate.withLock { state -> (PHImageRequestID?, CheckedContinuation<ImageDataResult, Error>?) in
                     state.requestID = reqID
-                    return state.cancelled ? reqID : nil
+                    guard state.cancelled else { return (nil, nil) }
+                    if !state.resumed, let saved = state.continuation {
+                        state.resumed = true
+                        state.continuation = nil
+                        return (reqID, saved)
+                    }
+                    return (reqID, nil)
                 }
-                if let cancelID = cancelImmediately {
+                if let cancelID = cancelAction.0 {
                     manager.cancelImageRequest(cancelID)
                 }
+                cancelAction.1?.resume(throwing: CancellationError())
             }
         } onCancel: {
-            let reqID = gate.withLock { state -> PHImageRequestID? in
+            let cancelAction = gate.withLock { state -> (PHImageRequestID?, CheckedContinuation<ImageDataResult, Error>?) in
                 state.cancelled = true
-                return state.requestID
+                let reqID = state.requestID
+                if !state.resumed, let saved = state.continuation {
+                    state.resumed = true
+                    state.continuation = nil
+                    return (reqID, saved)
+                }
+                return (reqID, nil)
             }
-            if let reqID {
-                manager.cancelImageRequest(reqID)
+            if let cancelID = cancelAction.0 {
+                manager.cancelImageRequest(cancelID)
             }
+            cancelAction.1?.resume(throwing: CancellationError())
         }
     }
 }

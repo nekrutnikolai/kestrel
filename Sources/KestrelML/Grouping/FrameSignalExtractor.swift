@@ -17,28 +17,32 @@ internal struct PairwiseFocusShiftMetrics: Sendable {
     let distributionL1Delta: Double
     /// Euclidean distance between focus-peak centroids in normalized `[0, 1]` space.
     let centroidShift: Double
-    /// Fraction of textured tiles that increased gradient-energy sharpness by `>= 2.4x`.
+    /// Fraction of textured tiles that increased gradient-energy sharpness by `>= 1.85x`.
     let gainingTileFraction: Double
-    /// Fraction of textured tiles that decreased gradient-energy sharpness by `>= 2.4x`.
+    /// Fraction of textured tiles that decreased gradient-energy sharpness by `>= 1.85x`.
     let losingTileFraction: Double
-    /// `true` when at least `16%` of textured tiles gain `>= 2.4x` sharpness while at least `16%` simultaneously lose `>= 2.4x`.
+    /// `true` when at least `8%` of textured tiles gain `>= 1.85x` sharpness while at least `8%` simultaneously lose `>= 1.85x`.
     let hasBidirectionalFlip: Bool
 }
 
 /// Sequence-level focus-shift summary across a stationary run of frames.
 internal struct RunFocusShiftSummary: Sendable {
-    /// Number of distinct frames that each win a significant share of focus-winning (`>= 2.2x` over sequence min) textured tiles.
+    /// Number of distinct frames that each win a significant share of focus-winning (`>= 1.8x` over sequence min) textured tiles.
     let distinctWinningFrames: Int
-    /// Fraction of textured tiles whose sharpness modulates by `>= 2.5x` (`maxVal / max(1.0, minVal)`) across the run.
+    /// Fraction of textured tiles whose sharpness modulates by `>= 2.0x` (`maxVal / max(1.0, minVal)`) across the run.
     let modulatedTileFraction: Double
     /// Mean pairwise L1 distribution shift across consecutive frames.
     let meanDistributionDelta: Double
     /// Maximum pairwise L1 distribution shift across consecutive frames.
     let maxDistributionDelta: Double
+    /// Maximum pairwise L1 distribution shift across any two frames `(i, j)` in the run (captures fine-step focus rails).
+    let sequenceDistributionSpan: Double
     /// Maximum focus-peak centroid excursion across frames in the run.
     let maxCentroidExcursion: Double
     /// Number of consecutive frame pairs exhibiting a bidirectional focus flip.
     let bidirectionalPairCount: Int
+    /// Whether any pair of frames in the run (including endpoints) exhibits a bidirectional focus-plane trade-off.
+    let hasSequenceBidirectionalFlip: Bool
 }
 
 /// Internal visual, geometric, and image-quality signal extractor built on Vision and Accelerate `vDSP`.
@@ -272,7 +276,7 @@ internal struct FrameSignalExtractor: Sendable {
 
             let baseline = max(1.0, min(a, b))
             let ratio = peak / baseline
-            if ratio >= 2.4 {
+            if ratio >= 1.85 {
                 if b > a {
                     gainingCount += 1
                 } else {
@@ -293,7 +297,7 @@ internal struct FrameSignalExtractor: Sendable {
 
         let gainingFraction = Double(gainingCount) / Double(texturedCount)
         let losingFraction = Double(losingCount) / Double(texturedCount)
-        let hasBidirectional = gainingFraction >= 0.16 && losingFraction >= 0.16
+        let hasBidirectional = gainingFraction >= 0.08 && losingFraction >= 0.08
 
         return PairwiseFocusShiftMetrics(
             distributionL1Delta: l1,
@@ -323,8 +327,10 @@ internal struct FrameSignalExtractor: Sendable {
                 modulatedTileFraction: 0,
                 meanDistributionDelta: 0,
                 maxDistributionDelta: 0,
+                sequenceDistributionSpan: 0,
                 maxCentroidExcursion: 0,
-                bidirectionalPairCount: 0
+                bidirectionalPairCount: 0,
+                hasSequenceBidirectionalFlip: false
             )
         }
 
@@ -356,10 +362,10 @@ internal struct FrameSignalExtractor: Sendable {
 
             let baseline = max(1.0, minVal)
             let ratio = maxVal / baseline
-            if ratio >= 2.5 {
+            if ratio >= 2.0 {
                 modulatedTiles += 1
             }
-            if ratio >= 2.2 {
+            if ratio >= 1.8 {
                 winningTilesTotal += 1
                 winCounts[winner] += 1
             }
@@ -386,6 +392,8 @@ internal struct FrameSignalExtractor: Sendable {
         let meanDelta = deltaSum / Double(profiles.count - 1)
 
         var maxExcursion = 0.0
+        var sequenceDistributionSpan = maxDelta
+        var hasSequenceBidirectionalFlip = bidirectionalCount > 0
         for i in 0..<profiles.count {
             for j in (i + 1)..<profiles.count {
                 let d = hypot(
@@ -393,6 +401,16 @@ internal struct FrameSignalExtractor: Sendable {
                     profiles[j].focusCentroidY - profiles[i].focusCentroidY
                 )
                 if d > maxExcursion { maxExcursion = d }
+
+                if j > i + 1 {
+                    let pair = measurePairwiseFocusShift(from: profiles[i], to: profiles[j])
+                    if pair.distributionL1Delta > sequenceDistributionSpan {
+                        sequenceDistributionSpan = pair.distributionL1Delta
+                    }
+                    if pair.hasBidirectionalFlip {
+                        hasSequenceBidirectionalFlip = true
+                    }
+                }
             }
         }
 
@@ -401,8 +419,10 @@ internal struct FrameSignalExtractor: Sendable {
             modulatedTileFraction: modulatedFraction,
             meanDistributionDelta: meanDelta,
             maxDistributionDelta: maxDelta,
+            sequenceDistributionSpan: sequenceDistributionSpan,
             maxCentroidExcursion: maxExcursion,
-            bidirectionalPairCount: bidirectionalCount
+            bidirectionalPairCount: bidirectionalCount,
+            hasSequenceBidirectionalFlip: hasSequenceBidirectionalFlip
         )
     }
 
@@ -796,60 +816,9 @@ internal struct FrameSignalExtractor: Sendable {
 
     // MARK: - Stage 4 Quality Signals (Exposure Clipping Health & Framing/Aesthetics)
 
-    /// Extracts normalized top-left foreground subject bounds via ANE segmentation when available.
+    /// Extracts normalized top-left foreground subject bounds directly from `obs.instanceMask` via the shared helper.
     func extractSubjectBounds(from cgImage: CGImage) -> CGRect? {
-        autoreleasepool {
-            let request = VNGenerateForegroundInstanceMaskRequest()
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            guard (try? handler.perform([request])) != nil,
-                  let obs = request.results?.first,
-                  !obs.allInstances.isEmpty,
-                  let maskBuffer = try? obs.generateMaskedImage(
-                      ofInstances: obs.allInstances,
-                      from: handler,
-                      croppedToInstancesExtent: false
-                  ) else {
-                return nil
-            }
-
-            CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
-            defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
-
-            let w = CVPixelBufferGetWidth(maskBuffer)
-            let h = CVPixelBufferGetHeight(maskBuffer)
-            let bpr = CVPixelBufferGetBytesPerRow(maskBuffer)
-            guard w >= 8, h >= 8,
-                  let base = CVPixelBufferGetBaseAddress(maskBuffer)?.assumingMemoryBound(to: UInt8.self) else {
-                return nil
-            }
-
-            var minX = w
-            var minY = h
-            var maxX = -1
-            var maxY = -1
-            let step = max(1, min(w, h) / 128)
-            for y in stride(from: 0, to: h, by: step) {
-                let row = base + y * bpr
-                for x in stride(from: 0, to: w, by: step) where row[x * 4 + 3] > 32 {
-                    if x < minX { minX = x }
-                    if x > maxX { maxX = x }
-                    if y < minY { minY = y }
-                    if y > maxY { maxY = y }
-                }
-            }
-
-            guard maxX > minX, maxY > minY else { return nil }
-            let boxW = Double(maxX - minX) / Double(w)
-            let boxH = Double(maxY - minY) / Double(h)
-            guard boxW * boxH >= 0.015, boxW * boxH <= 0.95 else { return nil }
-
-            return CGRect(
-                x: Double(minX) / Double(w),
-                y: Double(minY) / Double(h),
-                width: boxW,
-                height: boxH
-            )
-        }
+        VisionAnalyzer.extractCombinedForegroundBounds(from: cgImage, minArea: 0.015, maxArea: 0.95)
     }
 
     /// Evaluates exposure clipping health in `[0, 1]` inside the subject ROI (or center 70% fallback).
@@ -859,6 +828,11 @@ internal struct FrameSignalExtractor: Sendable {
         guard let buffer = makeGrayscaleBuffer(from: cgImage, size: 192) else {
             return 0.5
         }
+        return computeExposureHealth(from: buffer, subjectBounds: subjectBounds)
+    }
+
+    /// Evaluates exposure clipping health directly on a pre-rasterized grayscale buffer.
+    func computeExposureHealth(from buffer: WorkingGrayscaleBuffer, subjectBounds: CGRect?) -> Double {
         let roi = subjectBounds ?? CGRect(x: 0.15, y: 0.15, width: 0.70, height: 0.70)
         let minX = max(0, Int((roi.minX * Double(buffer.width)).rounded(.down)))
         let maxX = min(buffer.width, Int((roi.maxX * Double(buffer.width)).rounded(.up)))
@@ -911,9 +885,14 @@ internal struct FrameSignalExtractor: Sendable {
     /// combined with center-weighted composition and edge-clipping health.
     func computeFramingAndAestheticsScore(
         of cgImage: CGImage,
+        grayscaleBuffer: WorkingGrayscaleBuffer? = nil,
         subjectBounds: CGRect?
     ) async -> Double {
-        let framingHealth = computeFramingHealth(of: cgImage, subjectBounds: subjectBounds)
+        let framingHealth = computeFramingHealth(
+            of: cgImage,
+            grayscaleBuffer: grayscaleBuffer,
+            subjectBounds: subjectBounds
+        )
 
         if #available(macOS 15.0, *) {
             do {
@@ -932,7 +911,11 @@ internal struct FrameSignalExtractor: Sendable {
         return framingHealth
     }
 
-    private func computeFramingHealth(of cgImage: CGImage, subjectBounds: CGRect?) -> Double {
+    private func computeFramingHealth(
+        of cgImage: CGImage,
+        grayscaleBuffer: WorkingGrayscaleBuffer?,
+        subjectBounds: CGRect?
+    ) -> Double {
         if let rect = subjectBounds {
             // Penalize clipped subject limbs/wings touching the frame boundary.
             var clippedEdges = 0
@@ -963,7 +946,7 @@ internal struct FrameSignalExtractor: Sendable {
         }
 
         // Center-weighted composition fallback: compare inner 50% detail energy against full-frame energy.
-        guard let buffer = makeGrayscaleBuffer(from: cgImage, size: 128) else { return 0.5 }
+        guard let buffer = grayscaleBuffer ?? makeGrayscaleBuffer(from: cgImage, size: 128) else { return 0.5 }
         let profile = computeTileSharpnessProfile(from: buffer, gridSize: 8)
         var centerEnergy = 0.0
         var totalEnergy = 0.0

@@ -147,16 +147,20 @@ internal enum PanoramaProjectionSolver {
             projection: resolvedProjection,
             focalLength: refinedFocalPx
         )
-        guard unrotatedRect.width > 16, unrotatedRect.height > 16,
-              unrotatedRect.width.isFinite, unrotatedRect.height.isFinite else {
+        guard unrotatedRect.width.isFinite, unrotatedRect.height.isFinite,
+              unrotatedRect.origin.x.isFinite, unrotatedRect.origin.y.isFinite,
+              unrotatedRect.width > 16, unrotatedRect.height > 16 else {
             throw PanoramaError.invalidCanvasBounds(
-                width: Int(unrotatedRect.width),
-                height: Int(unrotatedRect.height)
+                width: safeInt(unrotatedRect.width),
+                height: safeInt(unrotatedRect.height)
             )
         }
 
         let unrotCX = unrotatedRect.midX
         let unrotCY = unrotatedRect.midY
+        guard unrotCX.isFinite, unrotCY.isFinite else {
+            throw PanoramaError.invalidCanvasBounds(width: 0, height: 0)
+        }
 
         // 7. Compute rotated bounding box after applying horizon rotation.
         let rawRotatedSize = computeRotatedBoundsSize(
@@ -167,10 +171,17 @@ internal enum PanoramaProjectionSolver {
             unrotatedCenterY: unrotCY,
             horizonRadians: totalHorizonRad
         )
+        guard rawRotatedSize.width.isFinite, rawRotatedSize.height.isFinite,
+              rawRotatedSize.width > 16, rawRotatedSize.height > 16 else {
+            throw PanoramaError.invalidCanvasBounds(
+                width: safeInt(rawRotatedSize.width),
+                height: safeInt(rawRotatedSize.height)
+            )
+        }
 
         // 8. Determine global canvas scale factor honoring `upscaleFromProxy` (full native sensor resolution
         //    from 1024px alignment proxies), optional `maxWorkingDimension`, and safe tile/memory limits.
-        var canvasScale = max(1.0, upscaleFromProxy)
+        var canvasScale = (upscaleFromProxy.isFinite && upscaleFromProxy > 0) ? max(1.0, upscaleFromProxy) : 1.0
         if capCanvasToMaxWorkingDimension,
            let maxDim = request.maxWorkingDimension,
            maxDim > 0,
@@ -186,13 +197,27 @@ internal enum PanoramaProjectionSolver {
         if rawRotatedSize.height * canvasScale > Double(maxSafeCanvasHeight) {
             canvasScale = min(canvasScale, Double(maxSafeCanvasHeight) / rawRotatedSize.height)
         }
-        let projectedPixels = (rawRotatedSize.width * canvasScale) * (rawRotatedSize.height * canvasScale)
-        if projectedPixels > Double(maxSafeCanvasPixels) {
-            canvasScale *= sqrt(Double(maxSafeCanvasPixels) / projectedPixels)
+        let scaledWEstimate = rawRotatedSize.width * canvasScale
+        let scaledHEstimate = rawRotatedSize.height * canvasScale
+        let projectedPixels = scaledWEstimate * scaledHEstimate
+        if !projectedPixels.isFinite || projectedPixels > Double(maxSafeCanvasPixels) {
+            let safePixels = projectedPixels.isFinite ? projectedPixels : Double(maxSafeCanvasWidth) * Double(maxSafeCanvasHeight)
+            canvasScale *= sqrt(Double(maxSafeCanvasPixels) / max(safePixels, 1.0))
         }
 
-        let finalWidth = max(16, Int((rawRotatedSize.width * canvasScale).rounded(.up)))
-        let finalHeight = max(16, Int((rawRotatedSize.height * canvasScale).rounded(.up)))
+        let finalWidthD = (rawRotatedSize.width * canvasScale).rounded(.up)
+        let finalHeightD = (rawRotatedSize.height * canvasScale).rounded(.up)
+        guard canvasScale.isFinite, canvasScale > 0,
+              finalWidthD.isFinite, finalHeightD.isFinite,
+              finalWidthD >= 1, finalHeightD >= 1 else {
+            throw PanoramaError.invalidCanvasBounds(
+                width: safeInt(finalWidthD),
+                height: safeInt(finalHeightD)
+            )
+        }
+
+        let finalWidth = max(16, min(maxSafeCanvasWidth, Int(min(Double(maxSafeCanvasWidth), finalWidthD))))
+        let finalHeight = max(16, min(maxSafeCanvasHeight, Int(min(Double(maxSafeCanvasHeight), finalHeightD))))
         let scaledFocal = max(16.0, refinedFocalPx * canvasScale)
         let scaledUnrotCX = unrotCX * canvasScale
         let scaledUnrotCY = unrotCY * canvasScale
@@ -278,6 +303,9 @@ internal enum PanoramaProjectionSolver {
         _ proxyLayout: PanoramaCanvasLayout,
         upscaleFactor: Double
     ) -> PanoramaCanvasLayout {
+        guard upscaleFactor.isFinite, upscaleFactor > 0 else {
+            return proxyLayout
+        }
         var scale = max(1.0, upscaleFactor)
         let baseW = Double(max(1, proxyLayout.canvasWidth))
         let baseH = Double(max(1, proxyLayout.canvasHeight))
@@ -289,16 +317,22 @@ internal enum PanoramaProjectionSolver {
             scale = min(scale, Double(maxSafeCanvasHeight) / baseH)
         }
         let projectedPixels = (baseW * scale) * (baseH * scale)
-        if projectedPixels > Double(maxSafeCanvasPixels) {
-            scale *= sqrt(Double(maxSafeCanvasPixels) / projectedPixels)
+        if !projectedPixels.isFinite || projectedPixels > Double(maxSafeCanvasPixels) {
+            let safePixels = projectedPixels.isFinite ? projectedPixels : Double(maxSafeCanvasWidth) * Double(maxSafeCanvasHeight)
+            scale *= sqrt(Double(maxSafeCanvasPixels) / max(safePixels, 1.0))
         }
 
-        guard scale > 1.0001 else {
+        guard scale.isFinite, scale > 1.0001 else {
             return proxyLayout
         }
 
-        let newWidth = max(16, min(maxSafeCanvasWidth, Int((baseW * scale).rounded(.up))))
-        let newHeight = max(16, min(maxSafeCanvasHeight, Int((baseH * scale).rounded(.up))))
+        let newWidthD = (baseW * scale).rounded(.up)
+        let newHeightD = (baseH * scale).rounded(.up)
+        guard newWidthD.isFinite, newHeightD.isFinite else {
+            return proxyLayout
+        }
+        let newWidth = max(16, min(maxSafeCanvasWidth, Int(min(Double(maxSafeCanvasWidth), newWidthD))))
+        let newHeight = max(16, min(maxSafeCanvasHeight, Int(min(Double(maxSafeCanvasHeight), newHeightD))))
         let newFocal = max(16.0, proxyLayout.focalLengthPixels * scale)
         let newUnrotCX = proxyLayout.unrotatedCenterX * scale
         let newUnrotCY = proxyLayout.unrotatedCenterY * scale
@@ -697,7 +731,8 @@ internal enum PanoramaProjectionSolver {
         @inline(__always)
         func reprojectionResidual(
             sample: BundleResidualSample,
-            rots: [simd_double3x3],
+            rotA: simd_double3x3,
+            rotB: simd_double3x3,
             baseF: Double
         ) -> SIMD2<Double>? {
             let a = sample.fromIndex
@@ -709,7 +744,7 @@ internal enum PanoramaProjectionSolver {
                 sample.fromPt.y - frameSizes[a].height * 0.5,
                 fa
             )
-            let cb = rots[b].transpose * (rots[a] * ca)
+            let cb = rotB.transpose * (rotA * ca)
             guard cb.z > 1e-3 else { return nil }
             let predX = fb * (cb.x / cb.z) + frameSizes[b].width * 0.5
             let predY = fb * (cb.y / cb.z) + frameSizes[b].height * 0.5
@@ -719,7 +754,12 @@ internal enum PanoramaProjectionSolver {
         func evaluateCost(rots: [simd_double3x3], baseF: Double) -> Double {
             var total = 0.0
             for s in samples {
-                guard let r = reprojectionResidual(sample: s, rots: rots, baseF: baseF) else {
+                guard let r = reprojectionResidual(
+                    sample: s,
+                    rotA: rots[s.fromIndex],
+                    rotB: rots[s.toIndex],
+                    baseF: baseF
+                ) else {
                     total += s.weight * 10.0
                     continue
                 }
@@ -759,41 +799,39 @@ internal enum PanoramaProjectionSolver {
             let focalPerturbed = focal * exp(epsLogF)
 
             for s in samples {
-                guard let r0 = reprojectionResidual(sample: s, rots: rotations, baseF: focal) else { continue }
+                let a = s.fromIndex
+                let b = s.toIndex
+                let origA = rotations[a]
+                let origB = rotations[b]
+                guard let r0 = reprojectionResidual(sample: s, rotA: origA, rotB: origB, baseF: focal) else { continue }
                 let err = simd_length(r0)
                 let huberW = (err <= huberDelta) ? 1.0 : (huberDelta / max(err, 1e-9))
                 let w = s.weight * huberW * (invNormPx * invNormPx)
 
-                let a = s.fromIndex
-                let b = s.toIndex
                 let slotA = paramSlot[a]
                 let slotB = paramSlot[b]
 
-                // Collect active parameter indices and 2-vector Jacobian columns for this residual.
+                // Collect active parameter indices and 2-vector Jacobian columns directly without copying `rotations`.
                 var activeCols: [(index: Int, jac: SIMD2<Double>)] = []
                 activeCols.reserveCapacity(7)
 
                 if slotA >= 0 {
-                    let origA = rotations[a]
                     for axis in 0..<3 {
-                        var tmpA = rotations
-                        tmpA[a] = rotPerturbations[axis] * origA
-                        if let rp = reprojectionResidual(sample: s, rots: tmpA, baseF: focal) {
+                        let pertA = rotPerturbations[axis] * origA
+                        if let rp = reprojectionResidual(sample: s, rotA: pertA, rotB: origB, baseF: focal) {
                             activeCols.append((slotA + axis, (rp - r0) / epsRot))
                         }
                     }
                 }
                 if slotB >= 0 {
-                    let origB = rotations[b]
                     for axis in 0..<3 {
-                        var tmpB = rotations
-                        tmpB[b] = rotPerturbations[axis] * origB
-                        if let rp = reprojectionResidual(sample: s, rots: tmpB, baseF: focal) {
+                        let pertB = rotPerturbations[axis] * origB
+                        if let rp = reprojectionResidual(sample: s, rotA: origA, rotB: pertB, baseF: focal) {
                             activeCols.append((slotB + axis, (rp - r0) / epsRot))
                         }
                     }
                 }
-                if let rpf = reprojectionResidual(sample: s, rots: rotations, baseF: focalPerturbed) {
+                if let rpf = reprojectionResidual(sample: s, rotA: origA, rotB: origB, baseF: focalPerturbed) {
                     activeCols.append((focalParamIndex, (rpf - r0) / epsLogF))
                 }
 
@@ -1094,6 +1132,12 @@ internal enum PanoramaProjectionSolver {
         return pts
     }
 
+    private static func safeInt(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        let clamped = max(Double(Int.min / 2), min(Double(Int.max / 2), value))
+        return Int(clamped)
+    }
+
     private static func computeUnrotatedBounds(
         frames: [PanoramaFrameGeometry],
         projection: PanoramaProjection,
@@ -1108,7 +1152,7 @@ internal enum PanoramaProjectionSolver {
             for pt in boundarySamples(width: frame.sourceWidth, height: frame.sourceHeight) {
                 guard let u = forwardProjectUnrotated(
                     sx: pt.x, sy: pt.y, frame: frame, projection: projection, focalLength: focalLength
-                ) else { continue }
+                ), u.x.isFinite, u.y.isFinite else { continue }
                 minX = min(minX, u.x)
                 minY = min(minY, u.y)
                 maxX = max(maxX, u.x)
@@ -1136,11 +1180,12 @@ internal enum PanoramaProjectionSolver {
             for pt in boundarySamples(width: frame.sourceWidth, height: frame.sourceHeight) {
                 guard let u = forwardProjectUnrotated(
                     sx: pt.x, sy: pt.y, frame: frame, projection: projection, focalLength: focalLength
-                ) else { continue }
+                ), u.x.isFinite, u.y.isFinite else { continue }
                 let dx = u.x - unrotatedCenterX
                 let dy = u.y - unrotatedCenterY
                 let rx = dx * cosH - dy * sinH
                 let ry = dx * sinH + dy * cosH
+                guard rx.isFinite, ry.isFinite else { continue }
                 maxAbsX = max(maxAbsX, abs(rx))
                 maxAbsY = max(maxAbsY, abs(ry))
             }

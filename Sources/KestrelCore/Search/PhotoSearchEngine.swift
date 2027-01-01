@@ -55,18 +55,35 @@ public enum PhotoSearchEngine {
             self.matchingFamilies = matchingFamilies
             self.matchingSceneTags = matchingSceneTags
             self.focalMillimetersQuery = focalMillimetersQuery
-            self.isBiologicalTerm = isBioFlag(isBiologicalTerm)
+            self.isBiologicalTerm = isBiologicalTerm
             self.rawIsASCII = !raw.utf8.contains(where: { $0 >= 0x80 })
         }
     }
 
-    @inline(__always)
-    private static func isBioFlag(_ value: Bool) -> Bool { value }
-
     private final class ParallelChunkBuffer<Element>: @unchecked Sendable {
-        var slots: [Element]
+        let count: Int
+        private let buffer: UnsafeMutableBufferPointer<Element>
+
         init(repeating initial: Element, count: Int) {
-            self.slots = Array(repeating: initial, count: count)
+            self.count = count
+            let ptr = UnsafeMutablePointer<Element>.allocate(capacity: max(1, count))
+            for i in 0..<count {
+                ptr.advanced(by: i).initialize(to: initial)
+            }
+            self.buffer = UnsafeMutableBufferPointer(start: ptr, count: count)
+        }
+
+        deinit {
+            if let base = buffer.baseAddress {
+                base.deinitialize(count: count)
+                base.deallocate()
+            }
+        }
+
+        @inline(__always)
+        subscript(index: Int) -> Element {
+            get { buffer[index] }
+            set { buffer[index] = newValue }
         }
     }
 
@@ -250,8 +267,13 @@ public enum PhotoSearchEngine {
     ]
 
     private static let fungalFamilies: Set<String> = [
-        "agaricaceae", "amanitaceae", "boletaceae", "caliciaceae", "cantharellaceae",
-        "cladoniaceae", "parmeliaceae", "polyporaceae", "russulaceae", "teloschistaceae"
+        "agaricaceae", "amanitaceae", "auriculariaceae", "boletaceae", "caliciaceae",
+        "cantharellaceae", "cladoniaceae", "clavariaceae", "cortinariaceae", "entolomataceae",
+        "fomitopsidaceae", "geastraceae", "graphidaceae", "hydnaceae", "hygrophoraceae",
+        "lecanoraceae", "lycoperdaceae", "morchellaceae", "parmeliaceae", "phallaceae",
+        "physciaceae", "pleurotaceae", "pluteaceae", "polyporaceae", "psathyrellaceae",
+        "ramariaceae", "russulaceae", "sclerodermataceae", "strophariaceae", "suillaceae",
+        "teloschistaceae", "tremellaceae", "tricholomataceae", "umbilicariaceae", "verrucariaceae"
     ]
 
     /// Infers canonical lowercase `taxonomicGroup` from a persisted taxonomic family string (`PhotoAsset.speciesFamily`)
@@ -280,7 +302,8 @@ public enum PhotoSearchEngine {
     }
 
     /// Single-pass zero-allocation ASCII/UTF-8 case-insensitive substring check (`haystack` contains `lowerNeedle`),
-    /// falling back to Foundation `.caseInsensitive` only when non-ASCII bytes are encountered.
+    /// falling back to Foundation `.caseInsensitive` / diacritic-insensitive matching for non-ASCII (NFC/NFD) text
+    /// and curly-apostrophe folding.
     @inline(__always)
     private static func containsCaseInsensitive(
         _ haystack: String,
@@ -290,13 +313,12 @@ public enum PhotoSearchEngine {
         let needleUTF8 = lowerNeedle.utf8
         let needleCount = needleUTF8.count
         if needleCount == 0 { return true }
-        let hayUTF8 = haystack.utf8
-        let hayCount = hayUTF8.count
-        if hayCount < needleCount { return false }
-
         if !needleIsASCII {
             return haystack.range(of: lowerNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
         }
+        let hayUTF8 = haystack.utf8
+        let hayCount = hayUTF8.count
+        if hayCount < needleCount { return false }
 
         let firstNeedle = needleUTF8[needleUTF8.startIndex]
         var hStart = hayUTF8.startIndex
@@ -304,7 +326,10 @@ public enum PhotoSearchEngine {
         while remaining >= needleCount {
             var hb = hayUTF8[hStart]
             if hb >= 0x80 {
-                return haystack.range(of: lowerNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                let normalizedHay = haystack.contains("\u{2019}") || haystack.contains("\u{2018}")
+                    ? haystack.replacingOccurrences(of: "\u{2019}", with: "'").replacingOccurrences(of: "\u{2018}", with: "'")
+                    : haystack
+                return normalizedHay.range(of: lowerNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
             }
             if hb >= 0x41 && hb <= 0x5A { hb &+= 32 }
             if hb == firstNeedle {
@@ -314,7 +339,10 @@ public enum PhotoSearchEngine {
                 while nCur != needleUTF8.endIndex {
                     var cb = hayUTF8[hCur]
                     if cb >= 0x80 {
-                        return haystack.range(of: lowerNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                        let normalizedHay = haystack.contains("\u{2019}") || haystack.contains("\u{2018}")
+                            ? haystack.replacingOccurrences(of: "\u{2019}", with: "'").replacingOccurrences(of: "\u{2018}", with: "'")
+                            : haystack
+                        return normalizedHay.range(of: lowerNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
                     }
                     if cb >= 0x41 && cb <= 0x5A { cb &+= 32 }
                     if cb != needleUTF8[nCur] {
@@ -337,31 +365,59 @@ public enum PhotoSearchEngine {
     /// Parses a free-text search query into normalized tokens with expanded synonyms.
     ///
     /// Args:
-    ///   query: Raw user search text (e.g., `"bird 600mm"` or `"plant"`).
+    ///   query: Raw user search text (e.g., `"bird 600mm"` or `"bird of prey"`).
     ///
     /// Returns:
     ///   Array of `ParsedQueryToken` items (`[]` when `query` is blank).
     public static func parseQuery(_ query: String) -> [ParsedQueryToken] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var trimmed = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+            .lowercased()
         guard !trimmed.isEmpty else { return [] }
+
+        var phraseTokens: [ParsedQueryToken] = []
+        if trimmed.contains("bird of prey"), let fams = vernacularToFamilies["bird of prey"] {
+            trimmed = trimmed.replacingOccurrences(of: "bird of prey", with: " ")
+            phraseTokens.append(
+                ParsedQueryToken(
+                    raw: "bird of prey",
+                    matchingTaxonGroups: [],
+                    matchingFamilies: fams,
+                    matchingSceneTags: ["bird of prey", "raptor"],
+                    focalMillimetersQuery: nil,
+                    isBiologicalTerm: true
+                )
+            )
+        }
 
         let rawTokens = trimmed
             .components(separatedBy: .whitespacesAndNewlines)
-            .map { $0.trimmingCharacters(in: CharacterSet.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-+."))) }
+            .map { $0.trimmingCharacters(in: CharacterSet.punctuationCharacters.subtracting(CharacterSet(charactersIn: "-+.'"))) }
             .filter { !$0.isEmpty }
 
-        return rawTokens.map { raw in
+        let wordTokens = rawTokens.map { raw in
             var taxonGroups = Set<String>()
             var families = Set<String>()
             var sceneTags = Set<String>([raw])
             var isBio = false
 
-            // Strip trailing plural 's' for singular lookup as well.
-            let singular: String = (raw.count > 3 && raw.hasSuffix("s") && !raw.hasSuffix("ss"))
-                ? String(raw.dropLast())
-                : raw
+            // Generate English singular candidates (`foxes` -> `fox`, `butterflies` -> `butterfly`, `thrushes` -> `thrush`).
+            var candidates: [String] = [raw]
+            if raw != "species" && raw != "series" && raw != "aves" {
+                if raw.count > 4 && raw.hasSuffix("ies") {
+                    candidates.append(String(raw.dropLast(3)) + "y")
+                }
+                if raw.count > 4 && raw.hasSuffix("es") {
+                    candidates.append(String(raw.dropLast(2)))
+                }
+                if raw.count > 3 && raw.hasSuffix("s") && !raw.hasSuffix("ss") {
+                    candidates.append(String(raw.dropLast()))
+                }
+            }
 
-            for candidate in [raw, singular] {
+            for candidate in candidates {
                 if let broad = broadKindExpansions[candidate] {
                     taxonGroups.formUnion(broad.taxonGroups)
                     sceneTags.formUnion(broad.sceneTags)
@@ -396,6 +452,7 @@ public enum PhotoSearchEngine {
                 isBiologicalTerm: isBio
             )
         }
+        return phraseTokens + wordTokens
     }
 
     @inline(__always)
@@ -464,17 +521,20 @@ public enum PhotoSearchEngine {
                     localMatches.append(grp)
                 }
             }
-            chunkBuffer.slots[chunkIdx] = localMatches
+            chunkBuffer[chunkIdx] = localMatches
         }
 
         var totalMatched = 0
-        for slot in chunkBuffer.slots {
-            totalMatched &+= slot.count
+        for idx in 0..<chunkCount {
+            totalMatched &+= chunkBuffer[idx].count
         }
         var combined: [PhotoGroup] = []
         combined.reserveCapacity(totalMatched)
-        for slot in chunkBuffer.slots where !slot.isEmpty {
-            combined.append(contentsOf: slot)
+        for idx in 0..<chunkCount {
+            let slot = chunkBuffer[idx]
+            if !slot.isEmpty {
+                combined.append(contentsOf: slot)
+            }
         }
         return combined
     }
@@ -560,7 +620,7 @@ public enum PhotoSearchEngine {
                 let start = chunkIdx * chunkSize
                 guard start < total else { return }
                 let end = min(total, start + chunkSize)
-                chunkBuffer.slots[chunkIdx] = accumulateChipCounts(
+                chunkBuffer[chunkIdx] = accumulateChipCounts(
                     groups: groups,
                     range: start..<end,
                     assetsByID: assetsByID,
@@ -573,7 +633,8 @@ public enum PhotoSearchEngine {
                 )
             }
             var sum = ChipCountAccumulator()
-            for slot in chunkBuffer.slots {
+            for idx in 0..<chunkCount {
+                let slot = chunkBuffer[idx]
                 sum.bird &+= slot.bird
                 sum.plant &+= slot.plant
                 sum.mammal &+= slot.mammal

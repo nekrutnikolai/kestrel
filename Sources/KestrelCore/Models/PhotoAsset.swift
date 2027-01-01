@@ -298,8 +298,9 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
             }
         }
         if make.contains("NIKON") {
-            if model.contains("D500") || model.contains("D7500") || model.contains("D7200") || model.contains("D7100")
-                || (model.contains("D5") && model.count >= 5) || (model.contains("D3") && model.count >= 5)
+            if model.contains("D500") || model.contains("D7500") || model.contains("D7200") || model.contains("D7100") || model.contains("D7000")
+                || model.contains("D5600") || model.contains("D5500") || model.contains("D5300") || model.contains("D5200") || model.contains("D5100") || model.contains("D5000")
+                || model.contains("D3500") || model.contains("D3400") || model.contains("D3300") || model.contains("D3200") || model.contains("D3100") || model.contains("D3000") || model.contains("D300")
                 || model.contains("Z50") || model.contains("ZFC") || model.contains("Z30") {
                 return 1.52
             }

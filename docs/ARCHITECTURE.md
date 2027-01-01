@@ -20,22 +20,28 @@ flowchart TD
     end
 
     subgraph Grouping["Auto-Group & Ranking Engine"]
-        CLUST["Temporal + Visual + Geometry Clustering"]
+        CLUST["Burst-by-Default Temporal + Visual + Geometry Clustering"]
         BURST["Burst Ranker (Animal/Subject Mask + Focus Score)"]
         BRACK["Focus Bracket Detector"]
         PANO["Panorama Sweep Detector"]
     end
 
     subgraph Compute["Tier 2: 16-Bit RAW & Apple Silicon Compute"]
-        RAW["GPU 16-Bit RAW Decode (CIRAWFilter -> MTLTexture)"]
-        STACK["Metal Focus Stacker (Align + Laplacian Pyramid)"]
-        STITCH["Metal Panorama Stitcher (Warp + Multi-Band Blend)"]
-        WILD["Wildlife ID (ANE Core ML + Geo-Prior + Opt-in Online)"]
+        RAW["GPU 10-Bit P3 Decode (.bgr10a2Unorm / 16,384 px Clamp)"]
+        STACK["Metal Focus Stacker (Natural Depth Map | Detailed Linear Pyramid)"]
+        STITCH["Metal Panorama Stitcher (SO(3) BA + Vignette + Graph-Cut + 1,024 px Tile Pyramid)"]
+        WILD["Wildlife ID (4-Part BioCLIP 2.5 ANE + Geo-Prior + Opt-in Online)"]
     end
 
-    subgraph Output["Export & Sync"]
-        APOut["Send Picks & Merged Masters to Apple Photos"]
-        DiskOut["Export 16-bit TIFF / DNG / HEIF / JPEG + IPTC/XMP"]
+    subgraph Persist["SQLite WAL Sidecar & Artifact Store"]
+        DB["catalog.sqlite (asset_state · classification_feedback\nstaged_photo_deletions · merged_masters)"]
+        ART["MergedArtifacts/ (1 GiB LRU Quota)\npreview.jpg · alignment.png · coverage.png · tiles/"]
+    end
+
+    subgraph Output["Triage, Export & Sync"]
+        TRIAGE["Favorites (♥ / F / .) · Staged Trash (⌫ -> ⇧⌘⌫)\nKeep Only This (⌥⌫) · O(k) Delta Undo"]
+        APOut["Send Favorites & Merged Masters to Apple Photos"]
+        DiskOut["Export 10-bit HEIF / 16-bit LZW TIFF / JPEG + IPTC/XMP"]
     end
 
     SD --> EXIF
@@ -51,12 +57,16 @@ flowchart TD
     PANO --> RAW --> STITCH
     BURST --> WILD
 
-    RAW --> APOut
+    RAW --> TRIAGE
+    WILD --> DB
+    TRIAGE --> DB
+    STACK --> ART --> DB
+    STITCH --> ART --> DB
     STACK --> APOut
     STITCH --> APOut
-    WILD --> APOut
     STACK --> DiskOut
     STITCH --> DiskOut
+    TRIAGE --> APOut
 ```
 
 ---
@@ -243,18 +253,20 @@ When offline confidence is low (e.g., `< 70%`), juvenile plumage is ambiguous, o
 Processing 20× 45 MP RAW frames in 16-bit float (`8 bytes/pixel`) naively requires ~7.2 GB just for uncompressed textures—easy to blow up a 16 GB Mac if pyramids are held simultaneously in memory.
 
 Kestrel prevents OOM and thermal throttling via:
-- **Streaming Pyramid Accumulation (Focus Stacking):** Decode, align, and accumulate slices sequentially (or in small batches of 2–3) into running pyramid accumulator buffers rather than holding all 20 full-res 16-bit pyramids in RAM at once. Peak memory stays under ~1.5–2.5 GB even for a 40-frame 60 MP stack.
-- **Tiled Compute for Giant Panoramas:** For stitched panoramas exceeding Metal's max texture dimension (`16384 × 16384` px) or memory budget, render output in overlapping GPU tiles (`4096 × 4096`) and stream directly to disk (`CGImageDestination` / tiled TIFF).
+- **Streaming Pyramid Accumulation (Focus Stacking):** Decode, align, and accumulate slices sequentially into running extended-linear Display P3 pyramid / guided-filter depth-map accumulators rather than holding all full-res pyramids in RAM at once, keeping peak memory bounded even on 120-slice stacks.
+- **Tiled Compute & `1,024 px` Deep-Zoom Pyramids for Giant Panoramas:** Pass 1 solves registration, 3D $SO(3)$ bundle adjustment, and Graph-Cut seams on `1,024 px` proxies; Pass 2 streams Stage 6 tiles in column-major order and builds a disk-backed `1,024 × 1,024` Display P3 `PanoramaTilePyramid` rendered through `MetalTiledImageViewport` (`<= 128 MB` LRU tile cache). Standard single-texture uploads in `RAWDecoder` are clamped to `16,384 px` (matching Apple Silicon's hardware limit), and HEIC master exports above `16,384 px` automatically route to lossless 16-bit LZW TIFF.
+- **Single Immutable `CIContext` & `UnifiedMemoryWatchdog`:** `MetalContext` holds one persistent `CIContext` (cleared in-place, never rotated, avoiding internal `MTLHeap` slab leaks). `UnifiedMemoryWatchdog` polls Mach `TASK_VM_INFO` `phys_footprint` (`1.6 GiB` soft trim / `2.2 GiB` hard purge), and `MergedMasterArtifactStore` enforces a `1 GiB` LRU disk quota across persisted diagnostics and tile pyramids.
 - **Hardware-Aware Queues:**
-  - Dedicated Swift structured-concurrency queues: `.userInteractive` for 120Hz Metal viewport pan/zoom, `.utility` for ANE indexing & species ID, `.userInitiated` for active Focus Stack / Panorama jobs with live progress and instant cancellation.
+  - Dedicated Swift structured-concurrency queues: `.userInteractive` for 120 Hz Metal viewport pan/zoom (`⌥⌘F` Focus Peaking, `⌘+`/`⌘-` zoom, `Space`/`Z` Fit ↔ 1:1), `.utility` for ANE indexing & species ID, `.userInitiated` for active Focus Stack / Panorama jobs with live progress and instant cancellation.
   - Monitor `ProcessInfo.processInfo.thermalState` and available GPU working set (`MTLDevice.recommendedMaxWorkingSetSize`) to scale concurrency dynamically on fanless MacBook Air vs. Mac Studio.
 
 ---
 
 ## 9. Local Persistence & Sidecar Cache
 
-Kestrel never mutates original RAW files. All triage state lives in a lightweight local **SQLite** database (`~/Library/Application Support/Kestrel/catalog.sqlite` + optional per-folder `.kestrel/` sidecar cache):
-- Indexed asset fingerprints (path / PhotoKit `localIdentifier` + fast partial content hash)
-- Computed FeaturePrint vectors, sharpness scores, subject bounding boxes, and species predictions
-- User triage state (`pick` / `reject` / `unflagged`), manual group edits, and links between source brackets and rendered Focus Stack / Panorama masters
-- Cached Tier 1 thumbnails (LRU disk cache with configurable GB cap)
+Kestrel never mutates original RAW files. All non-destructive metadata, feedback, staged deletions, and merged-master links live in a local **SQLite WAL** database (`~/Library/Application Support/Kestrel/catalog.sqlite`, managed by `SidecarCatalog`), paired with disk-backed merged-master artifacts under `~/Library/Application Support/Kestrel/MergedArtifacts/` (`1 GiB` LRU quota):
+
+- **`asset_state`:** Keyed by `asset_id` (`PhotoAsset.id`); stores `sharpness_score`, `species_label`, `is_favorite` (synced with Apple Photos Favorites), `species_family`, `wildlife_scanned`, `scene_tags`, `subject_bbox` (normalized top-left bounding box), `optical_exif` (persisted camera/lens/focal/exposure headers for whole-library Insights), `group_kind_override` (locks manual group-type corrections against background refinement), `updated_at`, and the legacy `pick_state` column (preserved for backward compatibility; **Pick/Reject UX is retired** in favor of Apple Photos Favorites `♥` / `F` / `.`, reversible Staged Trash `⌫` → `⇧⌘⌫`, and `Keep Only This` `⌥⌫`).
+- **`classification_feedback`:** Structured user feedback records (`feedback_id`, `created_at`, `feedback_kind`, `asset_ids_json`, `predicted_value`, `corrected_value`, `focal_length_mm`, `frame_count`, `note`) capturing misclassified groups and wildlife species corrections, exportable from Settings as JSON.
+- **`staged_photo_deletions`:** Reversible queue of Apple Photos assets staged via `⌫` / `⌥⌫` (`asset_id`, `local_identifier`, `filename`, `staged_at`), persisting across album switches and restarts until committed in a single PhotoKit confirmation (`⇧⌘⌫`) or undone (`⌘Z` / `⌃Z`).
+- **`merged_masters`:** Indexed by `exported_asset_id` and `source_group_id` (`master_id`, `source_group_id`, `source_asset_ids_json`, `exported_asset_id`, `kind`, `projection`, `pixel_width`, `pixel_height`, `matched_feature_count`, `fused_slice_count`, `elapsed_seconds`, `alignment_map_path`, `coverage_map_path`, `display_preview_path`, `tile_pyramid_dir`, `created_at`). Uses `ON CONFLICT(master_id) DO UPDATE` with `COALESCE` so partial metadata refreshes never clobber an existing non-null `exported_asset_id` or artifact path.

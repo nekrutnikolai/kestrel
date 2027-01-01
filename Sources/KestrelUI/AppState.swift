@@ -72,7 +72,7 @@ public enum GroupFilter: String, CaseIterable, Identifiable, Sendable {
 @MainActor
 @Observable
 public final class KestrelAppState {
-    private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "AppState")
+    private nonisolated static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "AppState")
 
     // MARK: - Workspace Mode & Source State
 
@@ -80,13 +80,8 @@ public final class KestrelAppState {
         didSet {
             guard workspaceMode != oldValue else { return }
             if workspaceMode != .loupe {
-                decodeTask?.cancel()
-                decodeTask = nil
-                decodeTaskAssetID = nil
-                decodeTaskIsFullSensor = false
-                fullSensorUpgradeTask?.cancel()
-                fullSensorUpgradeTask = nil
-                fullSensorUpgradeAssetID = nil
+                cancelDecodeTask()
+                cancelFullSensorUpgradeTask()
                 downloadProgress = nil
                 activeFrame = nil
                 activeFrameAssetID = nil
@@ -330,7 +325,13 @@ public final class KestrelAppState {
     public var downloadProgress: Double?
     public var transientHUDMessage: String?
     public var completedMergeBanner: CompletedMergeBanner?
-    public var errorMessage: String?
+    public var errorMessage: String? {
+        didSet {
+            if errorMessage == nil {
+                isErrorMessagePersistent = false
+            }
+        }
+    }
 
     // MARK: - Viewport & Inspector State (Canvas-First: Inspector Hidden on Cold Launch)
 
@@ -483,6 +484,8 @@ public final class KestrelAppState {
             guard gallerySortOrder != oldValue else { return }
             cachedFilteredGroups = nil
             cachedFilteredGroupIndexByID = nil
+            cachedFlatAssetIDs = nil
+            cachedFlatIndexByID = nil
             lastGalleryPrefetchAnchorIndex = -999
         }
     }
@@ -547,7 +550,7 @@ public final class KestrelAppState {
     public var services: KestrelServices
     public var viewportProvider: any ViewportSurfaceProvider
     public let undoManager = UndoManager()
-    private var catalog: SidecarCatalog?
+    @ObservationIgnored private var catalog: SidecarCatalog?
     private let bootstrapFactory: (@Sendable () async -> (services: KestrelServices, viewport: any ViewportSurfaceProvider))?
 
     // MARK: - Concurrency, Key Monitor & Bounded LRU Tracking
@@ -573,6 +576,8 @@ public final class KestrelAppState {
     @ObservationIgnored private var cachedSummaryCounts: (favorites: Int, hasMixedFormats: Bool)?
     @ObservationIgnored private var cachedUnscannedWildlifeGroupCount: Int?
     @ObservationIgnored private var cachedInsightsSnapshot: ShootInsightsSnapshot?
+    @ObservationIgnored private var cachedDiscoveredSpeciesLabels: [String]?
+    @ObservationIgnored private var cachedDiscoveredFamilyLabels: [String]?
     private enum MergedMasterCacheKind: Equatable {
         case focusStack
         case panorama
@@ -585,35 +590,44 @@ public final class KestrelAppState {
 
     @ObservationIgnored private var mergedMasterLRUOrder: [MergedMasterCacheKey] = []
     @ObservationIgnored private var speciesPredictionLRUOrder: [String] = []
-    private var memoryWatchdog: UnifiedMemoryWatchdog?
+    @ObservationIgnored private var memoryWatchdog: UnifiedMemoryWatchdog?
 
     private let maxCachedMergedMasters = 16
     private let maxCachedSpeciesPredictions = 1_024
 
-    private(set) var sourceGeneration: UInt64 = 0
-    private var sourceLoadTask: Task<Void, Never>?
-    private var groupRefinementTask: Task<Void, Never>?
-    private var sceneTagIndexingTask: Task<Void, Never>?
-    private var opticalMetadataIndexingTask: Task<Void, Never>?
-    private var activeGroupScoringTask: Task<Void, Never>?
-    private var wildlifeScanTask: Task<Void, Never>?
-    private var wildlifeResetPersistenceTask: Task<Void, Never>?
-    private var activeWildlifeScanID: UUID?
-    private var activeWildlifeScanIsManual: Bool = false
-    private var subjectBoxDetectionTask: Task<Void, Never>?
-    private var activeSubjectBoxTaskID: UUID?
+    @ObservationIgnored private(set) var sourceGeneration: UInt64 = 0
+    @ObservationIgnored private var isErrorMessagePersistent: Bool = false
+    @ObservationIgnored private var deletionSessionEpoch: Int = 0
+    @ObservationIgnored private var inFlightDeletionAssetIDs: Set<String> = []
+    @ObservationIgnored private var mergedMasterWriteTail: Task<Void, Never>?
+    @ObservationIgnored private var favoriteWriteTailsByAssetID: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var favoriteWriteTokensByAssetID: [String: UUID] = [:]
+    @ObservationIgnored private var speciesWarmupTask: Task<Void, Never>?
+    @ObservationIgnored private var sourceLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var groupRefinementTask: Task<Void, Never>?
+    @ObservationIgnored private var sceneTagIndexingTask: Task<Void, Never>?
+    @ObservationIgnored private var opticalMetadataIndexingTask: Task<Void, Never>?
+    @ObservationIgnored private var activeGroupScoringTask: Task<Void, Never>?
+    @ObservationIgnored private var wildlifeScanTask: Task<Void, Never>?
+    @ObservationIgnored private var wildlifeResetPersistenceTask: Task<Void, Never>?
+    @ObservationIgnored private var activeWildlifeScanID: UUID?
+    @ObservationIgnored private var activeWildlifeScanIsManual: Bool = false
+    @ObservationIgnored private var subjectBoxDetectionTask: Task<Void, Never>?
+    @ObservationIgnored private var activeSubjectBoxTaskID: UUID?
     @ObservationIgnored private var refinedSubjectBoxAssetIDs: Set<String> = []
     @ObservationIgnored private var stagedAssetSnapshotsByID: [String: PhotoAsset] = [:]
     @ObservationIgnored private var stagedAssetSourceAlbumIDByID: [String: String] = [:]
     @ObservationIgnored private var hasLoadedPersistedStagedDeletions: Bool = false
-    private var decodeTask: Task<Void, Never>?
-    private var decodeTaskAssetID: String?
-    private var decodeTaskIsFullSensor: Bool = false
-    private var fullSensorUpgradeTask: Task<Void, Never>?
-    private var fullSensorUpgradeAssetID: String?
-    private var hudDismissTask: Task<Void, Never>?
-    private var mergeBannerDismissTask: Task<Void, Never>?
-    private var keyMonitor: Any?
+    @ObservationIgnored private var decodeTask: Task<Void, Never>?
+    @ObservationIgnored private var decodeTaskAssetID: String?
+    @ObservationIgnored private var decodeTaskIsFullSensor: Bool = false
+    @ObservationIgnored private var activeDecodeToken: UUID?
+    @ObservationIgnored private var fullSensorUpgradeTask: Task<Void, Never>?
+    @ObservationIgnored private var fullSensorUpgradeAssetID: String?
+    @ObservationIgnored private var activeUpgradeToken: UUID?
+    @ObservationIgnored private var hudDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var mergeBannerDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var keyMonitor: Any?
     @ObservationIgnored private var thumbnailTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var thumbnailUpgradeTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var thumbnailLRUOrder: [String] = []
@@ -630,6 +644,26 @@ public final class KestrelAppState {
     @ObservationIgnored private var pendingThumbnailQueue: [PhotoAsset] = []
     @ObservationIgnored private var pendingThumbnailUpgradeQueue: [PhotoAsset] = []
 
+    private func cancelDecodeTask() {
+        decodeTask?.cancel()
+        decodeTask = nil
+        decodeTaskAssetID = nil
+        decodeTaskIsFullSensor = false
+        activeDecodeToken = nil
+    }
+
+    private func cancelFullSensorUpgradeTask() {
+        fullSensorUpgradeTask?.cancel()
+        fullSensorUpgradeTask = nil
+        fullSensorUpgradeAssetID = nil
+        activeUpgradeToken = nil
+    }
+
+    private func presentPersistenceError(_ message: String) {
+        isErrorMessagePersistent = true
+        errorMessage = message
+    }
+
     private func invalidateFilterAndNavigationCaches() {
         cachedToolbarAndSpeciesGroups = nil
         cachedFilteredGroups = nil
@@ -640,6 +674,8 @@ public final class KestrelAppState {
         cachedSuggestionChips = nil
         cachedUnscannedWildlifeGroupCount = nil
         cachedInsightsSnapshot = nil
+        cachedDiscoveredSpeciesLabels = nil
+        cachedDiscoveredFamilyLabels = nil
     }
 
     private func invalidateSummaryCaches() {
@@ -852,6 +888,106 @@ public final class KestrelAppState {
 
     // MARK: - Persisted Merged Master Artifacts & Deep-Zoom Manifests
 
+    @discardableResult
+    private func enqueueMergedMasterCatalogWrite(
+        operationName: String,
+        _ work: @escaping @MainActor (SidecarCatalog) async throws -> Void
+    ) -> Task<Void, Never> {
+        let previous = mergedMasterWriteTail
+        let task = Task { @MainActor [weak self] in
+            _ = await previous?.value
+            guard let self else { return }
+            do {
+                let cat = try await self.resolveCatalog()
+                try await work(cat)
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error(
+                    "Merged master catalog \(operationName, privacy: .public) failed: \(error.localizedDescription, privacy: .public)"
+                )
+                self.presentPersistenceError("Could not save merged master metadata: \(error.localizedDescription)")
+            }
+        }
+        mergedMasterWriteTail = task
+        return task
+    }
+
+    private static func inferredFocusReferencePreviewPath(for record: MergedMasterRecord) -> String? {
+        guard record.kind == .focusBracket else { return nil }
+        let anchorPath = record.displayPreviewPath ?? record.coverageMapPath
+        guard let anchorPath, !anchorPath.isEmpty else { return nil }
+        let parentDir = URL(fileURLWithPath: anchorPath, isDirectory: false).deletingLastPathComponent()
+        let candidate = parentDir.appendingPathComponent("reference.jpg", isDirectory: false)
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate.path : nil
+    }
+
+    /// Records a persisted Panorama or Focus Stack `MergedMasterRecord` in memory and SQLite
+    /// (serialized on `mergedMasterWriteTail`), updating any cached `PanoramaResult` or
+    /// `FocusStackResult` with persisted artifact URLs.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) so diagnostic alignment,
+    /// focus-coverage maps, previews, and deep-zoom tiles survive export, album switches, and relaunches.
+    ///
+    /// Args:
+    ///   record: Persisted `MergedMasterRecord` returned by `MergedMasterArtifactStore`.
+    ///   exportedAssetID: Optional exported Apple Photos or disk identifier to associate immediately.
+    public func recordPersistedMergedMaster(
+        _ record: MergedMasterRecord,
+        exportedAssetID: String? = nil
+    ) {
+        let effectiveRecord: MergedMasterRecord
+        if let exportedAssetID, !exportedAssetID.isEmpty {
+            effectiveRecord = record.withExportedAssetID(exportedAssetID)
+        } else {
+            effectiveRecord = record
+        }
+
+        linkedMergedMastersByGroupID[effectiveRecord.sourceGroupID] = effectiveRecord
+        if let exported = effectiveRecord.exportedAssetID, !exported.isEmpty {
+            linkedMergedMastersByExportedAssetID[exported] = effectiveRecord
+            savedMasterIdentifierByGroupID[effectiveRecord.sourceGroupID] = exported
+        }
+
+        switch effectiveRecord.kind {
+        case .panorama:
+            if let existing = panoramaResults[effectiveRecord.sourceGroupID] {
+                let tileURL = effectiveRecord.tilePyramidDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                let alignmentURL = effectiveRecord.alignmentMapPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+                let wasPruning = isPruningBoundedResultCache
+                isPruningBoundedResultCache = true
+                panoramaResults[effectiveRecord.sourceGroupID] = existing.withPersistedArtifacts(
+                    tilePyramidURL: tileURL,
+                    alignmentMapURL: alignmentURL
+                )
+                isPruningBoundedResultCache = wasPruning
+            }
+        case .focusBracket:
+            if let existing = focusStackResults[effectiveRecord.sourceGroupID] {
+                let coverageURL = effectiveRecord.coverageMapPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+                let previewURL = effectiveRecord.displayPreviewPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+                let referenceURL = Self.inferredFocusReferencePreviewPath(for: effectiveRecord).map {
+                    URL(fileURLWithPath: $0, isDirectory: false)
+                }
+                let wasPruning = isPruningBoundedResultCache
+                isPruningBoundedResultCache = true
+                focusStackResults[effectiveRecord.sourceGroupID] = existing.withPersistedArtifacts(
+                    coverageMapURL: coverageURL,
+                    displayPreviewURL: previewURL,
+                    referencePreviewURL: referenceURL
+                )
+                isPruningBoundedResultCache = wasPruning
+            }
+        case .burst, .single:
+            break
+        }
+
+        enqueueMergedMasterCatalogWrite(operationName: "save") { cat in
+            try await cat.saveMergedMasterRecord(effectiveRecord)
+        }
+    }
+
     /// Records a persisted panorama `MergedMasterRecord` in memory and SQLite, updating any cached
     /// `PanoramaResult` with the persisted `alignment.png` and `tiles/` URLs.
     ///
@@ -862,30 +998,11 @@ public final class KestrelAppState {
     /// Args:
     ///   record: Persisted `MergedMasterRecord` returned by `MergedMasterArtifactStore`.
     public func recordPersistedPanorama(_ record: MergedMasterRecord) {
-        linkedMergedMastersByGroupID[record.sourceGroupID] = record
-        if let exported = record.exportedAssetID, !exported.isEmpty {
-            linkedMergedMastersByExportedAssetID[exported] = record
-        }
-        if let existing = panoramaResults[record.sourceGroupID] {
-            let tileURL = record.tilePyramidDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
-            let alignmentURL = record.alignmentMapPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
-            let wasPruning = isPruningBoundedResultCache
-            isPruningBoundedResultCache = true
-            panoramaResults[record.sourceGroupID] = existing.withPersistedArtifacts(
-                tilePyramidURL: tileURL,
-                alignmentMapURL: alignmentURL
-            )
-            isPruningBoundedResultCache = wasPruning
-        }
-        Task { [weak self] in
-            guard let self else { return }
-            let cat = try? await self.resolveCatalog()
-            try? await cat?.saveMergedMasterRecord(record)
-        }
+        recordPersistedMergedMaster(record)
     }
 
     /// Links an exported Apple Photos or disk asset identifier to the group's persisted master record
-    /// so opening `"Kestrel Masters"` reconnects its Alignment & Deep-Zoom diagnostics.
+    /// so opening `"Kestrel Masters"` reconnects its Alignment, Focus Coverage, and Deep-Zoom diagnostics.
     ///
     /// Follows Apple's Human Interface Guidelines
     /// (https://developer.apple.com/design/human-interface-guidelines).
@@ -901,10 +1018,8 @@ public final class KestrelAppState {
         linkedMergedMastersByGroupID[groupID] = updated
         linkedMergedMastersByExportedAssetID[exportedAssetID] = updated
         let masterID = updated.masterID
-        Task { [weak self] in
-            guard let self else { return }
-            let cat = try? await self.resolveCatalog()
-            try? await cat?.updateMergedMasterExportedAssetID(
+        enqueueMergedMasterCatalogWrite(operationName: "link exported asset") { cat in
+            try await cat.updateMergedMasterExportedAssetID(
                 masterID: masterID,
                 exportedAssetID: exportedAssetID
             )
@@ -912,7 +1027,7 @@ public final class KestrelAppState {
     }
 
     /// Hydrates a persisted `MergedMasterRecord` matching an exported asset ID (or its PhotoKit /
-    /// local file origin identifier) and warms its `alignment.png` and `preview.jpg` caches off `@MainActor`.
+    /// local file origin identifier) and warms its diagnostic & preview image caches off `@MainActor`.
     ///
     /// Follows Apple's Human Interface Guidelines
     /// (https://developer.apple.com/design/human-interface-guidelines).
@@ -921,6 +1036,8 @@ public final class KestrelAppState {
     ///   assetID: Target `PhotoAsset.id` to resolve.
     public func hydrateLinkedMergedMaster(forAssetID assetID: String) async {
         guard !assetID.isEmpty else { return }
+        let gen = sourceGeneration
+        let initialGroupID = owningGroupIDByAssetID[assetID]
         let matchedAsset = asset(forID: assetID)
         let candidates = matchedAsset.map { candidateExportedAssetIDs(for: $0) } ?? [assetID]
 
@@ -933,14 +1050,25 @@ public final class KestrelAppState {
         }
 
         if resolvedRecord == nil {
-            guard let cat = try? await resolveCatalog() else { return }
+            let cat: SidecarCatalog
+            do {
+                cat = try await resolveCatalog()
+            } catch {
+                Self.logger.error("Failed to open catalog while hydrating master for \(assetID): \(error.localizedDescription)")
+                return
+            }
+            guard gen == sourceGeneration, !Task.isCancelled else { return }
             for candidate in candidates {
                 if let loaded = await cat.loadMergedMaster(exportedAssetID: candidate) {
+                    guard gen == sourceGeneration, !Task.isCancelled else { return }
                     resolvedRecord = loaded
                     break
                 }
+                guard gen == sourceGeneration, !Task.isCancelled else { return }
             }
         }
+
+        guard gen == sourceGeneration, !Task.isCancelled else { return }
 
         if let record = resolvedRecord {
             linkedMergedMastersByGroupID[record.sourceGroupID] = record
@@ -951,7 +1079,8 @@ public final class KestrelAppState {
             for candidate in candidates {
                 linkedMergedMastersByExportedAssetID[candidate] = record
             }
-            await preloadArtifactImagesIfUncached(for: record)
+            await preloadArtifactImagesIfUncached(for: record, generation: gen)
+            guard gen == sourceGeneration, !Task.isCancelled else { return }
         }
 
         // Automatically generate a cached deep-zoom 1024 px tile pyramid on demand for ANY ultra-wide
@@ -967,7 +1096,11 @@ public final class KestrelAppState {
            max(matchedAsset.metadata.pixelWidth ?? 0, matchedAsset.metadata.pixelHeight ?? 0) > 8_192,
            !inFlightPyramidAssetIDs.contains(matchedAsset.id) {
             inFlightPyramidAssetIDs.insert(matchedAsset.id)
-            defer { inFlightPyramidAssetIDs.remove(matchedAsset.id) }
+            defer {
+                if self.sourceGeneration == gen {
+                    self.inFlightPyramidAssetIDs.remove(matchedAsset.id)
+                }
+            }
 
             let stableMasterID = resolvedRecord?.masterID ?? Self.stableArtifactFolderID(for: matchedAsset.id)
             let masterDir = artifactRootDirectory.appendingPathComponent(stableMasterID, isDirectory: true)
@@ -977,7 +1110,7 @@ public final class KestrelAppState {
             if let existingManifest = PanoramaTilePyramidManifest.load(from: tilesDir) {
                 manifest = existingManifest
             } else {
-                if selectedAssetID == matchedAsset.id {
+                if selectedAssetID == matchedAsset.id && gen == sourceGeneration {
                     showTransientHUD("Preparing 1:1 Deep-Zoom Tiles…")
                 }
                 do {
@@ -990,7 +1123,7 @@ public final class KestrelAppState {
                     return
                 }
             }
-            guard let manifest else { return }
+            guard gen == sourceGeneration, !Task.isCancelled, let manifest else { return }
 
             let exportedKey: String = {
                 if case let .photoLibrary(localID) = matchedAsset.origin { return localID }
@@ -1002,7 +1135,7 @@ public final class KestrelAppState {
             }()
             let updatedRecord = MergedMasterRecord(
                 masterID: stableMasterID,
-                sourceGroupID: resolvedRecord?.sourceGroupID ?? selectedGroupID ?? matchedAsset.id,
+                sourceGroupID: resolvedRecord?.sourceGroupID ?? initialGroupID ?? matchedAsset.id,
                 sourceAssetIDs: resolvedRecord?.sourceAssetIDs ?? [matchedAsset.id],
                 exportedAssetID: resolvedRecord?.exportedAssetID ?? exportedKey,
                 kind: .panorama,
@@ -1023,9 +1156,11 @@ public final class KestrelAppState {
             for candidate in candidates {
                 linkedMergedMastersByExportedAssetID[candidate] = updatedRecord
             }
-            if let cat = try? await resolveCatalog() {
-                try? await cat.saveMergedMasterRecord(updatedRecord)
+            let writeTask = enqueueMergedMasterCatalogWrite(operationName: "save on-demand pyramid") { cat in
+                try await cat.saveMergedMasterRecord(updatedRecord)
             }
+            await writeTask.value
+            guard gen == sourceGeneration, !Task.isCancelled else { return }
             MergedMasterArtifactStore.enforceDiskQuota(
                 maxBytes: MergedMasterArtifactStore.maxDiskCacheBytes,
                 excludingMasterID: stableMasterID,
@@ -1040,96 +1175,397 @@ public final class KestrelAppState {
         return "auto-" + String(cleaned).prefix(96)
     }
 
-    /// Hydrates persisted panorama artifacts (`preview.jpg`, `alignment.png`, and `tiles/` URL) for
-    /// `groupID` from SQLite and disk off `@MainActor` without marking `unsavedMergedGroupIDs`.
+    /// Hydrates persisted Panorama or Focus Stack artifacts (`preview.jpg`, `alignment.png`,
+    /// `coverage.png`, `reference.jpg`, and `tiles/` URL) for `groupID` from SQLite and disk
+    /// off `@MainActor` without marking `unsavedMergedGroupIDs`.
+    ///
+    /// Falls back to `sourceAssetIDs` overlap lookup when background refinement has re-partitioned
+    /// a group and changed its deterministic `sourceGroupID`.
     ///
     /// Follows Apple's Human Interface Guidelines
-    /// (https://developer.apple.com/design/human-interface-guidelines) so previously stitched sweeps
-    /// retain their Alignment & Deep-Zoom viewer across album switches and relaunches.
+    /// (https://developer.apple.com/design/human-interface-guidelines) so previously merged
+    /// masters retain their previews and diagnostic maps across album switches and relaunches.
     ///
     /// Args:
     ///   groupID: Originating `PhotoGroup.id`.
-    public func hydrateLinkedMergedMaster(forGroupID groupID: String) async {
+    ///   kind: Optional expected `GroupKind` (`.panorama` or `.focusBracket`); defaults to the
+    ///     group's live `kind` when available, or either merged kind when `nil`.
+    public func hydrateLinkedMergedMaster(forGroupID groupID: String, kind: GroupKind? = nil) async {
         guard !groupID.isEmpty else { return }
-        if let existing = panoramaResults[groupID], existing.alignmentMapImage != nil {
-            return
+        let gen = sourceGeneration
+        let liveGroup = group(forID: groupID)
+        let groupAssetIDs = liveGroup?.assetIDs ?? []
+        let resolvedKind: GroupKind? = kind ?? {
+            guard let gKind = liveGroup?.kind, gKind == .panorama || gKind == .focusBracket else {
+                return nil
+            }
+            return gKind
+        }()
+
+        if resolvedKind == .panorama {
+            if let existing = panoramaResults[groupID], existing.alignmentMapImage != nil {
+                return
+            }
+        } else if resolvedKind == .focusBracket {
+            if let existing = focusStackResults[groupID], existing.coverageMapImage != nil {
+                return
+            }
+        } else {
+            if let existing = panoramaResults[groupID], existing.alignmentMapImage != nil {
+                return
+            }
+            if let existing = focusStackResults[groupID], existing.coverageMapImage != nil {
+                return
+            }
         }
 
-        let record: MergedMasterRecord?
-        if let cached = linkedMergedMastersByGroupID[groupID], cached.kind == .panorama {
+        var record: MergedMasterRecord?
+        if let cached = linkedMergedMastersByGroupID[groupID],
+           resolvedKind == nil || cached.kind == resolvedKind {
             record = cached
-        } else {
-            guard let cat = try? await resolveCatalog() else { return }
-            record = await cat.loadMergedMaster(sourceGroupID: groupID, kind: .panorama)
         }
-        guard let record else { return }
+        if record == nil, !groupAssetIDs.isEmpty {
+            let memberSet = Set(groupAssetIDs)
+            record = linkedMergedMastersByGroupID.values
+                .filter { candidate in
+                    (resolvedKind == nil || candidate.kind == resolvedKind)
+                        && candidate.sourceAssetIDs.contains(where: { memberSet.contains($0) })
+                }
+                .max(by: { $0.createdAt < $1.createdAt })
+        }
+        if record == nil {
+            let cat: SidecarCatalog
+            do {
+                cat = try await resolveCatalog()
+            } catch {
+                Self.logger.error("Failed to open catalog while hydrating group \(groupID): \(error.localizedDescription)")
+                return
+            }
+            guard gen == sourceGeneration, !Task.isCancelled else { return }
+            record = await cat.loadMergedMaster(sourceGroupID: groupID, kind: resolvedKind)
+            guard gen == sourceGeneration, !Task.isCancelled else { return }
+            if record == nil, !groupAssetIDs.isEmpty {
+                record = await cat.loadMergedMaster(containingAnySourceAssetIDs: groupAssetIDs, kind: resolvedKind)
+                guard gen == sourceGeneration, !Task.isCancelled else { return }
+            }
+        }
+        guard let record, gen == sourceGeneration, !Task.isCancelled else { return }
 
         linkedMergedMastersByGroupID[groupID] = record
         if let exported = record.exportedAssetID, !exported.isEmpty {
             linkedMergedMastersByExportedAssetID[exported] = record
         }
 
-        let previewPath = record.displayPreviewPath
-        let alignmentPath = record.alignmentMapPath
-        let needsPreview = panoramaResults[groupID] == nil
-            && previewPath.map { mergedArtifactImageCache[$0] == nil } == true
-        let needsAlignment = alignmentPath.map { mergedArtifactImageCache[$0] == nil } == true
+        switch record.kind {
+        case .panorama:
+            let previewPath = record.displayPreviewPath
+            let alignmentPath = record.alignmentMapPath
+            let needsPreview = panoramaResults[groupID] == nil
+                && previewPath.map { mergedArtifactImageCache[$0] == nil } == true
+            let needsAlignment = alignmentPath.map { mergedArtifactImageCache[$0] == nil } == true
 
-        let decoded: (preview: CGImage?, alignment: CGImage?) = await Task.detached(priority: .utility) {
-            let p = needsPreview ? MergedMasterArtifactStore.loadCGImage(atPath: previewPath) : nil
-            let a = needsAlignment ? MergedMasterArtifactStore.loadCGImage(atPath: alignmentPath) : nil
-            return (p, a)
-        }.value
+            let decoded: (preview: CGImage?, alignment: CGImage?) = await Task.detached(priority: .utility) {
+                let p = needsPreview ? MergedMasterArtifactStore.loadCGImage(atPath: previewPath) : nil
+                let a = needsAlignment ? MergedMasterArtifactStore.loadCGImage(atPath: alignmentPath) : nil
+                return (p, a)
+            }.value
 
-        if let p = decoded.preview, let path = previewPath {
-            cacheMergedArtifactImage(p, forPath: path)
-        }
-        if let a = decoded.alignment, let path = alignmentPath {
-            cacheMergedArtifactImage(a, forPath: path)
-        }
+            guard gen == sourceGeneration, !Task.isCancelled else { return }
 
-        let loadedPreview = previewPath.flatMap { decoded.preview ?? mergedArtifactImageCache[$0] }
-        let loadedAlignment = alignmentPath.flatMap { decoded.alignment ?? mergedArtifactImageCache[$0] }
-        let tileURL = record.tilePyramidDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
-        let alignmentURL = record.alignmentMapPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
-
-        if let current = panoramaResults[groupID] {
-            if current.alignmentMapImage == nil || current.tilePyramidURL == nil || current.alignmentMapURL == nil {
-                let updated = PanoramaResult(
-                    groupID: current.groupID,
-                    stitchedImage: current.stitchedImage,
-                    resolvedProjection: current.resolvedProjection,
-                    pixelWidth: current.pixelWidth,
-                    pixelHeight: current.pixelHeight,
-                    elapsedSeconds: current.elapsedSeconds,
-                    alignmentMapImage: current.alignmentMapImage ?? loadedAlignment,
-                    matchedFeatureCount: current.matchedFeatureCount,
-                    displayPreviewImage: current.displayPreviewImage ?? loadedPreview,
-                    isCompactedForPreview: current.isCompactedForPreview,
-                    tilePyramidURL: current.tilePyramidURL ?? tileURL,
-                    alignmentMapURL: current.alignmentMapURL ?? alignmentURL
-                )
-                let wasPruning = isPruningBoundedResultCache
-                isPruningBoundedResultCache = true
-                panoramaResults[groupID] = updated
-                isPruningBoundedResultCache = wasPruning
+            if let p = decoded.preview, let path = previewPath {
+                cacheMergedArtifactImage(p, forPath: path)
             }
-        } else if let preview = loadedPreview {
-            let hydrated = PanoramaResult(
-                groupID: groupID,
-                stitchedImage: preview,
-                resolvedProjection: record.projection ?? .auto,
-                pixelWidth: record.pixelWidth,
-                pixelHeight: record.pixelHeight,
-                elapsedSeconds: record.elapsedSeconds,
-                alignmentMapImage: loadedAlignment,
-                matchedFeatureCount: record.matchedFeatureCount,
-                displayPreviewImage: preview,
-                isCompactedForPreview: true,
-                tilePyramidURL: tileURL,
-                alignmentMapURL: alignmentURL
-            )
-            storePanoramaResult(hydrated, for: groupID)
+            if let a = decoded.alignment, let path = alignmentPath {
+                cacheMergedArtifactImage(a, forPath: path)
+            }
+
+            let loadedPreview = previewPath.flatMap { decoded.preview ?? mergedArtifactImageCache[$0] }
+            let loadedAlignment = alignmentPath.flatMap { decoded.alignment ?? mergedArtifactImageCache[$0] }
+            let tileURL = record.tilePyramidDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            let alignmentURL = record.alignmentMapPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+
+            if let current = panoramaResults[groupID] {
+                if current.alignmentMapImage == nil || current.tilePyramidURL == nil || current.alignmentMapURL == nil {
+                    let updated = PanoramaResult(
+                        groupID: current.groupID,
+                        stitchedImage: current.stitchedImage,
+                        resolvedProjection: current.resolvedProjection,
+                        pixelWidth: current.pixelWidth,
+                        pixelHeight: current.pixelHeight,
+                        elapsedSeconds: current.elapsedSeconds,
+                        alignmentMapImage: current.alignmentMapImage ?? loadedAlignment,
+                        matchedFeatureCount: current.matchedFeatureCount,
+                        displayPreviewImage: current.displayPreviewImage ?? loadedPreview,
+                        isCompactedForPreview: current.isCompactedForPreview,
+                        tilePyramidURL: current.tilePyramidURL ?? tileURL,
+                        alignmentMapURL: current.alignmentMapURL ?? alignmentURL
+                    )
+                    let wasPruning = isPruningBoundedResultCache
+                    isPruningBoundedResultCache = true
+                    panoramaResults[groupID] = updated
+                    isPruningBoundedResultCache = wasPruning
+                }
+            } else if let preview = loadedPreview {
+                let hydrated = PanoramaResult(
+                    groupID: groupID,
+                    stitchedImage: preview,
+                    resolvedProjection: record.projection ?? .auto,
+                    pixelWidth: record.pixelWidth,
+                    pixelHeight: record.pixelHeight,
+                    elapsedSeconds: record.elapsedSeconds,
+                    alignmentMapImage: loadedAlignment,
+                    matchedFeatureCount: record.matchedFeatureCount,
+                    displayPreviewImage: preview,
+                    isCompactedForPreview: true,
+                    tilePyramidURL: tileURL,
+                    alignmentMapURL: alignmentURL
+                )
+                storePanoramaResult(hydrated, for: groupID)
+            }
+
+        case .focusBracket:
+            let previewPath = record.displayPreviewPath
+            let coveragePath = record.coverageMapPath
+            let referencePath = Self.inferredFocusReferencePreviewPath(for: record)
+            let needsPreview = focusStackResults[groupID] == nil
+                && previewPath.map { mergedArtifactImageCache[$0] == nil } == true
+            let needsCoverage = coveragePath.map { mergedArtifactImageCache[$0] == nil } == true
+            let needsReference = referencePath.map { mergedArtifactImageCache[$0] == nil } == true
+
+            let decoded: (preview: CGImage?, coverage: CGImage?, reference: CGImage?) = await Task.detached(priority: .utility) {
+                let p = needsPreview ? MergedMasterArtifactStore.loadCGImage(atPath: previewPath) : nil
+                let c = needsCoverage ? MergedMasterArtifactStore.loadCGImage(atPath: coveragePath) : nil
+                let r = needsReference ? MergedMasterArtifactStore.loadCGImage(atPath: referencePath) : nil
+                return (p, c, r)
+            }.value
+
+            guard gen == sourceGeneration, !Task.isCancelled else { return }
+
+            if let p = decoded.preview, let path = previewPath {
+                cacheMergedArtifactImage(p, forPath: path)
+            }
+            if let c = decoded.coverage, let path = coveragePath {
+                cacheMergedArtifactImage(c, forPath: path)
+            }
+            if let r = decoded.reference, let path = referencePath {
+                cacheMergedArtifactImage(r, forPath: path)
+            }
+
+            let loadedPreview = previewPath.flatMap { decoded.preview ?? mergedArtifactImageCache[$0] }
+            let loadedCoverage = coveragePath.flatMap { decoded.coverage ?? mergedArtifactImageCache[$0] }
+            let loadedReference = referencePath.flatMap { decoded.reference ?? mergedArtifactImageCache[$0] }
+            let coverageURL = coveragePath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+            let previewURL = previewPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+            let referenceURL = referencePath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+
+            if let current = focusStackResults[groupID] {
+                if current.coverageMapImage == nil
+                    || current.referencePreviewImage == nil
+                    || current.coverageMapURL == nil
+                    || current.displayPreviewURL == nil
+                    || current.referencePreviewURL == nil {
+                    let updated = FocusStackResult(
+                        groupID: current.groupID,
+                        fusedImage: current.fusedImage,
+                        coverageMapImage: current.coverageMapImage ?? loadedCoverage,
+                        referencePreviewImage: current.referencePreviewImage ?? loadedReference,
+                        fusedSliceCount: current.fusedSliceCount,
+                        elapsedSeconds: current.elapsedSeconds,
+                        displayPreviewImage: current.displayPreviewImage ?? loadedPreview,
+                        pixelWidth: current.pixelWidth,
+                        pixelHeight: current.pixelHeight,
+                        isCompactedForPreview: current.isCompactedForPreview,
+                        coverageMapURL: current.coverageMapURL ?? coverageURL,
+                        displayPreviewURL: current.displayPreviewURL ?? previewURL,
+                        referencePreviewURL: current.referencePreviewURL ?? referenceURL
+                    )
+                    let wasPruning = isPruningBoundedResultCache
+                    isPruningBoundedResultCache = true
+                    focusStackResults[groupID] = updated
+                    isPruningBoundedResultCache = wasPruning
+                }
+            } else if let preview = loadedPreview {
+                let hydrated = FocusStackResult(
+                    groupID: groupID,
+                    fusedImage: preview,
+                    coverageMapImage: loadedCoverage,
+                    referencePreviewImage: loadedReference,
+                    fusedSliceCount: max(record.fusedSliceCount, record.sourceAssetIDs.count),
+                    elapsedSeconds: record.elapsedSeconds,
+                    displayPreviewImage: preview,
+                    pixelWidth: record.pixelWidth > 0 ? record.pixelWidth : preview.width,
+                    pixelHeight: record.pixelHeight > 0 ? record.pixelHeight : preview.height,
+                    isCompactedForPreview: true,
+                    coverageMapURL: coverageURL,
+                    displayPreviewURL: previewURL,
+                    referencePreviewURL: referenceURL
+                )
+                storeFocusStackResult(hydrated, for: groupID)
+            }
+
+        case .burst, .single:
+            break
+        }
+    }
+
+    /// Locates the originating source `PhotoGroup` for a persisted `MergedMasterRecord` (by exact
+    /// `sourceGroupID` or by maximal `sourceAssetIDs` overlap when refinement re-partitioned the
+    /// group), selects it, hides the merged overlay so source frames are immediately inspectable,
+    /// and switches to `Loupe`.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) for direct provenance
+    /// navigation between exported masters and their source frames.
+    ///
+    /// Args:
+    ///   record: Persisted `MergedMasterRecord` describing the originating source group and frames.
+    ///
+    /// Returns:
+    ///   `true` if the originating source group exists in the current session and was selected; `false` otherwise.
+    @discardableResult
+    public func jumpToSourceFrames(for record: MergedMasterRecord) -> Bool {
+        var resolvedGroup = group(forID: record.sourceGroupID)
+        if resolvedGroup == nil, !record.sourceAssetIDs.isEmpty {
+            var overlapCounts: [String: Int] = [:]
+            for assetID in record.sourceAssetIDs {
+                if let ownerID = owningGroupIDByAssetID[assetID] {
+                    overlapCounts[ownerID, default: 0] += 1
+                }
+            }
+            if let bestGroupID = overlapCounts.max(by: { $0.value < $1.value })?.key {
+                resolvedGroup = group(forID: bestGroupID)
+            }
+        }
+        guard let targetGroup = resolvedGroup else { return false }
+
+        if targetGroup.id != record.sourceGroupID {
+            rekeyMergedMasterState(from: record.sourceGroupID, to: targetGroup.id)
+            if linkedMergedMastersByGroupID[targetGroup.id] == nil {
+                linkedMergedMastersByGroupID[targetGroup.id] = record
+            }
+            if let exported = record.exportedAssetID,
+               !exported.isEmpty,
+               savedMasterIdentifierByGroupID[targetGroup.id] == nil {
+                savedMasterIdentifierByGroupID[targetGroup.id] = exported
+            }
+        }
+
+        dismissCompletedMergeBanner()
+        showWildlifeProgressPopover = false
+        showBackgroundMergesPopover = false
+        if !filteredGroups.contains(where: { $0.id == targetGroup.id }) {
+            clearAllFilters()
+        }
+        isCompareModeActive = false
+        resetViewportTransform()
+        ContextualWorkflowController.shared(for: self).hiddenMergedGroupIDs.insert(targetGroup.id)
+        selectGroup(targetGroup)
+        workspaceMode = .loupe
+        return true
+    }
+
+    /// Locates and opens the originating source frames for an exported merged master asset ID
+    /// (such as an entry in `"Kestrel Masters"`).
+    ///
+    /// Args:
+    ///   assetID: Exported `PhotoAsset.id` (or its underlying PhotoKit / local file identifier).
+    ///
+    /// Returns:
+    ///   `true` if a linked `MergedMasterRecord` and its source group were found in the current session.
+    @discardableResult
+    public func jumpToSourceFrames(forExportedAssetID assetID: String) -> Bool {
+        guard !assetID.isEmpty else { return false }
+        let candidates = asset(forID: assetID).map { candidateExportedAssetIDs(for: $0) } ?? [assetID]
+        for candidate in candidates {
+            if let record = linkedMergedMastersByExportedAssetID[candidate] {
+                return jumpToSourceFrames(for: record)
+            }
+        }
+        return false
+    }
+
+    private func rekeyMergedMasterState(from oldGroupID: String, to newGroupID: String) {
+        guard oldGroupID != newGroupID else { return }
+        let wasPruning = isPruningBoundedResultCache
+        isPruningBoundedResultCache = true
+        defer { isPruningBoundedResultCache = wasPruning }
+
+        if let fs = focusStackResults.removeValue(forKey: oldGroupID) {
+            if focusStackResults[newGroupID] == nil {
+                let rekeyed = FocusStackResult(
+                    groupID: newGroupID,
+                    fusedImage: fs.fusedImage,
+                    coverageMapImage: fs.coverageMapImage,
+                    referencePreviewImage: fs.referencePreviewImage,
+                    fusedSliceCount: fs.fusedSliceCount,
+                    elapsedSeconds: fs.elapsedSeconds,
+                    displayPreviewImage: fs.displayPreviewImage,
+                    pixelWidth: fs.pixelWidth,
+                    pixelHeight: fs.pixelHeight,
+                    isCompactedForPreview: fs.isCompactedForPreview,
+                    coverageMapURL: fs.coverageMapURL,
+                    displayPreviewURL: fs.displayPreviewURL,
+                    referencePreviewURL: fs.referencePreviewURL
+                )
+                focusStackResults[newGroupID] = rekeyed
+            }
+            let oldEntry = MergedMasterCacheKey(kind: .focusStack, groupID: oldGroupID)
+            let newEntry = MergedMasterCacheKey(kind: .focusStack, groupID: newGroupID)
+            if let idx = mergedMasterLRUOrder.firstIndex(of: oldEntry) {
+                mergedMasterLRUOrder[idx] = newEntry
+            }
+        }
+
+        if let pano = panoramaResults.removeValue(forKey: oldGroupID) {
+            if panoramaResults[newGroupID] == nil {
+                let rekeyed = PanoramaResult(
+                    groupID: newGroupID,
+                    stitchedImage: pano.stitchedImage,
+                    resolvedProjection: pano.resolvedProjection,
+                    pixelWidth: pano.pixelWidth,
+                    pixelHeight: pano.pixelHeight,
+                    elapsedSeconds: pano.elapsedSeconds,
+                    alignmentMapImage: pano.alignmentMapImage,
+                    matchedFeatureCount: pano.matchedFeatureCount,
+                    displayPreviewImage: pano.displayPreviewImage,
+                    isCompactedForPreview: pano.isCompactedForPreview,
+                    tilePyramidURL: pano.tilePyramidURL,
+                    alignmentMapURL: pano.alignmentMapURL
+                )
+                panoramaResults[newGroupID] = rekeyed
+            }
+            let oldEntry = MergedMasterCacheKey(kind: .panorama, groupID: oldGroupID)
+            let newEntry = MergedMasterCacheKey(kind: .panorama, groupID: newGroupID)
+            if let idx = mergedMasterLRUOrder.firstIndex(of: oldEntry) {
+                mergedMasterLRUOrder[idx] = newEntry
+            }
+        }
+
+        if unsavedMergedGroupIDs.remove(oldGroupID) != nil {
+            unsavedMergedGroupIDs.insert(newGroupID)
+        }
+        if let savedID = savedMasterIdentifierByGroupID.removeValue(forKey: oldGroupID),
+           savedMasterIdentifierByGroupID[newGroupID] == nil {
+            savedMasterIdentifierByGroupID[newGroupID] = savedID
+        }
+        if let linked = linkedMergedMastersByGroupID.removeValue(forKey: oldGroupID),
+           linkedMergedMastersByGroupID[newGroupID] == nil {
+            linkedMergedMastersByGroupID[newGroupID] = linked
+        }
+        if let excluded = excludedFocusSliceIDs.removeValue(forKey: oldGroupID),
+           excludedFocusSliceIDs[newGroupID] == nil {
+            if let newGroup = group(forID: newGroupID) {
+                let liveExcluded = excluded.intersection(newGroup.assetIDs)
+                if !liveExcluded.isEmpty {
+                    excludedFocusSliceIDs[newGroupID] = liveExcluded
+                }
+            } else {
+                excludedFocusSliceIDs[newGroupID] = excluded
+            }
+        }
+        let workflow = ContextualWorkflowController.shared(for: self)
+        if workflow.hiddenMergedGroupIDs.remove(oldGroupID) != nil {
+            workflow.hiddenMergedGroupIDs.insert(newGroupID)
         }
     }
 
@@ -1242,24 +1678,38 @@ public final class KestrelAppState {
         mergedArtifactImageLRU.removeAll()
     }
 
-    private func preloadArtifactImagesIfUncached(for record: MergedMasterRecord) async {
+    private func preloadArtifactImagesIfUncached(for record: MergedMasterRecord, generation: UInt64) async {
         let previewPath = record.displayPreviewPath
         let alignmentPath = record.alignmentMapPath
+        let coveragePath = record.coverageMapPath
+        let referencePath = Self.inferredFocusReferencePreviewPath(for: record)
         let shouldLoadPreview = previewPath.map { mergedArtifactImageCache[$0] == nil } == true
         let shouldLoadAlignment = alignmentPath.map { mergedArtifactImageCache[$0] == nil } == true
-        guard shouldLoadPreview || shouldLoadAlignment else { return }
+        let shouldLoadCoverage = coveragePath.map { mergedArtifactImageCache[$0] == nil } == true
+        let shouldLoadReference = referencePath.map { mergedArtifactImageCache[$0] == nil } == true
+        guard shouldLoadPreview || shouldLoadAlignment || shouldLoadCoverage || shouldLoadReference else { return }
 
-        let loaded: (preview: CGImage?, alignment: CGImage?) = await Task.detached(priority: .utility) {
+        let loaded: (preview: CGImage?, alignment: CGImage?, coverage: CGImage?, reference: CGImage?) = await Task.detached(priority: .utility) {
             let p = shouldLoadPreview ? MergedMasterArtifactStore.loadCGImage(atPath: previewPath) : nil
             let a = shouldLoadAlignment ? MergedMasterArtifactStore.loadCGImage(atPath: alignmentPath) : nil
-            return (p, a)
+            let c = shouldLoadCoverage ? MergedMasterArtifactStore.loadCGImage(atPath: coveragePath) : nil
+            let r = shouldLoadReference ? MergedMasterArtifactStore.loadCGImage(atPath: referencePath) : nil
+            return (p, a, c, r)
         }.value
+
+        guard generation == sourceGeneration, !Task.isCancelled else { return }
 
         if let p = loaded.preview, let path = previewPath {
             cacheMergedArtifactImage(p, forPath: path)
         }
         if let a = loaded.alignment, let path = alignmentPath {
             cacheMergedArtifactImage(a, forPath: path)
+        }
+        if let c = loaded.coverage, let path = coveragePath {
+            cacheMergedArtifactImage(c, forPath: path)
+        }
+        if let r = loaded.reference, let path = referencePath {
+            cacheMergedArtifactImage(r, forPath: path)
         }
     }
 
@@ -1572,8 +2022,12 @@ public final class KestrelAppState {
         _ level: UnifiedMemoryWatchdog.PressureLevel,
         footprintBytes: UInt64 = 0
     ) async {
-        _ = footprintBytes
         guard level >= .elevated else { return }
+        if footprintBytes > 0 {
+            Self.logger.notice(
+                "Memory watchdog pressure \(String(describing: level), privacy: .public) at \(footprintBytes / 1_048_576) MB"
+            )
+        }
 
         // 1. Trim GPU TextureCache & Core Image intermediates.
         services.imageRenderer.trimCaches(targetBytes: level >= .critical ? 0 : 128 * 1_048_576)
@@ -1661,22 +2115,15 @@ public final class KestrelAppState {
 
         if level >= .critical {
             if workspaceMode != .loupe {
-                decodeTask?.cancel()
-                decodeTask = nil
-                decodeTaskAssetID = nil
-                decodeTaskIsFullSensor = false
-                fullSensorUpgradeTask?.cancel()
-                fullSensorUpgradeTask = nil
-                fullSensorUpgradeAssetID = nil
+                cancelDecodeTask()
+                cancelFullSensorUpgradeTask()
                 activeFrame = nil
                 activeFrameAssetID = nil
                 activeFallbackImage = nil
             } else if zoomScale <= 1.05,
                       let currentFrame = activeFrame,
                       (currentFrame.tier == .fullSensor || currentFrame.isFullSensor) {
-                fullSensorUpgradeTask?.cancel()
-                fullSensorUpgradeTask = nil
-                fullSensorUpgradeAssetID = nil
+                cancelFullSensorUpgradeTask()
                 if let id = selectedAssetID {
                     activeFallbackImage = currentFrame.previewCGImage ?? thumbnails[id]
                     activeFrame = nil
@@ -1769,7 +2216,7 @@ public final class KestrelAppState {
             }
         } catch {
             Self.logger.error("SidecarCatalog failed to open: \(error.localizedDescription)")
-            self.errorMessage = "Catalog unavailable (favorites and metadata won't persist across restarts): \(error.localizedDescription)"
+            self.presentPersistenceError("Catalog unavailable (favorites and metadata won't persist across restarts): \(error.localizedDescription)")
         }
 
         self.modelPackStatus = await services.speciesID.modelPackStatus()
@@ -1777,7 +2224,9 @@ public final class KestrelAppState {
             // Pre-warm the 4-part Apple Neural Engine encoder & 36,059-species bank off the main actor
             // so clicking Scan Wildlife starts classifying immediately without a 15-20s cold Core ML compile pause.
             let speciesService = self.services.speciesID
-            Task.detached(priority: .utility) {
+            speciesWarmupTask?.cancel()
+            speciesWarmupTask = Task.detached(priority: .utility) {
+                guard !Task.isCancelled else { return }
                 let warmImg = MockKestrelServices.makePlaceholderImage(width: 64, height: 64, gray: 128)
                 let warmAsset = PhotoAsset(
                     id: "__warmup__",
@@ -2138,8 +2587,12 @@ public final class KestrelAppState {
         resolvedSummaryCounts().hasMixedFormats
     }
 
-    /// Sorted unique wildlife species names discovered across the active shoot (powers sidebar `Wildlife` filter).
+    /// Sorted unique wildlife species names discovered across the active shoot (powers sidebar `Wildlife` filter, memoized).
     public var discoveredSpeciesLabels: [String] {
+        _ = (assets.count, speciesPredictions.count)
+        if let cached = cachedDiscoveredSpeciesLabels {
+            return cached
+        }
         var names = Set<String>()
         for asset in assets {
             if let pred = speciesPredictions[asset.id] {
@@ -2150,11 +2603,17 @@ public final class KestrelAppState {
                 names.insert(label)
             }
         }
-        return names.sorted()
+        let sorted = names.sorted()
+        cachedDiscoveredSpeciesLabels = sorted
+        return sorted
     }
 
-    /// Sorted unique wildlife taxonomic family names discovered across the active shoot (powers sidebar `Wildlife` filter).
+    /// Sorted unique wildlife taxonomic family names discovered across the active shoot (powers sidebar `Wildlife` filter, memoized).
     public var discoveredFamilyLabels: [String] {
+        _ = (assets.count, speciesPredictions.count)
+        if let cached = cachedDiscoveredFamilyLabels {
+            return cached
+        }
         var families = Set<String>()
         for asset in assets {
             if let pred = speciesPredictions[asset.id] {
@@ -2171,7 +2630,9 @@ public final class KestrelAppState {
                 families.insert(fam)
             }
         }
-        return families.sorted()
+        let sorted = families.sorted()
+        cachedDiscoveredFamilyLabels = sorted
+        return sorted
     }
 
     /// Number of assets currently marked as favorite (`isFavorite == true`) in the active source (`O(1)` memoized).
@@ -2585,14 +3046,40 @@ public final class KestrelAppState {
         return result
     }
 
-    /// Number of valid `PhotoGroup` tiles currently selected in `Gallery` mode.
+    /// Number of valid `PhotoGroup` tiles currently selected in `Gallery` mode (`O(|selectedGroupIDs|)`).
     public var selectedGalleryGroupCount: Int {
-        effectiveSelectedGroupIDs.count
+        _ = groups.count
+        if !selectedGroupIDs.isEmpty {
+            var count = 0
+            for gid in selectedGroupIDs where groupIndexByID[gid] != nil {
+                count &+= 1
+            }
+            if count > 0 {
+                return count
+            }
+        }
+        if let gid = selectedGroupID, groupIndexByID[gid] != nil {
+            return 1
+        }
+        return 0
     }
 
-    /// Number of valid `PhotoAsset` frames currently selected in `Loupe` / `FilmstripView`.
+    /// Number of valid `PhotoAsset` frames currently selected in `Loupe` / `FilmstripView` (`O(|selectedAssetIDs|)`).
     public var selectedFilmstripPhotoCount: Int {
-        effectiveSelectedAssetIDs.count
+        _ = assets.count
+        if !selectedAssetIDs.isEmpty {
+            var count = 0
+            for aid in selectedAssetIDs where assetIndexByID[aid] != nil {
+                count &+= 1
+            }
+            if count > 0 {
+                return count
+            }
+        }
+        if let aid = selectedAssetID, assetIndexByID[aid] != nil {
+            return 1
+        }
+        return 0
     }
 
     public func asset(forID id: String?) -> PhotoAsset? {
@@ -2712,6 +3199,7 @@ public final class KestrelAppState {
     }
 
     public func dismissError() {
+        isErrorMessagePersistent = false
         errorMessage = nil
     }
 
@@ -2783,7 +3271,9 @@ public final class KestrelAppState {
         activeSource = .photosAlbum(album)
         isFoldersSectionExpanded = false
         isLoadingSource = true
-        errorMessage = nil
+        if !isErrorMessagePersistent {
+            errorMessage = nil
+        }
         clearCurrentImages()
 
         let photoSource = services.photoSource
@@ -2838,7 +3328,9 @@ public final class KestrelAppState {
         isPhotosSectionExpanded = false
         isFoldersSectionExpanded = true
         isLoadingSource = true
-        errorMessage = nil
+        if !isErrorMessagePersistent {
+            errorMessage = nil
+        }
         clearCurrentImages()
 
         let photoSource = services.photoSource
@@ -3170,9 +3662,7 @@ public final class KestrelAppState {
 
         selectedAssetID = id
         if fullSensorUpgradeAssetID != id {
-            fullSensorUpgradeTask?.cancel()
-            fullSensorUpgradeTask = nil
-            fullSensorUpgradeAssetID = nil
+            cancelFullSensorUpgradeTask()
         }
         if workspaceMode == .loupe {
             releaseTextFocusForCanvasNavigation()
@@ -3208,7 +3698,9 @@ public final class KestrelAppState {
             activeFallbackImage = nil
         }
         downloadProgress = nil
-        errorMessage = nil
+        if !isErrorMessagePersistent {
+            errorMessage = nil
+        }
 
         let nextAsset = asset(forID: id)
         activeSubjectBoundingBox = resolvedSubjectBoundingBox(for: nextAsset)
@@ -3220,13 +3712,8 @@ public final class KestrelAppState {
 
         // Gallery / Insights Guard: do not retain activeFrame or run heavy 4K RAW decode outside Loupe.
         guard workspaceMode == .loupe else {
-            decodeTask?.cancel()
-            decodeTask = nil
-            decodeTaskAssetID = nil
-            decodeTaskIsFullSensor = false
-            fullSensorUpgradeTask?.cancel()
-            fullSensorUpgradeTask = nil
-            fullSensorUpgradeAssetID = nil
+            cancelDecodeTask()
+            cancelFullSensorUpgradeTask()
             return
         }
 
@@ -3405,45 +3892,69 @@ public final class KestrelAppState {
 
         mutateAssetInPlace(at: idx) { $0.isFavorite = isFavorite }
         let asset = assets[idx]
-        let activeCatalog = catalog
         let exporter = services.exporter
+        let gen = sourceGeneration
+        let opToken = UUID()
+        let previousTask = favoriteWriteTailsByAssetID[asset.id]
 
         showTransientHUD(isFavorite ? "Favorited" : "Unfavorited")
 
-        Task {
-            if let activeCatalog {
-                do {
-                    try await activeCatalog.saveState(
-                        assetID: asset.id,
-                        pickState: asset.pickState,
-                        sharpnessUpdate: .unchanged,
-                        speciesUpdate: .unchanged,
-                        favoriteUpdate: .set(isFavorite)
-                    )
-                } catch {
-                    Self.logger.error("Failed to save favorite state for \(asset.id): \(error.localizedDescription)")
+        favoriteWriteTokensByAssetID[asset.id] = opToken
+        let nextTask = Task { @MainActor [weak self] in
+            _ = await previousTask?.value
+            guard let self else { return }
+            defer {
+                if self.favoriteWriteTokensByAssetID[asset.id] == opToken {
+                    self.favoriteWriteTokensByAssetID.removeValue(forKey: asset.id)
+                    self.favoriteWriteTailsByAssetID.removeValue(forKey: asset.id)
                 }
+            }
+
+            do {
+                let activeCatalog = try await self.resolveCatalog()
+                try await activeCatalog.saveState(
+                    assetID: asset.id,
+                    pickState: asset.pickState,
+                    sharpnessUpdate: .unchanged,
+                    speciesUpdate: .unchanged,
+                    favoriteUpdate: .set(isFavorite)
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Failed to save favorite state for \(asset.id): \(error.localizedDescription)")
+                self.presentPersistenceError("Could not save Favorite state: \(error.localizedDescription)")
             }
 
             if case let .photoLibrary(localID) = asset.origin {
                 do {
                     try await exporter.setApplePhotosFavorite(localIdentifier: localID, isFavorite: isFavorite)
+                } catch is CancellationError {
+                    return
                 } catch {
                     Self.logger.error("Failed to sync Apple Photos favorite for \(localID): \(error.localizedDescription)")
-                    self.mutateAssetInPlace(id: asset.id) { $0.isFavorite = previousFavorite }
-                    if let activeCatalog {
-                        try? await activeCatalog.saveState(
+                    if self.sourceGeneration == gen,
+                       let current = self.asset(forID: asset.id),
+                       current.isFavorite == isFavorite {
+                        self.mutateAssetInPlace(id: asset.id) { $0.isFavorite = previousFavorite }
+                    }
+                    do {
+                        let activeCatalog = try await self.resolveCatalog()
+                        try await activeCatalog.saveState(
                             assetID: asset.id,
                             pickState: asset.pickState,
                             sharpnessUpdate: .unchanged,
                             speciesUpdate: .unchanged,
                             favoriteUpdate: .set(previousFavorite)
                         )
+                    } catch {
+                        Self.logger.error("Failed to roll back favorite state for \(asset.id): \(error.localizedDescription)")
                     }
-                    self.errorMessage = "Could not sync Favorite with Apple Photos: \(error.localizedDescription)"
+                    self.presentPersistenceError("Could not sync Favorite with Apple Photos: \(error.localizedDescription)")
                 }
             }
         }
+        favoriteWriteTailsByAssetID[asset.id] = nextTask
     }
 
     /// Toggles the favorite heart flag on the specified or currently selected photo.
@@ -3589,18 +4100,13 @@ public final class KestrelAppState {
         pendingThumbnailUpgradeQueue.removeAll { deletedSet.contains($0.id) }
 
         if let activeID = activeFrameAssetID, deletedSet.contains(activeID) {
-            decodeTask?.cancel()
-            decodeTask = nil
-            decodeTaskAssetID = nil
-            decodeTaskIsFullSensor = false
+            cancelDecodeTask()
             activeFrame = nil
             activeFrameAssetID = nil
             activeFallbackImage = nil
         }
         if let upgradeID = fullSensorUpgradeAssetID, deletedSet.contains(upgradeID) {
-            fullSensorUpgradeTask?.cancel()
-            fullSensorUpgradeTask = nil
-            fullSensorUpgradeAssetID = nil
+            cancelFullSensorUpgradeTask()
         }
 
         for grp in groups where grp.assetIDs.contains(where: { deletedSet.contains($0) }) {
@@ -3735,12 +4241,14 @@ public final class KestrelAppState {
         )
 
         if registerUndo {
+            let capturedEpoch = deletionSessionEpoch
             undoManager.setActionName("Stage Delete")
             undoManager.registerUndo(withTarget: self) { target in
                 target.undoStagedPhotoDeletion(
                     records: records,
                     stagedTargets: photoTargets,
-                    priorDelta: priorDelta
+                    priorDelta: priorDelta,
+                    sessionEpoch: capturedEpoch
                 )
             }
         }
@@ -3751,8 +4259,11 @@ public final class KestrelAppState {
     private func undoStagedPhotoDeletion(
         records: [StagedPhotoDeletionRecord],
         stagedTargets: [PhotoAsset],
-        priorDelta: StagedDeletionDeltaUndo
+        priorDelta: StagedDeletionDeltaUndo,
+        sessionEpoch: Int
     ) {
+        guard sessionEpoch == deletionSessionEpoch else { return }
+
         let stagedIDs = records.map(\.assetID)
         let stagedIDSet = Set(stagedIDs)
 
@@ -3761,22 +4272,44 @@ public final class KestrelAppState {
             showStagedTrashPopover = false
         }
 
-        Task {
-            if let activeCatalog = try? await self.resolveCatalog() {
-                try? await activeCatalog.removeStagedPhotoDeletions(assetIDs: stagedIDs)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let activeCatalog = try await self.resolveCatalog()
+                try await activeCatalog.removeStagedPhotoDeletions(assetIDs: stagedIDs)
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Failed removing undone staged deletions from catalog: \(error.localizedDescription)")
+                self.presentPersistenceError("Could not update staged trash in catalog: \(error.localizedDescription)")
             }
         }
 
-        // O(k) delta asset restoration: re-insert only the removed assets at their original ascending indices.
-        var nextAssets = assets
+        // O(N + k) single-pass delta asset restoration at original ascending indices.
         var presentAssetIDs = Set(assetIndexByID.keys)
+        var assetsToInsert: [(index: Int, asset: PhotoAsset)] = []
+        assetsToInsert.reserveCapacity(priorDelta.removedAssets.count)
         for entry in priorDelta.removedAssets {
             let restored = stagedAssetSnapshotsByID[entry.asset.id] ?? entry.asset
             guard presentAssetIDs.insert(restored.id).inserted else { continue }
-            let clampedIndex = min(max(0, entry.index), nextAssets.count)
-            nextAssets.insert(restored, at: clampedIndex)
+            assetsToInsert.append((index: max(0, entry.index), asset: restored))
         }
-        assets = nextAssets
+        if !assetsToInsert.isEmpty {
+            var mergedAssets: [PhotoAsset] = []
+            mergedAssets.reserveCapacity(assets.count + assetsToInsert.count)
+            var existingCursor = 0
+            for entry in assetsToInsert {
+                while mergedAssets.count < entry.index && existingCursor < assets.count {
+                    mergedAssets.append(assets[existingCursor])
+                    existingCursor += 1
+                }
+                mergedAssets.append(entry.asset)
+            }
+            if existingCursor < assets.count {
+                mergedAssets.append(contentsOf: assets[existingCursor...])
+            }
+            assets = mergedAssets
+        }
 
         let remainingStagedIDs = Set(stagedPhotoDeletions.map(\.assetID))
         for id in stagedIDs where !remainingStagedIDs.contains(id) {
@@ -3784,9 +4317,14 @@ public final class KestrelAppState {
             stagedAssetSourceAlbumIDByID.removeValue(forKey: id)
         }
 
-        // O(k) delta group restoration: replace reduced survivor groups in place or re-insert deleted groups.
-        var nextGroups = groups
+        // O(G + k) delta group restoration using Set and dictionary lookups instead of nested scans.
+        var restoredEntries: [(index: Int, group: PhotoGroup)] = []
+        restoredEntries.reserveCapacity(priorDelta.orderedPreviousGroupIDs.count)
+        var restoredGroupsByID: [String: PhotoGroup] = [:]
+        restoredGroupsByID.reserveCapacity(priorDelta.orderedPreviousGroupIDs.count)
+        var restoredMemberIDs = Set<String>()
         var restoredLockedAssetIDs: [String] = []
+
         for gid in priorDelta.orderedPreviousGroupIDs {
             guard let entry = priorDelta.previousGroupsByID[gid] else { continue }
             var restoredGroup = entry.group
@@ -3794,24 +4332,51 @@ public final class KestrelAppState {
                 assetIndexByID[id] != nil && !remainingStagedIDs.contains(id)
             }
             guard !restoredGroup.assetIDs.isEmpty else { continue }
-
-            let restoredMemberSet = Set(restoredGroup.assetIDs)
+            restoredEntries.append((index: max(0, entry.index), group: restoredGroup))
+            restoredGroupsByID[restoredGroup.id] = restoredGroup
+            restoredMemberIDs.formUnion(restoredGroup.assetIDs)
             restoredLockedAssetIDs.append(contentsOf: restoredGroup.assetIDs)
+        }
 
-            // Ensure no other group concurrently claims any member restored to `restoredGroup`.
-            for idx in nextGroups.indices where nextGroups[idx].id != restoredGroup.id {
-                if nextGroups[idx].assetIDs.contains(where: { restoredMemberSet.contains($0) }) {
-                    nextGroups[idx].assetIDs.removeAll { restoredMemberSet.contains($0) }
+        var existingUpdatedGroups: [PhotoGroup] = []
+        existingUpdatedGroups.reserveCapacity(groups.count)
+        var replacedGroupIDs = Set<String>()
+        for var grp in groups {
+            if let replacement = restoredGroupsByID[grp.id] {
+                existingUpdatedGroups.append(replacement)
+                replacedGroupIDs.insert(replacement.id)
+            } else {
+                if !restoredMemberIDs.isEmpty,
+                   grp.assetIDs.contains(where: { restoredMemberIDs.contains($0) }) {
+                    grp.assetIDs.removeAll { restoredMemberIDs.contains($0) }
+                }
+                if !grp.assetIDs.isEmpty {
+                    existingUpdatedGroups.append(grp)
                 }
             }
-
-            if let existingIdx = nextGroups.firstIndex(where: { $0.id == restoredGroup.id }) {
-                nextGroups[existingIdx] = restoredGroup
-            } else {
-                let clampedGroupIdx = min(max(0, entry.index), nextGroups.count)
-                nextGroups.insert(restoredGroup, at: clampedGroupIdx)
-            }
         }
+
+        let groupsToInsert = restoredEntries.filter { !replacedGroupIDs.contains($0.group.id) }
+        let nextGroups: [PhotoGroup]
+        if groupsToInsert.isEmpty {
+            nextGroups = existingUpdatedGroups
+        } else {
+            var mergedGroups: [PhotoGroup] = []
+            mergedGroups.reserveCapacity(existingUpdatedGroups.count + groupsToInsert.count)
+            var existingCursor = 0
+            for entry in groupsToInsert {
+                while mergedGroups.count < entry.index && existingCursor < existingUpdatedGroups.count {
+                    mergedGroups.append(existingUpdatedGroups[existingCursor])
+                    existingCursor += 1
+                }
+                mergedGroups.append(entry.group)
+            }
+            if existingCursor < existingUpdatedGroups.count {
+                mergedGroups.append(contentsOf: existingUpdatedGroups[existingCursor...])
+            }
+            nextGroups = mergedGroups
+        }
+
         if !restoredLockedAssetIDs.isEmpty {
             recordUserGroupMutation(forAssetIDs: restoredLockedAssetIDs)
         }
@@ -3846,16 +4411,19 @@ public final class KestrelAppState {
             )
         }
 
+        let capturedEpoch = deletionSessionEpoch
         undoManager.setActionName("Stage Delete")
         undoManager.registerUndo(withTarget: self) { target in
-            target.redoStagedPhotoDeletion(stagedTargets: stagedTargets)
+            target.redoStagedPhotoDeletion(stagedTargets: stagedTargets, sessionEpoch: capturedEpoch)
         }
 
         let noun = records.count == 1 ? "Photo" : "Photos"
         showTransientHUD("Undid Delete (\(records.count) \(noun))")
     }
 
-    private func redoStagedPhotoDeletion(stagedTargets: [PhotoAsset]) {
+    private func redoStagedPhotoDeletion(stagedTargets: [PhotoAsset], sessionEpoch: Int) {
+        guard sessionEpoch == deletionSessionEpoch else { return }
+
         let liveTargets = stagedTargets.compactMap { asset(forID: $0.id) ?? stagedAssetSnapshotsByID[$0.id] }
         let targetsToStage = liveTargets.isEmpty ? stagedTargets : liveTargets
         let records = stageApplePhotosDeletionsInMemory(
@@ -3864,9 +4432,16 @@ public final class KestrelAppState {
         )
         guard !records.isEmpty else { return }
 
-        Task {
-            if let activeCatalog = try? await self.resolveCatalog() {
-                try? await activeCatalog.addStagedPhotoDeletions(records)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let activeCatalog = try await self.resolveCatalog()
+                try await activeCatalog.addStagedPhotoDeletions(records)
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Failed persisting redone staged deletions: \(error.localizedDescription)")
+                self.presentPersistenceError("Could not persist staged trash in catalog: \(error.localizedDescription)")
             }
         }
 
@@ -3898,9 +4473,13 @@ public final class KestrelAppState {
         bypassPhotoStaging: Bool = false
     ) async -> Int {
         var seen = Set<String>()
-        let uniqueIDs = ids.filter { seen.insert($0).inserted }
+        let uniqueIDs = ids.filter { !inFlightDeletionAssetIDs.contains($0) && seen.insert($0).inserted }
         let targets = uniqueIDs.compactMap { asset(forID: $0) }
         guard !targets.isEmpty else { return 0 }
+
+        let targetIDSet = Set(targets.map(\.id))
+        inFlightDeletionAssetIDs.formUnion(targetIDSet)
+        defer { inFlightDeletionAssetIDs.subtract(targetIDSet) }
 
         var photoTargets: [PhotoAsset] = []
         var localTargets: [PhotoAsset] = []
@@ -3919,8 +4498,14 @@ public final class KestrelAppState {
         if shouldStagePhotos && localTargets.isEmpty {
             let records = stageApplePhotosDeletionsInMemory(photoTargets: photoTargets)
             guard !records.isEmpty else { return 0 }
-            if let activeCatalog = try? await resolveCatalog() {
-                try? await activeCatalog.addStagedPhotoDeletions(records)
+            do {
+                let activeCatalog = try await resolveCatalog()
+                try await activeCatalog.addStagedPhotoDeletions(records)
+            } catch is CancellationError {
+                return photoTargets.count
+            } catch {
+                Self.logger.error("Failed persisting staged photo deletions: \(error.localizedDescription)")
+                presentPersistenceError("Could not persist staged deletions to catalog: \(error.localizedDescription)")
             }
             let noun = photoTargets.count == 1 ? "Photo" : "Photos"
             showTransientHUD("Staged \(photoTargets.count) \(noun) for Trash (⌘Z / ⌃Z to Undo)")
@@ -3953,11 +4538,19 @@ public final class KestrelAppState {
                 return 0
             } catch {
                 Self.logger.error("Delete local assets failed: \(error.localizedDescription)")
-                errorMessage = "Could not delete photos: \(error.localizedDescription)"
+                presentPersistenceError("Could not delete photos: \(error.localizedDescription)")
                 return 0
             }
             if localDeletedCount > 0 {
-                try? await catalog?.removeStates(for: Array(localDeletedSet))
+                do {
+                    let activeCatalog = try await resolveCatalog()
+                    try await activeCatalog.removeStates(for: Array(localDeletedSet))
+                } catch is CancellationError {
+                    // Best effort cleanup; files were already trashed.
+                } catch {
+                    Self.logger.error("Failed removing deleted local states from catalog: \(error.localizedDescription)")
+                    presentPersistenceError("Could not clean up deleted metadata in catalog: \(error.localizedDescription)")
+                }
                 pruneDeletedAssetsFromMemory(
                     deletedSet: localDeletedSet,
                     nextNeighborGroupID: localNeighbors.groupID,
@@ -3966,8 +4559,16 @@ public final class KestrelAppState {
             }
             let livePhotoTargets = photoTargets.compactMap { asset(forID: $0.id) ?? $0 }
             let stagedRecords = stageApplePhotosDeletionsInMemory(photoTargets: livePhotoTargets)
-            if !stagedRecords.isEmpty, let activeCatalog = try? await resolveCatalog() {
-                try? await activeCatalog.addStagedPhotoDeletions(stagedRecords)
+            if !stagedRecords.isEmpty {
+                do {
+                    let activeCatalog = try await resolveCatalog()
+                    try await activeCatalog.addStagedPhotoDeletions(stagedRecords)
+                } catch is CancellationError {
+                    // Non-fatal
+                } catch {
+                    Self.logger.error("Failed persisting mixed staged photo deletions: \(error.localizedDescription)")
+                    presentPersistenceError("Could not persist staged deletions to catalog: \(error.localizedDescription)")
+                }
             }
             let total = localDeletedCount + stagedRecords.count
             if total > 0 {
@@ -3987,12 +4588,20 @@ public final class KestrelAppState {
             return 0
         } catch {
             Self.logger.error("Delete assets failed: \(error.localizedDescription)")
-            errorMessage = "Could not delete photos: \(error.localizedDescription)"
+            presentPersistenceError("Could not delete photos: \(error.localizedDescription)")
             return 0
         }
         guard deletedCount > 0 else { return 0 }
 
-        try? await catalog?.removeStates(for: deletedIDs)
+        do {
+            let activeCatalog = try await resolveCatalog()
+            try await activeCatalog.removeStates(for: deletedIDs)
+        } catch is CancellationError {
+            // Non-fatal
+        } catch {
+            Self.logger.error("Failed removing deleted asset states from catalog: \(error.localizedDescription)")
+            presentPersistenceError("Could not clean up deleted metadata in catalog: \(error.localizedDescription)")
+        }
         pruneDeletedAssetsFromMemory(
             deletedSet: deletedSet,
             nextNeighborGroupID: neighbors.groupID,
@@ -4020,11 +4629,18 @@ public final class KestrelAppState {
     @discardableResult
     public func commitStagedPhotoDeletions() async -> Int {
         guard !stagedPhotoDeletions.isEmpty, !isCommittingStagedDeletions else { return 0 }
+        let recordsToCommit = stagedPhotoDeletions.filter { !inFlightDeletionAssetIDs.contains($0.assetID) }
+        guard !recordsToCommit.isEmpty else { return 0 }
+
+        let commitIDSet = Set(recordsToCommit.map(\.assetID))
+        inFlightDeletionAssetIDs.formUnion(commitIDSet)
         isCommittingStagedDeletions = true
-        defer { isCommittingStagedDeletions = false }
+        defer {
+            isCommittingStagedDeletions = false
+            inFlightDeletionAssetIDs.subtract(commitIDSet)
+        }
         showStagedTrashPopover = false
 
-        let recordsToCommit = stagedPhotoDeletions
         let batchAssets: [PhotoAsset] = recordsToCommit.map { rec in
             if let cached = stagedAssetSnapshotsByID[rec.assetID] {
                 return cached
@@ -4045,7 +4661,7 @@ public final class KestrelAppState {
             return 0
         } catch {
             Self.logger.error("Commit staged photo deletions failed: \(error.localizedDescription)")
-            errorMessage = "Could not delete staged photos: \(error.localizedDescription)"
+            presentPersistenceError("Could not delete staged photos: \(error.localizedDescription)")
             return 0
         }
 
@@ -4062,13 +4678,24 @@ public final class KestrelAppState {
             stagedAssetSourceAlbumIDByID.removeValue(forKey: id)
         }
 
-        if let activeCatalog = try? await resolveCatalog() {
-            try? await activeCatalog.removeStates(for: committedIDs)
+        // Permanent Photos deletion committed: invalidate all prior staged-deletion undo actions so
+        // ⌘Z / ⌃Z can never resurrect permanently deleted Apple Photos.
+        deletionSessionEpoch &+= 1
+        undoManager.removeAllActions()
+
+        do {
+            let activeCatalog = try await resolveCatalog()
+            try await activeCatalog.removeStates(for: committedIDs)
             if stagedPhotoDeletions.isEmpty {
-                try? await activeCatalog.clearAllStagedPhotoDeletions()
+                try await activeCatalog.clearAllStagedPhotoDeletions()
             } else {
-                try? await activeCatalog.removeStagedPhotoDeletions(assetIDs: committedIDs)
+                try await activeCatalog.removeStagedPhotoDeletions(assetIDs: committedIDs)
             }
+        } catch is CancellationError {
+            // Non-fatal
+        } catch {
+            Self.logger.error("Failed clearing committed staged deletions from catalog: \(error.localizedDescription)")
+            presentPersistenceError("Could not clear committed trash state in catalog: \(error.localizedDescription)")
         }
 
         let noun = deletedCount == 1 ? "Photo" : "Photos"
@@ -4104,9 +4731,16 @@ public final class KestrelAppState {
         }
 
         let idsArray = Array(idsToRestore)
-        Task {
-            if let activeCatalog = try? await self.resolveCatalog() {
-                try? await activeCatalog.removeStagedPhotoDeletions(assetIDs: idsArray)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let activeCatalog = try await self.resolveCatalog()
+                try await activeCatalog.removeStagedPhotoDeletions(assetIDs: idsArray)
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Failed removing restored staged deletions from catalog: \(error.localizedDescription)")
+                self.presentPersistenceError("Could not update staged trash in catalog: \(error.localizedDescription)")
             }
         }
 
@@ -4143,14 +4777,18 @@ public final class KestrelAppState {
                 mergedAssets.append(contentsOf: snapshotsToInsert)
                 mergedAssets.sort(by: PhotoAsset.chronologicalOrder)
 
+                let mergedAssetOverrideByID: [String: GroupKind] = mergedAssets.reduce(into: [:]) { acc, item in
+                    if let overrideKind = item.groupKindOverride {
+                        acc[item.id] = overrideKind
+                    }
+                }
+
                 let regrouped = TemporalGrouper(maxBurstGapSeconds: burstMaxGapSeconds)
                     .group(assets: mergedAssets)
                     .map { grp -> PhotoGroup in
                         var copy = grp
                         if copy.assetIDs.count > 1 {
-                            if let overrideKind = copy.assetIDs
-                                .compactMap({ id in mergedAssets.first(where: { $0.id == id })?.groupKindOverride })
-                                .first {
+                            if let overrideKind = copy.assetIDs.compactMap({ mergedAssetOverrideByID[$0] }).first {
                                 copy.kind = overrideKind
                             } else if let prior = priorGroupsByID[copy.id] {
                                 copy.kind = prior.kind
@@ -4243,7 +4881,7 @@ public final class KestrelAppState {
             return 0
         }
 
-        let otherIDs = targetGroup.assetIDs.filter { $0 != winnerID }
+        let otherIDs = targetGroup.assetIDs.filter { $0 != winnerID && !inFlightDeletionAssetIDs.contains($0) }
         guard !otherIDs.isEmpty else { return 0 }
 
         // Capture the next visible group neighbor before pruning so filters where the downgraded
@@ -4269,14 +4907,24 @@ public final class KestrelAppState {
         }
 
         if stageApplePhotosDeletions && allOtherArePhotoLibrary {
+            let otherIDSet = Set(otherTargets.map(\.id))
+            inFlightDeletionAssetIDs.formUnion(otherIDSet)
+            defer { inFlightDeletionAssetIDs.subtract(otherIDSet) }
+
             let records = stageApplePhotosDeletionsInMemory(
                 photoTargets: otherTargets,
                 registerUndo: true
             )
             guard !records.isEmpty else { return 0 }
 
-            if let activeCatalog = try? await resolveCatalog() {
-                try? await activeCatalog.addStagedPhotoDeletions(records)
+            do {
+                let activeCatalog = try await resolveCatalog()
+                try await activeCatalog.addStagedPhotoDeletions(records)
+            } catch is CancellationError {
+                // Non-fatal
+            } catch {
+                Self.logger.error("Failed persisting staged keep-only deletions: \(error.localizedDescription)")
+                presentPersistenceError("Could not persist staged deletions to catalog: \(error.localizedDescription)")
             }
 
             isCompareModeActive = false
@@ -4474,7 +5122,6 @@ public final class KestrelAppState {
             batchWrites.append(
                 CatalogBatchWrite(
                     assetID: item.id,
-                    pickState: item.pickState,
                     groupKindOverrideUpdate: .set(nextOverride)
                 )
             )
@@ -4616,7 +5263,6 @@ public final class KestrelAppState {
             batchWrites.append(
                 CatalogBatchWrite(
                     assetID: item.id,
-                    pickState: item.pickState,
                     groupKindOverrideUpdate: .set(nextOverride)
                 )
             )
@@ -4834,7 +5480,6 @@ public final class KestrelAppState {
             batchWrites.append(
                 CatalogBatchWrite(
                     assetID: item.id,
-                    pickState: item.pickState,
                     speciesUpdate: .set(snap.label),
                     familyUpdate: .set(snap.family),
                     wildlifeScannedUpdate: .set(snap.scanned),
@@ -4945,8 +5590,11 @@ public final class KestrelAppState {
                    let persistedCount = try? await activeCatalog.classificationFeedbackCount() {
                     self.savedFeedbackCount = persistedCount
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 Self.logger.error("Failed to persist classification feedback: \(error.localizedDescription)")
+                self.presentPersistenceError("Could not save changes to catalog: \(error.localizedDescription)")
             }
         }
     }
@@ -5111,10 +5759,8 @@ public final class KestrelAppState {
             }
 
             self.refinedSubjectBoxAssetIDs.insert(assetID)
-            var currentPickState = asset.pickState
             self.mutateAssetsInPlace(ids: [assetID], invalidatesFilters: false) { item in
                 item.subjectBoundingBox = detected
-                currentPickState = item.pickState
             }
             if var pred = self.speciesPredictions[assetID] {
                 pred = SpeciesPrediction(
@@ -5132,13 +5778,17 @@ public final class KestrelAppState {
                 self.activeSubjectBoundingBox = detected
             }
 
-            if let activeCatalog = try? await self.resolveCatalog() {
+            do {
+                let activeCatalog = try await self.resolveCatalog()
                 let write = CatalogBatchWrite(
                     assetID: assetID,
-                    pickState: currentPickState,
                     subjectBBoxUpdate: .set(detected)
                 )
-                try? await activeCatalog.saveStatesBatch([write])
+                try await activeCatalog.saveStatesBatch([write])
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Failed persisting subject bounding box for \(assetID): \(error.localizedDescription)")
             }
         }
     }
@@ -5248,7 +5898,6 @@ public final class KestrelAppState {
             resetWrites.append(
                 CatalogBatchWrite(
                     assetID: asset.id,
-                    pickState: asset.pickState,
                     speciesUpdate: .set(nil),
                     familyUpdate: .set(nil),
                     wildlifeScannedUpdate: .set(false),
@@ -5268,8 +5917,14 @@ public final class KestrelAppState {
             wildlifeResetPersistenceTask = Task { [weak self] in
                 _ = await previousResetTask?.value
                 guard let self else { return }
-                if let activeCatalog = try? await self.resolveCatalog() {
-                    try? await activeCatalog.saveStatesBatch(resetWrites)
+                do {
+                    let activeCatalog = try await self.resolveCatalog()
+                    try await activeCatalog.saveStatesBatch(resetWrites)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    Self.logger.error("Failed persisting wildlife rescan reset: \(error.localizedDescription)")
+                    self.presentPersistenceError("Could not reset wildlife labels in catalog: \(error.localizedDescription)")
                 }
             }
         }
@@ -5402,7 +6057,7 @@ public final class KestrelAppState {
             @MainActor
             func schedulePrefetch(for index: Int) {
                 guard targets.indices.contains(index), prefetchTasks[index] == nil else { return }
-                let group = self.group(forID: targets[index].id) ?? targets[index]
+                guard let group = self.group(forID: targets[index].id) else { return }
                 guard !self.isGroupWildlifeScanned(group, lookup: self.assetsByIDSnapshot),
                       let keyID = group.primaryAssetID ?? group.assetIDs.first,
                       let keyAsset = self.asset(forID: keyID) else {
@@ -5489,7 +6144,6 @@ public final class KestrelAppState {
                     batchWrites.append(
                         CatalogBatchWrite(
                             assetID: asset.id,
-                            pickState: asset.pickState,
                             speciesUpdate: payload.isWildlife ? .set(payload.speciesLabel) : .unchanged,
                             familyUpdate: payload.isWildlife ? .set(payload.speciesFamily) : .unchanged,
                             wildlifeScannedUpdate: .set(true),
@@ -5505,7 +6159,13 @@ public final class KestrelAppState {
                 }
 
                 if let activeCatalog, !batchWrites.isEmpty {
-                    try? await activeCatalog.saveStatesBatch(batchWrites)
+                    do {
+                        try await activeCatalog.saveStatesBatch(batchWrites)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        Self.logger.error("Failed persisting wildlife scan batch: \(error.localizedDescription)")
+                    }
                 }
             }
 
@@ -5529,7 +6189,16 @@ public final class KestrelAppState {
 
                 let targetGroup = targets[idx]
                 let prefetchedTask = prefetchTasks.removeValue(forKey: idx)
-                let currentGroup = self.group(forID: targetGroup.id) ?? targetGroup
+                guard let currentGroup = self.group(forID: targetGroup.id) else {
+                    prefetchedTask?.cancel()
+                    emaSeconds = self.recordWildlifeScanStep(
+                        totalTargets: targets.count,
+                        emaSeconds: emaSeconds,
+                        stepStart: nil,
+                        measured: false
+                    )
+                    continue
+                }
                 if self.isGroupWildlifeScanned(currentGroup, lookup: self.assetsByIDSnapshot) {
                     prefetchedTask?.cancel()
                     emaSeconds = self.recordWildlifeScanStep(
@@ -5653,9 +6322,20 @@ public final class KestrelAppState {
                     resolvedFamily = nil
                 }
 
+                guard let liveGroup = self.group(forID: currentGroup.id),
+                      liveGroup.assetIDs.contains(keyAsset.id) else {
+                    emaSeconds = self.recordWildlifeScanStep(
+                        totalTargets: targets.count,
+                        emaSeconds: emaSeconds,
+                        stepStart: stepStart,
+                        measured: true
+                    )
+                    continue
+                }
+
                 pendingGroupResults.append(
                     PendingWildlifeGroupResult(
-                        memberIDs: currentGroup.assetIDs,
+                        memberIDs: liveGroup.assetIDs,
                         keyAssetID: keyAsset.id,
                         isWildlife: isWildlife,
                         prediction: prediction,
@@ -5719,15 +6399,18 @@ public final class KestrelAppState {
     }
 
     public func currentAspectFitScale() -> SIMD2<Float> {
-        let viewW = max(Float(viewportDrawableSize.width), 1)
-        let viewH = max(Float(viewportDrawableSize.height), 1)
+        let rawViewW = Float(viewportDrawableSize.width)
+        let rawViewH = Float(viewportDrawableSize.height)
+        let viewW = (rawViewW.isFinite && rawViewW > 0) ? rawViewW : 1.0
+        let viewH = (rawViewH.isFinite && rawViewH > 0) ? rawViewH : 1.0
         let viewAspect = viewW / viewH
+        guard viewAspect.isFinite, viewAspect > 0 else { return SIMD2<Float>(1, 1) }
 
         let imgW: Float
         let imgH: Float
-        if let frame = activeFrame {
-            imgW = Float(max(frame.pixelWidth, 1))
-            imgH = Float(max(frame.pixelHeight, 1))
+        if let frame = activeFrame, frame.pixelWidth > 0, frame.pixelHeight > 0 {
+            imgW = Float(frame.pixelWidth)
+            imgH = Float(frame.pixelHeight)
         } else if let asset = selectedAsset,
                   let mw = asset.metadata.pixelWidth,
                   let mh = asset.metadata.pixelHeight,
@@ -5735,23 +6418,29 @@ public final class KestrelAppState {
             imgW = Float(mw)
             imgH = Float(mh)
         } else {
-            imgW = viewW
-            imgH = viewH
+            return SIMD2<Float>(1, 1)
         }
 
         let imgAspect = imgW / imgH
+        guard imgAspect.isFinite, imgAspect > 0 else { return SIMD2<Float>(1, 1) }
+
         var fit = SIMD2<Float>(1, 1)
         if imgAspect > viewAspect {
             fit.y = viewAspect / imgAspect
         } else {
             fit.x = imgAspect / viewAspect
         }
+        if !fit.x.isFinite || fit.x <= 0 || !fit.y.isFinite || fit.y <= 0 {
+            return SIMD2<Float>(1, 1)
+        }
         return fit
     }
 
     public func true100PercentZoomScale() -> Float {
-        let drawW = max(Float(viewportDrawableSize.width), 1)
-        let drawH = max(Float(viewportDrawableSize.height), 1)
+        let rawDrawW = Float(viewportDrawableSize.width)
+        let rawDrawH = Float(viewportDrawableSize.height)
+        let drawW = (rawDrawW.isFinite && rawDrawW > 0) ? rawDrawW : 1.0
+        let drawH = (rawDrawH.isFinite && rawDrawH > 0) ? rawDrawH : 1.0
         if let panoSize = activePanoramaNativeDimensions() {
             let viewAspect = drawW / drawH
             let imgAspect = Float(panoSize.width) / Float(panoSize.height)
@@ -5763,7 +6452,7 @@ public final class KestrelAppState {
         let nativeW: Float
         if let mw = selectedAsset?.metadata.pixelWidth, mw > 0 {
             nativeW = Float(mw)
-        } else if let frame = activeFrame {
+        } else if let frame = activeFrame, frame.pixelWidth > 0 {
             nativeW = Float(frame.pixelWidth)
         } else {
             return 2.0
@@ -5799,6 +6488,18 @@ public final class KestrelAppState {
     ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
     ///   for responsive progressive rendering during pinch-to-zoom and `1:1` inspection.
     public func upgradeToFullSensorIfNeeded() {
+        let workflow = ContextualWorkflowController.shared(for: self)
+        if let gid = selectedGroupID,
+           workflow.isShowingMergedOverlay(for: gid, state: self) {
+            return
+        }
+        if let linked = activeLinkedMergedMasterForSelectedAsset(),
+           linked.kind == .panorama,
+           workflow.panoramaPreviewMode(for: linked.masterID) == .alignmentMap
+               || linked.tilePyramidDir != nil {
+            return
+        }
+
         guard let id = selectedAssetID,
               activeFrame?.isFullSensor != true,
               let asset = selectedAsset else { return }
@@ -5820,7 +6521,9 @@ public final class KestrelAppState {
             return
         }
 
-        fullSensorUpgradeTask?.cancel()
+        cancelFullSensorUpgradeTask()
+        let upgradeToken = UUID()
+        activeUpgradeToken = upgradeToken
         fullSensorUpgradeAssetID = id
         services.imageRenderer.prioritizeInteractiveDecode(for: id)
 
@@ -5833,10 +6536,7 @@ public final class KestrelAppState {
                 if decodeTaskIsFullSensor, let existingFull = decodeTask {
                     working4KTask = existingFull
                 } else {
-                    decodeTask?.cancel()
-                    decodeTask = nil
-                    decodeTaskAssetID = nil
-                    decodeTaskIsFullSensor = false
+                    cancelDecodeTask()
                     working4KTask = nil
                 }
             } else {
@@ -5857,7 +6557,8 @@ public final class KestrelAppState {
         fullSensorUpgradeTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.fullSensorUpgradeAssetID == id {
+                if self.activeUpgradeToken == upgradeToken {
+                    self.activeUpgradeToken = nil
                     self.fullSensorUpgradeAssetID = nil
                     self.fullSensorUpgradeTask = nil
                 }
@@ -5869,6 +6570,7 @@ public final class KestrelAppState {
                 || ((self.activeFrame?.tier ?? .thumbnail) < .working4K && currentMaxSide < 3200) {
                 if let bridgeFrame = try? await renderer.decodeScrubPreviewFrame(for: asset, maxPixelSize: 3840),
                    !Task.isCancelled,
+                   self.activeUpgradeToken == upgradeToken,
                    self.selectedAssetID == id {
                     let isAlreadyWorking4KOrBetter = self.activeFrameAssetID == id
                         && (self.activeFrame?.tier ?? .thumbnail) >= .working4K
@@ -5892,6 +6594,7 @@ public final class KestrelAppState {
             }
 
             guard !Task.isCancelled,
+                  self.activeUpgradeToken == upgradeToken,
                   self.selectedAssetID == id,
                   self.activeFrame?.isFullSensor != true else {
                 return
@@ -5912,7 +6615,9 @@ public final class KestrelAppState {
                     fullSensor: true,
                     onDownloadProgress: nil
                 )
-                guard !Task.isCancelled, self.selectedAssetID == id else { return }
+                guard !Task.isCancelled,
+                      self.activeUpgradeToken == upgradeToken,
+                      self.selectedAssetID == id else { return }
 
                 let pendingOpticalWrite = self.applyDecodedMetadataIfChanged(
                     updatedMetadata: fullDecoded.updatedMetadata,
@@ -5923,9 +6628,15 @@ public final class KestrelAppState {
                 self.activeFrameAssetID = id
                 self.downloadProgress = nil
 
-                if let pendingOpticalWrite,
-                   let activeCatalog = try? await self.resolveCatalog() {
-                    try? await activeCatalog.saveStatesBatch([pendingOpticalWrite])
+                if let pendingOpticalWrite {
+                    do {
+                        let activeCatalog = try await self.resolveCatalog()
+                        try await activeCatalog.saveStatesBatch([pendingOpticalWrite])
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        Self.logger.error("Failed persisting decoded EXIF metadata for \(id): \(error.localizedDescription)")
+                    }
                 }
             } catch is CancellationError {
                 return
@@ -6130,9 +6841,24 @@ public final class KestrelAppState {
         guard !stagedCompletedThumbnails.isEmpty else { return }
         let batch = stagedCompletedThumbnails
         stagedCompletedThumbnails.removeAll(keepingCapacity: true)
-        for (assetID, image) in batch {
-            storeThumbnail(image, for: assetID)
+
+        var nextThumbnails = thumbnails
+        let batchKeys = Set(batch.keys)
+        if !thumbnailLRUOrder.isEmpty {
+            thumbnailLRUOrder.removeAll { batchKeys.contains($0) }
         }
+        for (assetID, image) in batch {
+            nextThumbnails[assetID] = image
+            thumbnailLRUOrder.append(assetID)
+        }
+        while thumbnailLRUOrder.count > maxCachedThumbnails {
+            let evicted = thumbnailLRUOrder.removeFirst()
+            if evicted != selectedAssetID {
+                nextThumbnails.removeValue(forKey: evicted)
+                crispThumbnailAssetIDs.remove(evicted)
+            }
+        }
+        thumbnails = nextThumbnails
     }
 
     private func storeThumbnail(_ image: CGImage, for assetID: String) {
@@ -6167,7 +6893,6 @@ public final class KestrelAppState {
         guard metaChanged || nameChanged else { return nil }
 
         let hasSearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        var persistedPickState = assets[idx].pickState
         var persistedOptical: PersistedOpticalEXIF?
         mutateAssetInPlace(id: assetID, invalidatesFilters: hasSearch) { target in
             if let updatedMeta = updatedMetadata {
@@ -6178,12 +6903,10 @@ public final class KestrelAppState {
             if let resolvedName = resolvedFilename {
                 target.filename = resolvedName
             }
-            persistedPickState = target.pickState
         }
         guard let persistedOptical else { return nil }
         return CatalogBatchWrite(
             assetID: assetID,
-            pickState: persistedPickState,
             opticalEXIFUpdate: .set(persistedOptical)
         )
     }
@@ -6193,14 +6916,9 @@ public final class KestrelAppState {
         fullSensorResolution: Bool,
         isRapidScrub: Bool = false
     ) {
-        decodeTask?.cancel()
-        decodeTask = nil
-        decodeTaskAssetID = nil
-        decodeTaskIsFullSensor = false
+        cancelDecodeTask()
         if fullSensorUpgradeAssetID != assetID {
-            fullSensorUpgradeTask?.cancel()
-            fullSensorUpgradeTask = nil
-            fullSensorUpgradeAssetID = nil
+            cancelFullSensorUpgradeTask()
         }
         guard let asset = asset(forID: assetID) else { return }
 
@@ -6218,12 +6936,16 @@ public final class KestrelAppState {
 
         let renderer = services.imageRenderer
         let photoSource = services.photoSource
+        let decodeToken = UUID()
 
+        activeDecodeToken = decodeToken
         decodeTaskAssetID = assetID
         decodeTaskIsFullSensor = fullSensorResolution
-        decodeTask = Task {
+        decodeTask = Task { [weak self] in
+            guard let self else { return }
             defer {
-                if self.decodeTaskAssetID == assetID {
+                if self.activeDecodeToken == decodeToken {
+                    self.activeDecodeToken = nil
                     self.decodeTaskAssetID = nil
                     self.decodeTaskIsFullSensor = false
                     self.decodeTask = nil
@@ -6237,6 +6959,7 @@ public final class KestrelAppState {
                     self.activeFallbackImage = existingThumb
                     if let previewFrame = try? await renderer.uploadPreview(existingThumb),
                        !Task.isCancelled,
+                       self.activeDecodeToken == decodeToken,
                        self.selectedAssetID == assetID,
                        self.activeFrameAssetID != assetID {
                         self.activeFrame = previewFrame
@@ -6245,21 +6968,30 @@ public final class KestrelAppState {
                 }
 
                 // Stage 1 (< 20 ms): Display Tier 1.5 embedded-JPEG / preheated-PhotoKit scrub texture immediately.
-                if self.activeFrameAssetID != assetID || (self.activeFrame?.tier ?? .thumbnail) < .fastScrub {
+                if self.activeDecodeToken == decodeToken,
+                   (self.activeFrameAssetID != assetID || (self.activeFrame?.tier ?? .thumbnail) < .fastScrub) {
                     if let scrubFrame = try? await renderer.decodeScrubPreviewFrame(for: asset, maxPixelSize: 2560),
                        !Task.isCancelled,
+                       self.activeDecodeToken == decodeToken,
                        self.selectedAssetID == assetID {
                         if self.activeFrameAssetID != assetID || (self.activeFrame?.tier ?? .thumbnail) < scrubFrame.tier {
                             self.activeFrame = scrubFrame
                             self.activeFrameAssetID = assetID
                         }
-                    } else if !Task.isCancelled, self.selectedAssetID == assetID, self.activeFrameAssetID != assetID {
+                    } else if !Task.isCancelled,
+                              self.activeDecodeToken == decodeToken,
+                              self.selectedAssetID == assetID,
+                              self.activeFrameAssetID != assetID {
                         if let fastThumb = try? await photoSource.loadThumbnail(for: asset, maxPixelSize: 640, fastFormat: true),
-                           !Task.isCancelled, self.selectedAssetID == assetID {
+                           !Task.isCancelled,
+                           self.activeDecodeToken == decodeToken,
+                           self.selectedAssetID == assetID {
                             self.activeFallbackImage = fastThumb
                             if self.activeFrameAssetID != assetID,
                                let previewFrame = try? await renderer.uploadPreview(fastThumb),
-                               !Task.isCancelled, self.selectedAssetID == assetID {
+                               !Task.isCancelled,
+                               self.activeDecodeToken == decodeToken,
+                               self.selectedAssetID == assetID {
                                 self.activeFrame = previewFrame
                                 self.activeFrameAssetID = assetID
                             }
@@ -6275,7 +7007,8 @@ public final class KestrelAppState {
                     try Task.checkCancellation()
                 }
 
-                guard self.selectedAssetID == assetID else { return }
+                guard self.activeDecodeToken == decodeToken,
+                      self.selectedAssetID == assetID else { return }
                 if self.activeFrameAssetID == assetID,
                    let current = self.activeFrame,
                    current.tier >= targetTier {
@@ -6286,14 +7019,15 @@ public final class KestrelAppState {
                 // Stage 2: Full Tier 2 decode through decoupled `ImageRenderService`.
                 let decoded = try await renderer.decodeFrame(for: asset, fullSensor: fullSensorResolution) { progress in
                     Task { @MainActor in
-                        if self.selectedAssetID == assetID {
-                            self.downloadProgress = progress < 0.99 ? progress : nil
-                        }
+                        guard self.activeDecodeToken == decodeToken,
+                              self.selectedAssetID == assetID else { return }
+                        self.downloadProgress = progress < 0.99 ? progress : nil
                     }
                 }
 
                 try Task.checkCancellation()
-                guard self.selectedAssetID == assetID else { return }
+                guard self.activeDecodeToken == decodeToken,
+                      self.selectedAssetID == assetID else { return }
 
                 let pendingOpticalWrite = self.applyDecodedMetadataIfChanged(
                     updatedMetadata: decoded.updatedMetadata,
@@ -6305,14 +7039,21 @@ public final class KestrelAppState {
                 self.activeFrameAssetID = assetID
                 self.downloadProgress = nil
 
-                if let pendingOpticalWrite,
-                   let activeCatalog = try? await self.resolveCatalog() {
-                    try? await activeCatalog.saveStatesBatch([pendingOpticalWrite])
+                if let pendingOpticalWrite {
+                    do {
+                        let activeCatalog = try await self.resolveCatalog()
+                        try await activeCatalog.saveStatesBatch([pendingOpticalWrite])
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        Self.logger.error("Failed persisting decoded EXIF metadata for \(assetID): \(error.localizedDescription)")
+                    }
                 }
             } catch is CancellationError {
                 return
             } catch {
-                guard self.selectedAssetID == assetID else { return }
+                guard self.activeDecodeToken == decodeToken,
+                      self.selectedAssetID == assetID else { return }
                 if self.activeFrameAssetID != assetID {
                     self.activeFrame = nil
                 }
@@ -6508,7 +7249,16 @@ public final class KestrelAppState {
         }
 
         let photoSource = services.photoSource
-        let activeCatalog = catalog
+        let activeCatalog: SidecarCatalog?
+        do {
+            activeCatalog = try await resolveCatalog()
+        } catch is CancellationError {
+            return
+        } catch {
+            Self.logger.error("Failed opening catalog for group refinement: \(error.localizedDescription)")
+            activeCatalog = nil
+        }
+        guard self.sourceGeneration == generation, !Task.isCancelled else { return }
 
         groupRefinementTask = Task { [weak self] in
             guard let self else { return }
@@ -6565,8 +7315,7 @@ public final class KestrelAppState {
                     return decoded
                 }
 
-                let refinedChunkGroups = await Task.detached(priority: .utility) { @Sendable [grouper, photoSource, chunkAssets, chunkPreviewCache, gapSeconds, loadChunkPreview] in
-                    _ = (photoSource, chunkPreviewCache)
+                let refinedChunkGroups = await Task.detached(priority: .utility) { @Sendable [grouper, chunkAssets, gapSeconds, loadChunkPreview] in
                     return await grouper.classifyGroups(
                         assets: chunkAssets,
                         maxBurstGapSeconds: gapSeconds,
@@ -6589,8 +7338,7 @@ public final class KestrelAppState {
                 var newChunkScores: [String: Double] = [:]
 
                 if !unrankedBursts.isEmpty {
-                    let rankedResult = await Task.detached(priority: .utility) { @Sendable [grouper, photoSource, chunkAssets, unrankedBursts, chunkPreviewCache, loadChunkPreview] in
-                        _ = (photoSource, chunkPreviewCache)
+                    let rankedResult = await Task.detached(priority: .utility) { @Sendable [grouper, chunkAssets, unrankedBursts, loadChunkPreview] in
                         return await grouper.rankBursts(
                             assets: chunkAssets,
                             groups: unrankedBursts,
@@ -6611,21 +7359,23 @@ public final class KestrelAppState {
                     }
 
                     if let activeCatalog, !newChunkScores.isEmpty {
-                        let chunkLookup = Dictionary(
-                            chunkAssets.map { ($0.id, $0) },
-                            uniquingKeysWith: { first, _ in first }
-                        )
+                        let chunkAssetIDSet = Set(chunkAssets.map(\.id))
                         let writes: [CatalogBatchWrite] = newChunkScores.compactMap { assetID, score in
-                            guard let existing = chunkLookup[assetID] else { return nil }
+                            guard chunkAssetIDSet.contains(assetID) else { return nil }
                             return CatalogBatchWrite(
                                 assetID: assetID,
-                                pickState: existing.pickState,
                                 sharpnessUpdate: .set(score)
                             )
                         }
                         if !writes.isEmpty {
                             Task.detached(priority: .background) { @Sendable [activeCatalog, writes] in
-                                try? await activeCatalog.saveStatesBatch(writes)
+                                do {
+                                    try await activeCatalog.saveStatesBatch(writes)
+                                } catch is CancellationError {
+                                    return
+                                } catch {
+                                    Self.logger.error("Failed persisting chunk burst sharpness scores: \(error.localizedDescription)")
+                                }
                             }
                         }
                     }
@@ -6761,8 +7511,10 @@ public final class KestrelAppState {
 
         var survivingLiveGroups: [PhotoGroup] = []
         survivingLiveGroups.reserveCapacity(groups.count)
+        var replacedOldGroups: [PhotoGroup] = []
         for live in groups {
             if live.assetIDs.contains(where: { replacedAssetIDSet.contains($0) }) {
+                replacedOldGroups.append(live)
                 continue
             }
             survivingLiveGroups.append(live)
@@ -6801,6 +7553,39 @@ public final class KestrelAppState {
         )
 
         setGroupsAsSystemUpdate(finalGroups)
+
+        // Re-key any in-memory Focus Stack / Panorama merge results or persisted records whose
+        // originating group ID changed during refinement, using sourceAssetIDs overlap.
+        let workflow = ContextualWorkflowController.shared(for: self)
+        for oldGroup in replacedOldGroups where groupIndexByID[oldGroup.id] == nil {
+            let hasMergeState = focusStackResults[oldGroup.id] != nil
+                || panoramaResults[oldGroup.id] != nil
+                || linkedMergedMastersByGroupID[oldGroup.id] != nil
+                || savedMasterIdentifierByGroupID[oldGroup.id] != nil
+                || unsavedMergedGroupIDs.contains(oldGroup.id)
+                || excludedFocusSliceIDs[oldGroup.id] != nil
+                || workflow.hiddenMergedGroupIDs.contains(oldGroup.id)
+            guard hasMergeState else { continue }
+
+            let candidateAssetIDs = linkedMergedMastersByGroupID[oldGroup.id]?.sourceAssetIDs ?? oldGroup.assetIDs
+            var overlapCounts: [String: Int] = [:]
+            for assetID in candidateAssetIDs {
+                if let ownerID = owningGroupIDByAssetID[assetID] {
+                    overlapCounts[ownerID, default: 0] += 1
+                }
+            }
+            if overlapCounts.isEmpty {
+                for assetID in oldGroup.assetIDs {
+                    if let ownerID = owningGroupIDByAssetID[assetID] {
+                        overlapCounts[ownerID, default: 0] += 1
+                    }
+                }
+            }
+            if let bestNewGroupID = overlapCounts.max(by: { $0.value < $1.value })?.key,
+               bestNewGroupID != oldGroup.id {
+                rekeyMergedMasterState(from: oldGroup.id, to: bestNewGroupID)
+            }
+        }
 
         isUpdatingMultiSelectionInternally = true
         defer { isUpdatingMultiSelectionInternally = false }
@@ -6854,8 +7639,8 @@ public final class KestrelAppState {
                     try? await Task.sleep(for: .milliseconds(150))
                 }
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
-                let currentGroup = self.group(forID: grp.id) ?? grp
-                guard let keyID = currentGroup.primaryAssetID ?? currentGroup.assetIDs.first,
+                guard let currentGroup = self.group(forID: grp.id),
+                      let keyID = currentGroup.primaryAssetID ?? currentGroup.assetIDs.first,
                       let keyAsset = self.asset(forID: keyID),
                       !keyAsset.sceneTagsIndexed else {
                     continue
@@ -6881,8 +7666,12 @@ public final class KestrelAppState {
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
                 let tags = await speciesService.extractCoarseSceneTags(from: thumb)
                 guard self.sourceGeneration == generation, !Task.isCancelled else { return }
+                guard let liveGroup = self.group(forID: grp.id),
+                      liveGroup.assetIDs.contains(keyAsset.id) else {
+                    continue
+                }
 
-                pendingUpdates.append((currentGroup.assetIDs, tags))
+                pendingUpdates.append((liveGroup.assetIDs, tags))
                 let now = CFAbsoluteTimeGetCurrent()
                 if pendingUpdates.count >= 64 || (now - lastFlushTime) >= 0.35 {
                     let batch = pendingUpdates
@@ -7027,7 +7816,6 @@ public final class KestrelAppState {
                         catalogWrites.append(
                             CatalogBatchWrite(
                                 assetID: asset.id,
-                                pickState: asset.pickState,
                                 opticalEXIFUpdate: .set(exact)
                             )
                         )
@@ -7039,7 +7827,13 @@ public final class KestrelAppState {
                 }
 
                 if let activeCatalog, !catalogWrites.isEmpty, !Task.isCancelled {
-                    try? await activeCatalog.saveStatesBatch(catalogWrites)
+                    do {
+                        try await activeCatalog.saveStatesBatch(catalogWrites)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        Self.logger.error("Failed persisting optical EXIF batch: \(error.localizedDescription)")
+                    }
                 }
             }
 
@@ -7156,7 +7950,6 @@ public final class KestrelAppState {
                 catalogWrites.append(
                     CatalogBatchWrite(
                         assetID: asset.id,
-                        pickState: asset.pickState,
                         sceneTagsUpdate: CatalogBatchWrite.makeSceneTagsUpdate(tags)
                     )
                 )
@@ -7164,7 +7957,13 @@ public final class KestrelAppState {
         }
 
         if let activeCatalog, !catalogWrites.isEmpty, !Task.isCancelled {
-            try? await activeCatalog.saveStatesBatch(catalogWrites)
+            do {
+                try await activeCatalog.saveStatesBatch(catalogWrites)
+            } catch is CancellationError {
+                return
+            } catch {
+                Self.logger.error("Failed persisting scene tags batch: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -7186,7 +7985,6 @@ public final class KestrelAppState {
         let generation = sourceGeneration
         let grouper = services.grouper
         let photoSource = services.photoSource
-        let activeCatalog = catalog
 
         activeGroupScoringTask = Task { [weak self] in
             guard let self else { return }
@@ -7220,19 +8018,23 @@ public final class KestrelAppState {
                 self.isSystemGroupUpdate = false
             }
 
-            if let activeCatalog, !ranked.scores.isEmpty {
-                let lookup = Dictionary(memberAssets.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            if !ranked.scores.isEmpty {
+                let memberAssetIDSet = Set(memberAssets.map(\.id))
                 let writes: [CatalogBatchWrite] = ranked.scores.compactMap { assetID, score in
-                    guard let existing = lookup[assetID] else { return nil }
+                    guard memberAssetIDSet.contains(assetID) else { return nil }
                     return CatalogBatchWrite(
                         assetID: assetID,
-                        pickState: existing.pickState,
                         sharpnessUpdate: .set(score)
                     )
                 }
                 if !writes.isEmpty {
-                    Task.detached(priority: .utility) {
-                        try? await activeCatalog.saveStatesBatch(writes)
+                    do {
+                        let activeCatalog = try await self.resolveCatalog()
+                        try await activeCatalog.saveStatesBatch(writes)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        Self.logger.error("Failed persisting burst sharpness scores for \(targetGroupID): \(error.localizedDescription)")
                     }
                 }
             }
@@ -7245,7 +8047,12 @@ public final class KestrelAppState {
         if let catalog {
             activeCatalog = catalog
         } else {
-            activeCatalog = try? await resolveCatalog()
+            do {
+                activeCatalog = try await resolveCatalog()
+            } catch {
+                Self.logger.error("Failed opening catalog while merging state: \(error.localizedDescription)")
+                activeCatalog = nil
+            }
         }
         guard let activeCatalog else { return loaded }
         do {
@@ -7293,7 +8100,7 @@ public final class KestrelAppState {
             }
         } catch {
             Self.logger.error("Failed to read catalog states: \(error.localizedDescription)")
-            self.errorMessage = "Could not load saved metadata from catalog: \(error.localizedDescription)"
+            self.presentPersistenceError("Could not load saved metadata from catalog: \(error.localizedDescription)")
             return loaded
         }
     }
@@ -7302,6 +8109,8 @@ public final class KestrelAppState {
     public func cancelAllBackgroundTasks() {
         stopMemoryWatchdog()
         sourceGeneration &+= 1
+        speciesWarmupTask?.cancel()
+        speciesWarmupTask = nil
         sourceLoadTask?.cancel()
         sourceLoadTask = nil
         groupRefinementTask?.cancel()
@@ -7317,13 +8126,9 @@ public final class KestrelAppState {
         subjectBoxDetectionTask = nil
         activeSubjectBoxTaskID = nil
         isDetectingSubjectBox = false
-        decodeTask?.cancel()
-        decodeTask = nil
-        decodeTaskAssetID = nil
-        decodeTaskIsFullSensor = false
-        fullSensorUpgradeTask?.cancel()
-        fullSensorUpgradeTask = nil
-        fullSensorUpgradeAssetID = nil
+        cancelDecodeTask()
+        cancelFullSensorUpgradeTask()
+        inFlightPyramidAssetIDs.removeAll()
         hudDismissTask?.cancel()
         hudDismissTask = nil
         mergeBannerDismissTask?.cancel()
@@ -7351,6 +8156,8 @@ public final class KestrelAppState {
     }
 
     private func clearCurrentImages() {
+        speciesWarmupTask?.cancel()
+        speciesWarmupTask = nil
         groupRefinementTask?.cancel()
         groupRefinementTask = nil
         sceneTagIndexingTask?.cancel()
@@ -7371,13 +8178,9 @@ public final class KestrelAppState {
         activeSubjectBoundingBox = nil
         isDetectingSubjectBox = false
         refinedSubjectBoxAssetIDs.removeAll()
-        decodeTask?.cancel()
-        decodeTask = nil
-        decodeTaskAssetID = nil
-        decodeTaskIsFullSensor = false
-        fullSensorUpgradeTask?.cancel()
-        fullSensorUpgradeTask = nil
-        fullSensorUpgradeAssetID = nil
+        cancelDecodeTask()
+        cancelFullSensorUpgradeTask()
+        inFlightPyramidAssetIDs.removeAll()
         // Allow in-flight background Focus Stack / Panorama merges (e.g., 120-slice stacks) to continue
         // across Apple Photos sub-album switches; only `cancelAllBackgroundTasks()` aborts them on teardown.
         let workflow = ContextualWorkflowController.shared(for: self)
@@ -7406,7 +8209,10 @@ public final class KestrelAppState {
         clearMergedArtifactImageCache()
         tilePyramidManifestCache.removeAll()
         tilePyramidManifestLRU.removeAll()
+        deletionSessionEpoch &+= 1
         undoManager.removeAllActions()
+        cachedDiscoveredSpeciesLabels = nil
+        cachedDiscoveredFamilyLabels = nil
         assets = []
         userLockedGroupAssetIDs.removeAll()
         setGroupsAsSystemUpdate([])

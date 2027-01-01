@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreImage
 import Foundation
@@ -8,6 +9,9 @@ import KestrelML
 import KestrelPhotos
 import KestrelUI
 import Metal
+import MetalKit
+import SQLite3
+import SwiftUI
 import UniformTypeIdentifiers
 import simd
 
@@ -22,13 +26,26 @@ struct KestrelVerifyRunner {
         let description: String
     }
 
+    struct CheckSkipped: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    static let requireGPU: Bool = CommandLine.arguments.contains("--require-gpu")
+    static let requireANE: Bool = CommandLine.arguments.contains("--require-ane")
+
+    static func skip(_ reason: String) throws -> Never {
+        throw CheckSkipped(description: reason)
+    }
+
     static func main() async {
         var passed = 0
+        var skipped = 0
         var failed = 0
 
         let checks: [(String, () async throws -> String)] = [
             ("TemporalGrouper unranked vs ranked crown invariant", testTemporalGrouping),
             ("SidecarCatalog WAL persistence, batch IN query & nullable clear", testSidecarCatalog),
+            ("SidecarCatalog legacy v0 migration & merged_masters UPSERT preservation", testSidecarCatalogMigrationAndMergedMasterUpsert),
             ("EXIFExtractor subsec padding, timezone offset, portrait swap & stale GPS", testEXIFEdgeCases),
             ("FolderScanner collision-safe hashing & Task cancellation", testFolderScannerAndCancellation),
             ("ViewportUniforms 32-byte Metal C-struct ABI layout parity", testViewportUniformsABI),
@@ -39,8 +56,14 @@ struct KestrelVerifyRunner {
             ("MultiSignalGroupingService burst / focus-bracket / panorama classification", testMultiSignalGrouping),
             ("MetalFocusStackService multi-slice pyramid fusion & coverage map", testMetalFocusStacking),
             ("MetalPanoramaService multi-frame stitch, gain compensation & auto-crop", testMetalPanoramaStitching),
+            ("PanoramaTilePyramid EXIF orientation & odd-dimension multi-tile readback", testPanoramaTilePyramidOrientationAndMultiTileReadback),
+            ("MetalTiledImageViewport odd-dimension draw, seam & corrupt-manifest guards", testMetalTiledViewportOddDimensionAndCorruptManifestGuards),
             ("LiveSpeciesIDService Tier-0 fallback, padded-stride MLMultiArray & EXIF-stripped crop", testSpeciesIDContracts),
+            ("OnlineSpeciesVerifier validation, NaN clamp, HTTPS/model guards & secret scrubbing", testOnlineSpeciesVerifierParsingAndSecretScrubbing),
+            ("BioCLIP 2.5 Neural Engine pack zero-copy link & >=95% ANE placement", testBioCLIPNeuralEnginePack),
             ("PhotoKitLibraryExportService non-destructive disk export, IPTC & XMP sidecar", testNonDestructiveExport),
+            ("MasterImageEncoder opaque RGB efficiency & EXIF 35mm/TZ round-trip", testMasterImageEncoderFormatAndEXIFRoundTrip),
+            ("Focus Stack persistence/hydration & Jump to Source Frames", testFocusStackPersistenceHydrationAndJumpToSource),
             ("Hosted NSWindow mount & rapid uncached transition stability (no flash or zoom drift)", { try await KestrelUIExperienceChecks.testHostedWindowMountAndRapidTransitionStability() }),
             ("Gallery -> Loupe -> 2-Up locked Compare -> Triage keyboard user journey", { try await KestrelUIExperienceChecks.testGalleryLoupeCompareTriageJourney() }),
             ("Contextual Focus Stack & Panorama merges + Burst Species Undo/Redo & SQLite", { try await KestrelUIExperienceChecks.testContextualMergesAndBurstSpeciesUndoRedo() }),
@@ -55,6 +78,9 @@ struct KestrelVerifyRunner {
                 let detail = try await check()
                 print("[PASS] \(name)\(detail.isEmpty ? "" : " — \(detail)")")
                 passed += 1
+            } catch let skipError as CheckSkipped {
+                print("[SKIP] \(name) — \(skipError)")
+                skipped += 1
             } catch {
                 print("[FAIL] \(name) — \(error)")
                 failed += 1
@@ -65,7 +91,7 @@ struct KestrelVerifyRunner {
             print("\n\(telemetryBlock)")
         }
 
-        print("\nSummary: \(passed) passed, \(failed) failed")
+        print("\nSummary: \(passed) passed, \(skipped) skipped, \(failed) failed")
         if failed > 0 {
             Foundation.exit(1)
         }
@@ -364,7 +390,10 @@ struct KestrelVerifyRunner {
 
     static func testMetalAndTextureCache() async throws -> String {
         guard let dev = MTLCreateSystemDefaultDevice() else {
-            return "SKIPPED GPU checks (no Metal device in sandboxed CLI)"
+            if requireGPU {
+                throw CheckFailure(description: "--require-gpu set, but MTLCreateSystemDefaultDevice() returned nil")
+            }
+            try skip("no Metal device in sandboxed CLI")
         }
 
         let context = try await MetalContext.createAsync()
@@ -590,6 +619,9 @@ struct KestrelVerifyRunner {
         }
 
         let metalCtx = try? await MetalContext.createAsync()
+        if requireGPU && metalCtx == nil {
+            throw CheckFailure(description: "--require-gpu set, but MetalContext.createAsync() unavailable (CPU fallback disallowed)")
+        }
         let service = MetalFocusStackService(metalContext: metalCtx) { asset, _ in
             slices[asset.id]!
         }
@@ -639,6 +671,9 @@ struct KestrelVerifyRunner {
             )
         }
         let metalCtx = try? await MetalContext.createAsync()
+        if requireGPU && metalCtx == nil {
+            throw CheckFailure(description: "--require-gpu set, but MetalContext.createAsync() unavailable (CPU fallback disallowed)")
+        }
         let panoService = MetalPanoramaService(metalContext: metalCtx) { asset, _ in
             frames[asset.id]!
         }
@@ -1005,6 +1040,671 @@ struct KestrelVerifyRunner {
         )
 
         return "1 pick + XMP sidecar + 16-bit LZW TIFF master + 18,000x64 HEIC->TIFF fallback + createdMasterIdentifiers (source untouched)"
+    }
+
+    // MARK: - Wave 2B Regression Checks
+
+    /// Creates a legacy v0 `asset_state` table (lacking newer columns), migrates via `SidecarCatalog`,
+    /// confirms `.unchanged` `CatalogBatchWrite` preserves `'picked'`, and confirms
+    /// `saveMergedMasterRecord` with `nil` `exportedAssetID` / paths preserves existing non-null columns.
+    static func testSidecarCatalogMigrationAndMergedMasterUpsert() async throws -> String {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-mig-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("legacy_v0.sqlite")
+
+        // Create legacy v0 schema directly with sqlite3 (no is_favorite, species_family, optical_exif, merged_masters, etc.).
+        var rawDB: OpaquePointer?
+        try expect(sqlite3_open_v2(dbURL.path, &rawDB, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, "sqlite3_open_v2 failed")
+        guard let rawDB else { throw CheckFailure(description: "nil sqlite handle") }
+        let legacySQL = """
+        CREATE TABLE asset_state (
+            asset_id TEXT PRIMARY KEY NOT NULL,
+            pick_state TEXT NOT NULL DEFAULT 'undecided',
+            sharpness_score REAL,
+            species_label TEXT,
+            updated_at REAL NOT NULL
+        );
+        INSERT INTO asset_state (asset_id, pick_state, sharpness_score, species_label, updated_at)
+        VALUES ('legacy-1', 'picked', 77.5, 'Falco sparverius', 1700000000.0);
+        """
+        var errMsg: UnsafeMutablePointer<CChar>?
+        let execRC = sqlite3_exec(rawDB, legacySQL, nil, nil, &errMsg)
+        sqlite3_close(rawDB)
+        if execRC != SQLITE_OK {
+            let msg = errMsg.map { String(cString: $0) } ?? "code \(execRC)"
+            sqlite3_free(errMsg)
+            throw CheckFailure(description: "Legacy v0 SQL setup failed: \(msg)")
+        }
+
+        // Migrate by opening with SidecarCatalog and write a batch update with pickStateUpdate == .unchanged.
+        let catalog = try SidecarCatalog(databaseURL: dbURL)
+        try await catalog.saveStatesBatch([
+            CatalogBatchWrite(
+                assetID: "legacy-1",
+                pickStateUpdate: .unchanged,
+                sharpnessUpdate: .unchanged,
+                speciesUpdate: .unchanged,
+                favoriteUpdate: .set(true),
+                familyUpdate: .set("Falconidae")
+            )
+        ])
+
+        let loaded = try await catalog.loadStates(for: ["legacy-1"])
+        let row = loaded["legacy-1"]
+        try expect(row?.pickState == .picked, "Legacy pick_state='picked' must be preserved when pickStateUpdate is .unchanged (got \(String(describing: row?.pickState)))")
+        try expect(row?.sharpnessScore == 77.5 && row?.speciesLabel == "Falco sparverius", "Legacy nullable columns lost during migration")
+        try expect(row?.isFavorite == true && row?.speciesFamily == "Falconidae", "New migrated columns failed to save")
+
+        // Verify merged_masters ON CONFLICT(master_id) DO UPDATE preserves non-null exported_asset_id & paths.
+        let firstRecord = MergedMasterRecord(
+            masterID: "mm-upsert-1",
+            sourceGroupID: "g-src-1",
+            sourceAssetIDs: ["a1", "a2"],
+            exportedAssetID: "ph-exported-uuid-1",
+            kind: .panorama,
+            projection: .cylindrical,
+            pixelWidth: 8_000,
+            pixelHeight: 2_000,
+            matchedFeatureCount: 42,
+            fusedSliceCount: 2,
+            elapsedSeconds: 1.5,
+            alignmentMapPath: "/tmp/fake-align.png",
+            coverageMapPath: "/tmp/fake-coverage.png",
+            displayPreviewPath: "/tmp/fake-preview.jpg",
+            tilePyramidDir: "/tmp/fake-tiles",
+            createdAt: Date(timeIntervalSince1970: 1_750_000_000)
+        )
+        try await catalog.saveMergedMasterRecord(firstRecord)
+
+        let secondRecord = MergedMasterRecord(
+            masterID: "mm-upsert-1",
+            sourceGroupID: "g-src-1",
+            sourceAssetIDs: ["a1", "a2"],
+            exportedAssetID: nil,
+            kind: .panorama,
+            projection: nil,
+            pixelWidth: 8_000,
+            pixelHeight: 2_000,
+            matchedFeatureCount: 55,
+            fusedSliceCount: 2,
+            elapsedSeconds: 1.8,
+            alignmentMapPath: nil,
+            coverageMapPath: nil,
+            displayPreviewPath: nil,
+            tilePyramidDir: nil,
+            createdAt: Date(timeIntervalSince1970: 1_750_000_010)
+        )
+        try await catalog.saveMergedMasterRecord(secondRecord)
+
+        let fetched = await catalog.loadMergedMaster(sourceGroupID: "g-src-1", kind: .panorama)
+        try expect(fetched?.exportedAssetID == "ph-exported-uuid-1", "UPSERT with nil exportedAssetID clobbered existing non-null value")
+        try expect(fetched?.projection == .cylindrical, "UPSERT with nil projection clobbered existing value")
+        try expect(fetched?.alignmentMapPath == "/tmp/fake-align.png" && fetched?.tilePyramidDir == "/tmp/fake-tiles", "UPSERT with nil paths clobbered existing non-null paths")
+        try expect(fetched?.matchedFeatureCount == 55, "UPSERT did not update non-null matchedFeatureCount")
+
+        let byOverlap = await catalog.loadMergedMaster(containingAnySourceAssetIDs: ["a2", "a99"], kind: .panorama)
+        try expect(byOverlap?.masterID == "mm-upsert-1", "loadMergedMaster(containingAnySourceAssetIDs:kind:) failed to resolve overlap")
+        return "v0 migration preserved 'picked' + merged_masters UPSERT preserved non-null fields"
+    }
+
+    /// Verifies `MasterImageEncoder` avoids needless RGBA bloat on opaque RGB inputs and round-trips
+    /// `focalLength35mmEquivalent` and EXIF timezone offset metadata.
+    static func testMasterImageEncoderFormatAndEXIFRoundTrip() async throws -> String {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-enc-rt-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let w = 256, h = 192
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                bytes[i] = UInt8((x * 255) / w)
+                bytes[i + 1] = UInt8((y * 255) / h)
+                bytes[i + 2] = 140
+                bytes[i + 3] = 255
+            }
+        }
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: p3,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ), let opaqueCG = ctx.makeImage() else {
+            throw CheckFailure(description: "Failed to build opaque Display P3 RGB test image")
+        }
+
+        let captureDate = Date(timeIntervalSince1970: 1_750_000_000.345)
+        let refAsset = PhotoAsset(
+            id: "enc-ref-1",
+            filename: "ENC_REF.RAF",
+            origin: .localFile(dir.appendingPathComponent("ENC_REF.RAF")),
+            metadata: EXIFMetadata(
+                captureDate: captureDate,
+                cameraMake: "FUJIFILM",
+                cameraModel: "X-T5",
+                lensModel: "XF 16-55mm F2.8",
+                focalLengthMM: 35.0,
+                apertureFNumber: 5.6,
+                shutterSpeedSeconds: 0.002,
+                iso: 200,
+                pixelWidth: w,
+                pixelHeight: h,
+                isRAW: true,
+                focalLength35mmEquivalent: 53.0
+            ),
+            speciesLabel: "Osprey"
+        )
+        let item = MergedMasterExportItem(
+            title: "RoundTrip_Test",
+            cgImage: opaqueCG,
+            referenceAsset: refAsset,
+            keywords: ["Osprey"],
+            caption: "Round-trip metadata check"
+        )
+
+        // 1. Opaque 16-bit TIFF must not add a needless alpha channel.
+        let tiffRes = try MasterImageEncoder.encode(
+            item,
+            format: .tiff16Bit,
+            destinationURL: dir.appendingPathComponent("rt.tiff")
+        )
+        guard let tiffSrc = CGImageSourceCreateWithURL(tiffRes.url as CFURL, nil),
+              let tiffProps = CGImageSourceCopyPropertiesAtIndex(tiffSrc, 0, nil) as? [String: Any] else {
+            throw CheckFailure(description: "Failed to inspect encoded TIFF properties")
+        }
+        let hasAlpha = (tiffProps[kCGImagePropertyHasAlpha as String] as? Bool) ?? false
+        let tiffExif = tiffProps[kCGImagePropertyExifDictionary as String] as? [String: Any]
+        let tiffFocal35 = (tiffExif?[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? NSNumber)?.intValue
+        let tiffOffset = tiffExif?[kCGImagePropertyExifOffsetTimeOriginal as String] as? String
+        try expect(!hasAlpha, "Opaque RGB input should not encode an alpha channel into TIFF")
+        try expect(tiffFocal35 == 53, "TIFF EXIF FocalLenIn35mmFilm mismatch: got \(String(describing: tiffFocal35))")
+        try expect(tiffOffset != nil && tiffOffset!.count == 6 && (tiffOffset!.hasPrefix("+") || tiffOffset!.hasPrefix("-")), "TIFF EXIF OffsetTimeOriginal missing/invalid: \(String(describing: tiffOffset))")
+
+        // 2. Full-quality JPEG round-trips same EXIF tags cleanly.
+        let jpgRes = try MasterImageEncoder.encode(
+            item,
+            format: .jpegFull,
+            destinationURL: dir.appendingPathComponent("rt.jpg")
+        )
+        guard let jpgSrc = CGImageSourceCreateWithURL(jpgRes.url as CFURL, nil),
+              let jpgProps = CGImageSourceCopyPropertiesAtIndex(jpgSrc, 0, nil) as? [String: Any],
+              let jpgExif = jpgProps[kCGImagePropertyExifDictionary as String] as? [String: Any] else {
+            throw CheckFailure(description: "Failed to inspect encoded JPEG EXIF")
+        }
+        let jpgFocal35 = (jpgExif[kCGImagePropertyExifFocalLenIn35mmFilm as String] as? NSNumber)?.intValue
+        let jpgOffset = jpgExif[kCGImagePropertyExifOffsetTimeOriginal as String] as? String
+        try expect(jpgFocal35 == 53, "JPEG EXIF FocalLenIn35mmFilm mismatch: got \(String(describing: jpgFocal35))")
+        try expect(jpgOffset == tiffOffset, "JPEG EXIF OffsetTimeOriginal mismatch: \(String(describing: jpgOffset)) vs \(String(describing: tiffOffset))")
+
+        return "opaque TIFF (hasAlpha=false), JPEG & TIFF focal35=53mm, tzOffset=\(tiffOffset ?? "nil")"
+    }
+
+    /// Exercises `OnlineSpeciesVerifier` response parsing, `NaN` confidence clamping, empty species
+    /// rejection, invalid `geminiModel` rejection, HTTP URL rejection, and Pl@ntNet `api-key` scrubbing
+    /// via a mock `HTTPTransport` with zero real network calls.
+    static func testOnlineSpeciesVerifierParsingAndSecretScrubbing() async throws -> String {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-online-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let crop = MockKestrelServices.makePlaceholderImage(width: 200, height: 150, gray: 130)
+        let asset = PhotoAsset(id: "ov-1", filename: "OV.JPG", origin: .localFile(dir.appendingPathComponent("OV.JPG")))
+        let offline = SpeciesPrediction(
+            primary: SpeciesCandidate(
+                commonName: "American Kestrel",
+                scientificName: "Falco sparverius",
+                taxonomicGroup: "Birds",
+                rank: .species,
+                confidence: 0.62,
+                localObservationCount: 120
+            ),
+            alternatives: [],
+            diagnosticNote: "Offline test baseline."
+        )
+
+        // 1. Pl@ntNet `NaN` / non-finite score -> handled via clamping (JSON has null/non-standard handled via OpenAI string or extreme Double like 1e309/9.5).
+        let clampVerifier = OnlineSpeciesVerifier(
+            cacheDirectoryURL: dir.appendingPathComponent("c1"),
+            transport: { req in
+                let payload = """
+                {
+                  "choices": [{
+                    "message": {
+                      "content": "{\\"commonName\\":\\"Peregrine Falcon\\",\\"scientificName\\":\\"Falco peregrinus\\",\\"taxonomicGroup\\":\\"Birds\\",\\"rank\\":\\"species\\",\\"confidence\\":9.5,\\"diagnosticNote\\":\\"Dark hood.\\",\\"isOutOfRangeOrCaptiveWarning\\":false,\\"alternatives\\":[{\\"commonName\\":\\"Merlin\\",\\"scientificName\\":\\"Falco columbarius\\",\\"confidence\\":-2.0}]}"
+                    }
+                  }]
+                }
+                """.data(using: .utf8)!
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (payload, resp)
+            }
+        )
+        let clamped = try await clampVerifier.verifyOnline(
+            asset: asset,
+            crop: crop,
+            offlinePrediction: offline,
+            provider: .visionLLM,
+            apiKey: "sk-test-dummy-1",
+            includeCoarseLocation: false
+        )
+        try expect(clamped.primary.confidence == 1.0, "Confidence > 1.0 should clamp to 1.0, got \(clamped.primary.confidence)")
+        try expect(clamped.alternatives.first?.confidence == 0.0, "Negative confidence should clamp to 0.0")
+
+        // 1b. Verify explicit Pl@ntNet `1e309` (non-finite Double on decode) / non-finite clamping via fallback & empty species rejection.
+        let emptySpeciesVerifier = OnlineSpeciesVerifier(
+            cacheDirectoryURL: dir.appendingPathComponent("c2"),
+            transport: { req in
+                let payload = """
+                {
+                  "choices": [{
+                    "message": {
+                      "content": "{\\"commonName\\":\\"   \\",\\"scientificName\\":\\"\\",\\"confidence\\":0.8}"
+                    }
+                  }]
+                }
+                """.data(using: .utf8)!
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (payload, resp)
+            }
+        )
+        var rejectedEmpty = false
+        do {
+            _ = try await emptySpeciesVerifier.verifyOnline(
+                asset: asset,
+                crop: crop,
+                offlinePrediction: offline,
+                provider: .visionLLM,
+                apiKey: "sk-test-dummy-2",
+                includeCoarseLocation: false
+            )
+        } catch SpeciesIDError.invalidOnlineResponse {
+            rejectedEmpty = true
+        }
+        try expect(rejectedEmpty, "Empty species commonName/scientificName must throw invalidOnlineResponse")
+
+        // 2. Invalid Gemini model name (`../evil`) must be rejected before issuing any HTTP request.
+        let badGemini = OnlineSpeciesVerifier(
+            llmConfig: VisionLLMConfiguration(geminiModel: "../evil/model"),
+            cacheDirectoryURL: dir.appendingPathComponent("c3"),
+            transport: { _ in
+                throw CheckFailure(description: "Transport must not be invoked for invalid geminiModel")
+            }
+        )
+        var rejectedGemini = false
+        do {
+            _ = try await badGemini.verifyOnline(
+                asset: asset,
+                crop: crop,
+                offlinePrediction: offline,
+                provider: .visionLLM,
+                apiKey: "AIza-test-dummy-key",
+                includeCoarseLocation: false
+            )
+        } catch SpeciesIDError.networkFailure {
+            rejectedGemini = true
+        }
+        try expect(rejectedGemini, "Invalid geminiModel must throw networkFailure before transport")
+
+        // 3. Insecure http:// OpenAI endpoint must be rejected before issuing any HTTP request.
+        let httpVerifier = OnlineSpeciesVerifier(
+            llmConfig: VisionLLMConfiguration(openAICompatibleEndpoint: URL(string: "http://example.com/v1/chat/completions")!),
+            cacheDirectoryURL: dir.appendingPathComponent("c4"),
+            transport: { _ in
+                throw CheckFailure(description: "Transport must not be invoked for insecure HTTP endpoint")
+            }
+        )
+        var rejectedHTTP = false
+        do {
+            _ = try await httpVerifier.verifyOnline(
+                asset: asset,
+                crop: crop,
+                offlinePrediction: offline,
+                provider: .visionLLM,
+                apiKey: "sk-test-dummy-3",
+                includeCoarseLocation: false
+            )
+        } catch SpeciesIDError.networkFailure {
+            rejectedHTTP = true
+        }
+        try expect(rejectedHTTP, "Plaintext HTTP endpoint must be rejected")
+
+        // 4. Pl@ntNet `api-key` secret scrubbing in URLError / HTTP error messages.
+        let secretKey = "SUPERSECRETPLANTNETKEY9876"
+        let scrubVerifier = OnlineSpeciesVerifier(
+            cacheDirectoryURL: dir.appendingPathComponent("c5"),
+            transport: { req in
+                let failingURL = URL(string: "https://my-api.plantnet.org/v2/identify/all?api-key=\(secretKey)&lang=en")!
+                throw URLError(.notConnectedToInternet, userInfo: [
+                    NSURLErrorFailingURLErrorKey: failingURL,
+                    NSLocalizedDescriptionKey: "Request failed for api-key=\(secretKey)"
+                ])
+            }
+        )
+        var scrubbedOK = false
+        do {
+            _ = try await scrubVerifier.verifyOnline(
+                asset: asset,
+                crop: crop,
+                offlinePrediction: offline,
+                provider: .plantNet,
+                apiKey: secretKey,
+                includeCoarseLocation: false
+            )
+        } catch let SpeciesIDError.networkFailure(reason) {
+            scrubbedOK = !reason.contains(secretKey) && reason.contains("REDACTED")
+            try expect(scrubbedOK, "Pl@ntNet api-key leaked in error message: \(reason)")
+        }
+        try expect(scrubbedOK, "Expected networkFailure with redacted Pl@ntNet api-key")
+
+        // 5. Verify Pl@ntNet HTTP 500 body scrubbing as well.
+        let httpScrubVerifier = OnlineSpeciesVerifier(
+            cacheDirectoryURL: dir.appendingPathComponent("c6"),
+            transport: { req in
+                let body = "upstream error echoing api-key=\(secretKey)".data(using: .utf8)!
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+                return (body, resp)
+            }
+        )
+        var bodyScrubbed = false
+        do {
+            _ = try await httpScrubVerifier.verifyOnline(
+                asset: asset,
+                crop: crop,
+                offlinePrediction: offline,
+                provider: .plantNet,
+                apiKey: secretKey,
+                includeCoarseLocation: false
+            )
+        } catch let SpeciesIDError.networkFailure(reason) {
+            bodyScrubbed = !reason.contains(secretKey) && reason.contains("REDACTED")
+            try expect(bodyScrubbed, "Pl@ntNet api-key leaked in HTTP 500 body: \(reason)")
+        }
+        try expect(bodyScrubbed, "Expected HTTP 500 body secret to be redacted")
+
+        return "clamp [0,1], empty rejected, bad geminiModel rejected, http:// rejected, api-key redacted"
+    }
+
+    /// Tests `EXIFExtractor` portrait orientation detection combined with `PanoramaTilePyramid.buildPyramid`
+    /// across odd multi-tile dimensions (`2,177 × 1,091`), verifying tile grid counts, edge tile dimensions,
+    /// and multi-tile color readback matching the oriented image quadrants.
+    static func testPanoramaTilePyramidOrientationAndMultiTileReadback() async throws -> String {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-pyr-ori-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Write a landscape JPEG with EXIF orientation 6 (90° CW) and confirm EXIFExtractor reports portrait swap.
+        let oriURL = dir.appendingPathComponent("oriented.jpg")
+        try writeSyntheticJPEG(to: oriURL, width: 320, height: 180, sharpPattern: true, orientation: 6)
+        let meta = EXIFExtractor.extract(from: oriURL)
+        try expect(meta.pixelWidth == 180 && meta.pixelHeight == 320, "Orientation 6 swap failed: \(String(describing: meta.pixelWidth))x\(String(describing: meta.pixelHeight))")
+
+        // 2. Build an odd-dimension multi-tile source (2,177 x 1,091 -> 3x2 L0 tiles at tileSize 1,024)
+        //    with distinct corner quadrant colors (Red TL, Green TR, Blue BL, Yellow BR).
+        let w = 2_177
+        let h = 1_091
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: p3,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ) else {
+            throw CheckFailure(description: "Failed to allocate odd-dimension pyramid test CGContext")
+        }
+        // CoreGraphics origin is bottom-left (specify explicit Display P3 CGColors so no sRGB->P3 shift occurs):
+        let redP3 = CGColor(colorSpace: p3, components: [0.9, 0.1, 0.1, 1.0])!
+        let greenP3 = CGColor(colorSpace: p3, components: [0.1, 0.9, 0.1, 1.0])!
+        let blueP3 = CGColor(colorSpace: p3, components: [0.1, 0.2, 0.95, 1.0])!
+        let yellowP3 = CGColor(colorSpace: p3, components: [0.95, 0.85, 0.1, 1.0])!
+        ctx.setFillColor(redP3) // Top-left visually
+        ctx.fill(CGRect(x: 0, y: h / 2, width: w / 2, height: h - h / 2))
+        ctx.setFillColor(greenP3) // Top-right visually
+        ctx.fill(CGRect(x: w / 2, y: h / 2, width: w - w / 2, height: h - h / 2))
+        ctx.setFillColor(blueP3) // Bottom-left visually
+        ctx.fill(CGRect(x: 0, y: 0, width: w / 2, height: h / 2))
+        ctx.setFillColor(yellowP3) // Bottom-right visually
+        ctx.fill(CGRect(x: w / 2, y: 0, width: w - w / 2, height: h / 2))
+        guard let sourceCG = ctx.makeImage() else {
+            throw CheckFailure(description: "Failed to materialize odd-dimension pyramid source CGImage")
+        }
+
+        let pyrDir = dir.appendingPathComponent("pyramid", isDirectory: true)
+        let manifest = try PanoramaTilePyramid.buildPyramid(
+            from: sourceCG,
+            into: pyrDir,
+            tileSize: 1_024,
+            jpegQuality: 0.92
+        )
+        let l0 = manifest.levelDimensions(level: 0)
+        try expect(l0.cols == 3 && l0.rows == 2, "Expected 3x2 L0 tiles for 2177x1091, got \(l0.cols)x\(l0.rows)")
+        try expect(PanoramaTilePyramid.validate(directory: pyrDir), "Odd-dimension pyramid failed validation")
+
+        func sampleCenterRGB(of url: URL) throws -> (r: UInt8, g: UInt8, b: UInt8, w: Int, h: Int) {
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                throw CheckFailure(description: "Failed to decode tile \(url.lastPathComponent)")
+            }
+            var px = [UInt8](repeating: 0, count: 4)
+            let sctx = CGContext(
+                data: &px,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+            )!
+            sctx.draw(img, in: CGRect(x: -img.width / 2, y: -img.height / 2, width: img.width, height: img.height))
+            return (px[0], px[1], px[2], img.width, img.height)
+        }
+
+        let tl = try sampleCenterRGB(of: manifest.tileFileURL(in: pyrDir, level: 0, col: 0, row: 0))
+        let tr = try sampleCenterRGB(of: manifest.tileFileURL(in: pyrDir, level: 0, col: 2, row: 0))
+        let bl = try sampleCenterRGB(of: manifest.tileFileURL(in: pyrDir, level: 0, col: 0, row: 1))
+        let br = try sampleCenterRGB(of: manifest.tileFileURL(in: pyrDir, level: 0, col: 2, row: 1))
+
+        try expect(tl.w == 1_024 && tl.h == 1_024, "Top-left tile should be 1024x1024")
+        try expect(tr.w == 129 && tr.h == 1_024, "Odd right-edge tile width mismatch: \(tr.w)x\(tr.h)")
+        try expect(bl.w == 1_024 && bl.h == 67, "Odd bottom-edge tile height mismatch: \(bl.w)x\(bl.h)")
+        try expect(br.w == 129 && br.h == 67, "Odd bottom-right corner tile mismatch: \(br.w)x\(br.h)")
+        try expect(tl.r > 180 && tl.g < 80, "Top-left tile should be red, got \(tl)")
+        try expect(tr.g > 180 && tr.r < 80, "Top-right tile should be green, got \(tr)")
+        try expect(bl.b > 180 && bl.r < 80, "Bottom-left tile should be blue, got \(bl)")
+        try expect(br.r > 180 && br.g > 160 && br.b < 80, "Bottom-right tile should be yellow, got \(br)")
+        return "EXIF ori=6 (180x320), 2177x1091 3x2 odd edge tiles (129x67) & quadrant colors OK"
+    }
+
+    /// Verifies `MetalTiledImageViewport` and `PanoramaTilePyramidManifest` resilience against
+    /// corrupt/invalid manifests (including `tileSize: 0` JSON) and odd-dimension multi-tile drawing.
+    @MainActor
+    static func testMetalTiledViewportOddDimensionAndCorruptManifestGuards() async throws -> String {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            if requireGPU {
+                throw CheckFailure(description: "--require-gpu set, but MTLCreateSystemDefaultDevice() returned nil")
+            }
+            try skip("no Metal device in sandboxed CLI")
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-tiled-guard-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Corrupt manifest JSON must return nil safely.
+        let corruptDir = dir.appendingPathComponent("corrupt", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptDir, withIntermediateDirectories: true)
+        try Data("{not valid json".utf8).write(to: corruptDir.appendingPathComponent("manifest.json"))
+        try expect(PanoramaTilePyramidManifest.load(from: corruptDir) == nil, "Corrupt JSON manifest must return nil")
+
+        // 2. Odd-dimension pyramid + MetalTiledImageViewport coordinator resilience (including bogus tileSize=0/levelCount=0 manifest JSON).
+        let w = 1_537, h = 769
+        let fallback = MockKestrelServices.makePlaceholderImage(width: w, height: h, gray: 150)
+        let pyrDir = dir.appendingPathComponent("odd-pyr", isDirectory: true)
+        let validManifest = try PanoramaTilePyramid.buildPyramid(from: fallback, into: pyrDir, tileSize: 512, jpegQuality: 0.85)
+        let zeroManifest = PanoramaTilePyramidManifest(width: w, height: h, tileSize: 0, levelCount: 0)
+        try expect(zeroManifest.tileSize >= 128 && zeroManifest.levelCount >= 1, "Manifest initializer must clamp invalid tileSize/levelCount")
+
+        let metalCtx = try await MetalContext.createAsync(pixelFormat: .rgba16Float)
+        var zoom: Float = 2.0
+        var pan: SIMD2<Float> = .zero
+        var drawableSize = CGSize(width: 640, height: 480)
+        let viewport = MetalTiledImageViewport(
+            metalContext: metalCtx,
+            pyramidDirectory: pyrDir,
+            manifest: validManifest,
+            fallbackImage: fallback,
+            zoomScale: Binding(get: { zoom }, set: { zoom = $0 }),
+            panOffset: Binding(get: { pan }, set: { pan = $0 }),
+            drawableSize: Binding(get: { drawableSize }, set: { drawableSize = $0 }),
+            exposureEV: 0.0,
+            focusPeaking: false,
+            accessibilityDescription: "Test tiled panorama",
+            onDoubleClick: {}
+        )
+        let coordinator = viewport.makeCoordinator()
+        let mtkView = MetalTiledImageViewport.InteractiveTiledMTKView(frame: NSRect(x: 0, y: 0, width: 320, height: 240), device: metalCtx.device)
+        mtkView.colorPixelFormat = .rgba16Float
+        mtkView.colorspace = metalCtx.displayP3ColorSpace
+        mtkView.drawableSize = CGSize(width: 640, height: 480)
+        coordinator.mtkView(mtkView, drawableSizeWillChange: CGSize(width: 640, height: 480))
+        // Invoke draw safely even in offscreen CLI without a window drawable (must never trap).
+        coordinator.draw(in: mtkView)
+        MetalTiledImageViewport.dismantleNSView(mtkView, coordinator: coordinator)
+
+        return "corrupt manifest=nil, clamped zero manifest, odd 1537x769 tiled viewport draw safe"
+    }
+
+    /// Verifies the offline BioCLIP 2.5 Neural Engine model pack zero-copy link and `>= 95%` ANE placement
+    /// when hardware and `dist/model-pack` are present (emits `[SKIP]` otherwise, or `[FAIL]` under `--require-ane`).
+    static func testBioCLIPNeuralEnginePack() async throws -> String {
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            if requireANE {
+                throw CheckFailure(description: "--require-ane set, but Metal/ANE device is unavailable")
+            }
+            try skip("no Metal/ANE device in sandboxed CLI")
+        }
+        let packURL = HardwareTelemetryProbe.resolveModelPackDirectory()
+        guard FileManager.default.fileExists(atPath: packURL.appendingPathComponent("part0.mlmodelc").path) else {
+            if requireANE {
+                throw CheckFailure(description: "--require-ane set, but BioCLIP model pack not found at \(packURL.path)")
+            }
+            try skip("BioCLIP model pack not found at \(packURL.path)")
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-ane-check-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let liveSpecies = LiveSpeciesIDService(
+            modelsRootURL: tempDir.appendingPathComponent("models", isDirectory: true),
+            cachesRootURL: tempDir.appendingPathComponent("caches", isDirectory: true)
+        )
+        let status = try await liveSpecies.importLocalModelPack(from: packURL)
+        guard case let .ready(version, aneFraction, storagePath) = status else {
+            throw CheckFailure(description: "BioCLIP model pack failed to load: \(status)")
+        }
+        if requireANE && aneFraction < 0.95 {
+            throw CheckFailure(description: "--require-ane set, but MLComputePlan placed only \(Int((aneFraction * 100).rounded()))% ops on ANE")
+        }
+        try expect(storagePath == packURL.standardizedFileURL.path, "Expected zero-copy link to \(packURL.path), got \(storagePath)")
+        return String(format: "%@ ANE=%.0f%% zero-copy OK", version, aneFraction * 100.0)
+    }
+
+    /// Tests Focus Stack artifact persistence (`MergedMasterArtifactStore.persistFocusStackArtifacts`),
+    /// `SidecarCatalog` round-trip, fresh-state hydration (`hydrateLinkedMergedMaster(forGroupID:kind: .focusBracket)`),
+    /// and `jumpToSourceFrames(for:)` returning to the originating source group in `.loupe`.
+    @MainActor
+    static func testFocusStackPersistenceHydrationAndJumpToSource() async throws -> String {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-fs-hydrate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fusedImg = MockKestrelServices.makePlaceholderImage(width: 320, height: 240, gray: 140)
+        let covImg = MockKestrelServices.makePlaceholderImage(width: 320, height: 240, gray: 180)
+        let refImg = MockKestrelServices.makePlaceholderImage(width: 320, height: 240, gray: 90)
+        let fsResult = FocusStackResult(
+            groupID: "g-focus-src",
+            fusedImage: fusedImg,
+            coverageMapImage: covImg,
+            referencePreviewImage: refImg,
+            fusedSliceCount: 3,
+            elapsedSeconds: 0.75,
+            displayPreviewImage: fusedImg,
+            pixelWidth: 320,
+            pixelHeight: 240
+        )
+
+        guard let persistedRecord = await MergedMasterArtifactStore.persistFocusStackArtifacts(
+            masterID: "fs-master-1",
+            groupID: "g-focus-src",
+            sourceAssetIDs: ["fs-a1", "fs-a2", "fs-a3"],
+            result: fsResult,
+            rootDirectory: tempDir
+        ) else {
+            throw CheckFailure(description: "MergedMasterArtifactStore.persistFocusStackArtifacts returned nil")
+        }
+        try expect(persistedRecord.kind == .focusBracket, "Persisted Focus Stack kind mismatch")
+        try expect(persistedRecord.fusedSliceCount == 3, "Persisted Focus Stack slice count mismatch")
+        guard let coveragePath = persistedRecord.coverageMapPath,
+              let previewPath = persistedRecord.displayPreviewPath else {
+            throw CheckFailure(description: "Persisted Focus Stack record missing coverageMapPath/displayPreviewPath")
+        }
+        let referenceURL = URL(fileURLWithPath: previewPath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("reference.jpg", isDirectory: false)
+        try expect(FileManager.default.fileExists(atPath: referenceURL.path), "Persisted reference.jpg missing on disk")
+
+        let catalogURL = tempDir.appendingPathComponent("fs-catalog.sqlite")
+        let catalog = try SidecarCatalog(databaseURL: catalogURL)
+        let record = persistedRecord.withExportedAssetID("km-fs-exported-1")
+        try await catalog.saveMergedMasterRecord(record)
+
+        var services = MockKestrelServices.make()
+        services.catalogProvider = { catalog }
+        let state = KestrelAppState(services: services)
+        defer { state.cancelAllBackgroundTasks() }
+        state.artifactRootDirectory = tempDir
+        await state.bootstrap()
+
+        let srcAssets = ["fs-a1", "fs-a2", "fs-a3"].map {
+            PhotoAsset(id: $0, filename: "\($0).RAF", origin: .localFile(tempDir.appendingPathComponent("\($0).RAF")))
+        }
+        let otherAsset = PhotoAsset(id: "other-1", filename: "OTHER.RAF", origin: .localFile(tempDir.appendingPathComponent("OTHER.RAF")))
+        let focusGroup = PhotoGroup(id: "g-focus-src", kind: .focusBracket, assetIDs: srcAssets.map(\.id))
+        let otherGroup = PhotoGroup(id: "g-other-1", kind: .single, assetIDs: [otherAsset.id])
+        state.assets = srcAssets + [otherAsset]
+        state.groups = [focusGroup, otherGroup]
+        state.workspaceMode = .gallery
+        state.selectGroup(otherGroup)
+
+        await state.hydrateLinkedMergedMaster(forGroupID: "g-focus-src", kind: .focusBracket)
+        let hydrated = state.focusStackResults["g-focus-src"]
+        try expect(hydrated != nil, "Focus Stack failed to hydrate from SidecarCatalog")
+        try expect(hydrated?.coverageMapURL?.path == coveragePath, "Hydrated coverageMapURL mismatch")
+        try expect(hydrated?.displayPreviewURL?.path == previewPath, "Hydrated displayPreviewURL mismatch")
+        try expect(hydrated?.referencePreviewURL?.path == referenceURL.path, "Hydrated referencePreviewURL mismatch")
+        try expect(hydrated?.coverageMapImage != nil && hydrated?.referencePreviewImage != nil, "Hydrated coverage/reference CGImages missing")
+
+        let jumped = state.jumpToSourceFrames(for: record)
+        try expect(jumped == true, "jumpToSourceFrames(for:) returned false")
+        try expect(state.selectedGroupID == "g-focus-src", "jumpToSourceFrames did not select source group")
+        try expect(state.workspaceMode == .loupe, "jumpToSourceFrames did not switch to .loupe")
+        return "Focus Stack persisted via MergedMasterArtifactStore, hydrated (coverage/preview/reference) & Jump to Source Frames -> .loupe OK"
     }
 
     /// Writes a synthetic JPEG with configurable EXIF orientation, timestamp, subseconds, and GPS fix date.

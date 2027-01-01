@@ -355,20 +355,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
     /// Returns:
     ///   Normalized RGB color components in `[0.0, 1.0]`.
     public static func paletteColor(forSliceIndex index: Int, totalSlices: Int) -> SIMD3<Float> {
-        let denom = Float(max(totalSlices, 2) - 1)
-        let t: Float = totalSlices <= 1
-            ? 0.5
-            : (0.06 + 0.88 * (Float(max(0, min(index, totalSlices - 1))) / denom))
-        let x = max(0.0, min(1.0, t))
-        let c0 = SIMD3<Float>(0.11408901, 0.06288341, 0.22483372)
-        let c1 = SIMD3<Float>(6.71641950, 3.18228675, 7.57158159)
-        let c2 = SIMD3<Float>(-66.0940236, -4.9279827, -10.0943937)
-        let c3 = SIMD3<Float>(228.766079, 25.0498669, -91.5410533)
-        let c4 = SIMD3<Float>(-334.835156, -69.3174971, 288.585885)
-        let c5 = SIMD3<Float>(218.763722, 67.5215057, -305.204578)
-        let c6 = SIMD3<Float>(-52.8890348, -21.5452736, 110.517464)
-        let col = c0 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * c6)))))
-        return simd_clamp(col, SIMD3<Float>(repeating: 0), SIMD3<Float>(repeating: 1))
+        SpectralPalette.turboColor(index: index, totalCount: totalSlices)
     }
 
     // MARK: - Outward Order Helper
@@ -494,15 +481,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                     reason: "Unable to create anchor alignment proxy."
                 )
             }
-            return AlignmentProxy(
-                width: rawAnchorProxy.width,
-                height: rawAnchorProxy.height,
-                fullWidth: workW,
-                fullHeight: workH,
-                luma: rawAnchorProxy.luma,
-                rgb8: rawAnchorProxy.rgb8,
-                cgImage: rawAnchorProxy.cgImage
-            )
+            return rawAnchorProxy.withFullDimensions(fullWidth: workW, fullHeight: workH)
         }
         let baseNoiseFloor = FocusStackAligner.estimateNoiseFloor(from: anchorProxy)
         let effectiveNoiseFloor: Float = isNaturalMode ? (baseNoiseFloor * 1.6) : baseNoiseFloor
@@ -1173,26 +1152,28 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         metalContext: MetalContext
     ) async throws -> SendableTexture {
         try Task.checkCancellation()
+        if let customSliceLoader {
+            let cgImage = try await customSliceLoader(asset, maxDimension)
+            return try await uploadCGImageToNonMipTexture(
+                cgImage: cgImage,
+                maxDimension: maxDimension,
+                metalContext: metalContext
+            )
+        }
+
         switch asset.origin {
         case let .localFile(url):
             do {
                 return try await rawDecoder.decodeGPU(
                     from: url,
                     maxDimension: maxDimension,
-                    metalContext: metalContext
+                    metalContext: metalContext,
+                    isInteractive: true,
+                    allowMipmaps: false
                 )
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                // Fall back to customSliceLoader (if supplied) or CGImage decode + upload if GPU RAW failed.
-                if let customSliceLoader {
-                    let cgImage = try await customSliceLoader(asset, maxDimension)
-                    return try await uploadCGImageToNonMipTexture(
-                        cgImage: cgImage,
-                        maxDimension: maxDimension,
-                        metalContext: metalContext
-                    )
-                }
                 let cg = try await Self.decodeLocalURLToCGImage(
                     url: url,
                     assetID: asset.id,
@@ -1208,15 +1189,7 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                 )
             }
         case .photoLibrary:
-            guard let customSliceLoader else {
-                throw FocusStackError.photoLibraryLoaderRequired(assetID: asset.id)
-            }
-            let cgImage = try await customSliceLoader(asset, maxDimension)
-            return try await uploadCGImageToNonMipTexture(
-                cgImage: cgImage,
-                maxDimension: maxDimension,
-                metalContext: metalContext
-            )
+            throw FocusStackError.photoLibraryLoaderRequired(assetID: asset.id)
         }
     }
 
@@ -1370,17 +1343,50 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
         maxDimension: Int?,
         metalContext: MetalContext
     ) async throws -> SendableTexture {
-        let (prepared, width, height): (CIImage, Int, Int) = autoreleasepool {
+        let maxMetalDim = TextureUploadHelper.maxMetalTextureDimension
+        let (prepared, width, height): (CIImage, Int, Int) = try autoreleasepool {
             var ciImage = CIImage(cgImage: cgImage)
-            if let maxDim = maxDimension, maxDim > 0 {
-                let maxSide = max(ciImage.extent.width, ciImage.extent.height)
-                if maxSide > CGFloat(maxDim) {
-                    let scale = CGFloat(maxDim) / maxSide
-                    ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                }
+            let initialExtent = ciImage.extent
+            guard !initialExtent.isEmpty,
+                  !initialExtent.isNull,
+                  !initialExtent.isInfinite,
+                  initialExtent.width.isFinite,
+                  initialExtent.height.isFinite,
+                  initialExtent.width > 0,
+                  initialExtent.height > 0 else {
+                throw FocusStackError.metalPipelineError("Invalid slice image extent for Metal upload.")
             }
-            let w = max(1, Int(ciImage.extent.width.rounded()))
-            let h = max(1, Int(ciImage.extent.height.rounded()))
+
+            if initialExtent.origin != .zero {
+                ciImage = ciImage.transformed(
+                    by: CGAffineTransform(translationX: -initialExtent.origin.x, y: -initialExtent.origin.y)
+                )
+            }
+
+            let effectiveMaxDim: Int
+            if let maxDim = maxDimension, maxDim > 0 {
+                effectiveMaxDim = min(maxDim, maxMetalDim)
+            } else {
+                effectiveMaxDim = maxMetalDim
+            }
+
+            let maxSide = max(ciImage.extent.width, ciImage.extent.height)
+            if maxSide > CGFloat(effectiveMaxDim) {
+                let scale = CGFloat(effectiveMaxDim) / maxSide
+                ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            }
+
+            let finalExtent = ciImage.extent
+            guard !finalExtent.isEmpty,
+                  !finalExtent.isInfinite,
+                  finalExtent.width.isFinite,
+                  finalExtent.height.isFinite,
+                  finalExtent.width > 0,
+                  finalExtent.height > 0 else {
+                throw FocusStackError.metalPipelineError("Scaled slice extent is invalid for Metal upload.")
+            }
+            let w = max(1, min(maxMetalDim, Int(finalExtent.width.rounded())))
+            let h = max(1, min(maxMetalDim, Int(finalExtent.height.rounded())))
             return (ciImage, w, h)
         }
 
@@ -1494,69 +1500,23 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                   let proxy = AlignmentProxy.make(from: proxyCG, maxDimension: maxDimension) else {
                 throw FocusStackError.outputEncodingFailed("Failed creating GPU alignment proxy.")
             }
-            return AlignmentProxy(
-                width: proxy.width,
-                height: proxy.height,
-                fullWidth: fullW,
-                fullHeight: fullH,
-                luma: proxy.luma,
-                rgb8: proxy.rgb8,
-                cgImage: proxy.cgImage
-            )
+            return proxy.withFullDimensions(fullWidth: fullW, fullHeight: fullH)
         }
     }
 
     /// Rasterizes a fused focus-stack master into a CoreAnimation-safe (`<= maxDimension` px)
     /// 8-bit Display P3 premultiplied RGBA `CGImage` for responsive Loupe display, preserving
     /// exact aspect ratio.
-    ///
-    /// Follows Apple Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`)
-    /// so interactive inspection stays smooth and memory-bounded across queued merges while
-    /// `fusedImage` retains every native 16-bit sensor pixel for master export.
-    ///
-    /// Args:
-    ///   source: Full-resolution fused `CGImage` master.
-    ///   maxDimension: Maximum allowed width or height in pixels (default `maxDisplayPreviewDimension`, `3_072`).
-    ///   colorSpace: Target `CGColorSpace` (Display P3).
-    ///
-    /// Returns:
-    ///   An 8-bit Display P3 premultiplied RGBA `CGImage` capped at `maxDimension`, or `nil` if
-    ///   `source` is already `<= maxDimension` and `<= 8` bits per component (or context creation fails).
     private static func makeDisplayPreviewImage(
         from source: CGImage,
         maxDimension: Int = maxDisplayPreviewDimension,
         colorSpace: CGColorSpace
     ) -> CGImage? {
-        let srcW = source.width
-        let srcH = source.height
-        let maxSide = max(srcW, srcH)
-        guard maxDimension > 0, srcW > 0, srcH > 0 else {
-            return nil
-        }
-        guard maxSide > maxDimension || source.bitsPerComponent > 8 else {
-            return nil
-        }
-
-        let (dstW, dstH) = cappedDimensions(width: srcW, height: srcH, maxDimension: maxDimension)
-        return autoreleasepool {
-            let bitmapInfo = CGBitmapInfo(
-                rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-            )
-            guard let ctx = CGContext(
-                data: nil,
-                width: dstW,
-                height: dstH,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo.rawValue
-            ) else {
-                return nil
-            }
-            ctx.interpolationQuality = .high
-            ctx.draw(source, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
-            return ctx.makeImage()
-        }
+        DisplayPreviewHelper.makeDisplayPreviewImage(
+            from: source,
+            maxDimension: maxDimension,
+            colorSpace: colorSpace
+        )
     }
 
     private static func cappedDimensions(width: Int, height: Int, maxDimension: Int) -> (width: Int, height: Int) {

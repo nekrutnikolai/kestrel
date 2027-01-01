@@ -327,6 +327,48 @@ enum HardwareTelemetryProbe {
         }
     }
 
+    // MARK: - Repo & Fixture Path Resolution
+
+    /// Resolves the Kestrel repository root from `#filePath`, avoiding hardcoded machine paths.
+    static func resolveRepoRoot() -> URL {
+        let sourceURL = URL(fileURLWithPath: #filePath, isDirectory: false)
+        // <repoRoot>/Sources/KestrelVerify/HardwareTelemetryProbe.swift
+        let derived = sourceURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        if FileManager.default.fileExists(atPath: derived.appendingPathComponent("Package.swift").path) {
+            return derived
+        }
+        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    }
+
+    /// Resolves the BioCLIP 2.5 model pack directory from `KESTREL_MODEL_PACK_DIR`, the repo root, or cwd.
+    static func resolveModelPackDirectory() -> URL {
+        let env = ProcessInfo.processInfo.environment
+        if let override = env["KESTREL_MODEL_PACK_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        let repoPack = resolveRepoRoot().appendingPathComponent("dist/model-pack", isDirectory: true)
+        if FileManager.default.fileExists(atPath: repoPack.appendingPathComponent("part0.mlmodelc").path) {
+            return repoPack
+        }
+        return URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            .appendingPathComponent("dist/model-pack", isDirectory: true)
+    }
+
+    /// Resolves an optional real wildlife sample image via `KESTREL_SAMPLE_WILDLIFE_IMAGE` (never hardcoded).
+    static func resolveOptionalSampleWildlifeImageURL() -> URL? {
+        let env = ProcessInfo.processInfo.environment
+        guard let raw = env["KESTREL_SAMPLE_WILDLIFE_IMAGE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let url = URL(fileURLWithPath: raw, isDirectory: false)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     // MARK: - Live BioCLIP 2.5 Neural Engine (ANE) Telemetry Probe
 
     /// Probes 4-part BioCLIP 2.5 Core ML `MLComputePlan` ANE operator placement, full wildlife photo ANE inference
@@ -334,13 +376,13 @@ enum HardwareTelemetryProbe {
     /// and `LiveSpeciesIDService.extractCoarseSceneTags` latency (`ms`).
     ///
     /// Args:
-    ///   modelPackDirectoryPath: Local filesystem path to the compiled 4-part BioCLIP 2.5 model pack.
+    ///   modelPackDirectoryPath: Optional override path to the compiled 4-part BioCLIP 2.5 model pack.
     ///
     /// Returns:
     ///   `ANETelemetryReport` with live ANE telemetry when hardware and `dist/model-pack` are accessible,
     ///   or a graceful `"sandbox (no Metal device)"` report inside sandboxed CLI runs.
     static func probeNeuralEngine(
-        modelPackDirectoryPath: String = "/Users/nekrutnikolai/git/kestrel/dist/model-pack"
+        modelPackDirectoryPath: String? = nil
     ) async -> ANETelemetryReport {
         guard MTLCreateSystemDefaultDevice() != nil else {
             return ANETelemetryReport(
@@ -355,11 +397,12 @@ enum HardwareTelemetryProbe {
             )
         }
 
-        let packURL = URL(fileURLWithPath: modelPackDirectoryPath, isDirectory: true)
+        let packURL = modelPackDirectoryPath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? resolveModelPackDirectory()
         guard FileManager.default.fileExists(atPath: packURL.appendingPathComponent("part0.mlmodelc").path) else {
             return ANETelemetryReport(
                 isAvailable: false,
-                statusLabel: "model-pack not present at \(modelPackDirectoryPath)",
+                statusLabel: "model-pack not present at \(packURL.path)",
                 aneOperatorPercent: 0.0,
                 bioCLIPWallMS: 0.0,
                 bioCLIPThroughputPhotosPerSec: 0.0,
@@ -394,9 +437,9 @@ enum HardwareTelemetryProbe {
                 )
             }
 
-            let sampleURL = URL(fileURLWithPath: "/Users/nekrutnikolai/git/wildlife-id/data/val/413016217.jpg")
             let sampleImage: CGImage
-            if let src = CGImageSourceCreateWithURL(sampleURL as CFURL, nil),
+            if let sampleURL = resolveOptionalSampleWildlifeImageURL(),
+               let src = CGImageSourceCreateWithURL(sampleURL as CFURL, nil),
                let realCG = CGImageSourceCreateImageAtIndex(src, 0, nil) {
                 sampleImage = realCG
             } else {

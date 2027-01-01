@@ -21,12 +21,16 @@ internal enum PanoramaAlignmentMapRenderer {
     /// Renders the diagnostic alignment & feature-match overlay image and counts total inlier matches.
     ///
     /// Args:
-    ///   stitchedImage: Final stitched (and optionally boundary-warped / auto-cropped) panorama `CGImage`.
+    ///   stitchedImage: Final stitched (or downscaled display-preview) panorama `CGImage`.
     ///   layout: Resolved panorama canvas layout (in pre-warp, pre-crop canvas coordinates).
     ///   seamMap: Global Graph-Cut seam ownership map.
     ///   registration: Global registration result containing matched RANSAC inlier correspondences.
     ///   boundaryWarpField: Optional `PanoramaBoundaryWarpField` applied before auto-crop.
     ///   cropOrigin: Top-left `(cropX, cropY)` offset applied during optional auto-crop (`.zero` when uncropped).
+    ///   fullWidth: Optional native full-resolution stitched width when `stitchedImage` is a downscaled
+    ///     display preview (defaults to `stitchedImage.width`).
+    ///   fullHeight: Optional native full-resolution stitched height when `stitchedImage` is a downscaled
+    ///     display preview (defaults to `stitchedImage.height`).
     ///
     /// Returns:
     ///   Tuple `(image, matchedFeatureCount)` where `image` is a Display P3 diagnostic `CGImage`
@@ -37,14 +41,17 @@ internal enum PanoramaAlignmentMapRenderer {
         seamMap: PanoramaSeamMap,
         registration: GlobalRegistrationResult,
         boundaryWarpField: PanoramaBoundaryWarpField?,
-        cropOrigin: CGPoint
+        cropOrigin: CGPoint,
+        fullWidth: Int? = nil,
+        fullHeight: Int? = nil
     ) -> (image: CGImage?, matchedFeatureCount: Int) {
         let allMatches: [PanoramaFeatureMatch] = registration.pairwiseEdges.flatMap(\.inlierMatches)
         let matchedCount = allMatches.count
 
         let rendered: CGImage? = autoreleasepool {
-            let finalW = stitchedImage.width
-            let finalH = stitchedImage.height
+            guard stitchedImage.width > 0, stitchedImage.height > 0 else { return nil }
+            let finalW = (fullWidth ?? 0) > 0 ? fullWidth! : stitchedImage.width
+            let finalH = (fullHeight ?? 0) > 0 ? fullHeight! : stitchedImage.height
             guard finalW > 0, finalH > 0 else { return nil }
 
             let longest = max(finalW, finalH)
@@ -62,7 +69,7 @@ internal enum PanoramaAlignmentMapRenderer {
 
             let frameCount = max(1, layout.frames.count)
             let palette: [SIMD3<Float>] = (0..<frameCount).map { idx in
-                turboPaletteColor(index: idx, totalCount: frameCount)
+                SpectralPalette.turboColor(index: idx, totalCount: frameCount)
             }
 
             let mapToFinalX = Double(finalW) / Double(mapW)
@@ -373,22 +380,6 @@ internal enum PanoramaAlignmentMapRenderer {
     }
 
     // MARK: - Helpers
-
-    /// Evaluates the Turbo spectral palette polynomial matching Kestrel's Focus Stack Coverage Map.
-    private static func turboPaletteColor(index: Int, totalCount: Int) -> SIMD3<Float> {
-        let denom = Float(max(totalCount, 2) - 1)
-        let t: Float = (totalCount <= 1) ? 0.5 : (0.06 + 0.88 * (Float(index) / denom))
-        let x = max(0.0, min(1.0, t))
-        let c0 = SIMD3<Float>(0.11408901, 0.06288341, 0.22483372)
-        let c1 = SIMD3<Float>(6.71641950, 3.18228675, 7.57158159)
-        let c2 = SIMD3<Float>(-66.0940236, -4.9279827, -10.0943937)
-        let c3 = SIMD3<Float>(228.766079, 25.0498669, -91.5410533)
-        let c4 = SIMD3<Float>(-334.835156, -69.3174971, 288.585885)
-        let c5 = SIMD3<Float>(218.763722, 67.5215057, -305.204578)
-        let c6 = SIMD3<Float>(-52.8890348, -21.5452736, 110.517464)
-        let col = c0 + x * (c1 + x * (c2 + x * (c3 + x * (c4 + x * (c5 + x * c6)))))
-        return simd_clamp(col, SIMD3<Float>.zero, SIMD3<Float>(1, 1, 1))
-    }
 
     private static func buildFrameOutlinePath(
         frame: PanoramaFrameGeometry,

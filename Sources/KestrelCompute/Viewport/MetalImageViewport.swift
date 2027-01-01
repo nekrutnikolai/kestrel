@@ -94,184 +94,19 @@ public struct MetalImageViewport: NSViewRepresentable {
 
     /// Custom `MTKView` subclass handling trackpad pinch magnification, scroll-wheel pan/zoom,
     /// drag panning, double-click 1:1 toggle, and macOS accessibility metadata.
-    public final class InteractiveMTKView: MTKView {
-        weak var coordinator: Coordinator?
-        private var lastDragPoint: NSPoint?
-
-        public override var acceptsFirstResponder: Bool { false }
-
-        public override func setFrameSize(_ newSize: NSSize) {
-            super.setFrameSize(newSize)
-            syncPositiveDrawableSize()
-        }
-
-        public override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            syncPositiveDrawableSize()
-        }
-
-        public override func viewDidChangeBackingProperties() {
-            super.viewDidChangeBackingProperties()
-            syncPositiveDrawableSize()
-        }
-
-        private func syncPositiveDrawableSize() {
-            guard bounds.width >= 1.0, bounds.height >= 1.0 else { return }
-            let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-            let pixelW = round(bounds.width * scale)
-            let pixelH = round(bounds.height * scale)
-            guard pixelW >= 1.0, pixelH >= 1.0 else { return }
-            let target = CGSize(width: pixelW, height: pixelH)
-            if abs(drawableSize.width - target.width) > 0.5 || abs(drawableSize.height - target.height) > 0.5 {
-                drawableSize = target
-            }
-        }
-
-        /// Resigns active text-field focus (`NSText` / `NSTextView`, such as `NSSearchField`'s field
-        /// editor after `⌘F` search) so trackpad and pointer gestures on the Loupe canvas immediately
-        /// return keyboard focus to photo browsing per Apple's Human Interface Guidelines
-        /// (https://developer.apple.com/design/human-interface-guidelines).
-        private func resignTextFieldFocusIfNeeded() {
-            if let responder = window?.firstResponder,
-               responder is NSText || responder is NSTextView {
-                window?.makeFirstResponder(nil)
-            }
-        }
-
-        /// Converts an AppKit event's window location into clamped normalized device coordinates
-        /// (`[-1, 1]²`, `+X` right, `+Y` up) for cursor-anchored zoom gestures.
-        ///
-        /// Follows Apple's Human Interface Guidelines
-        /// (https://developer.apple.com/design/human-interface-guidelines) so pinch, modifier-scroll,
-        /// and double-click `1:1` magnification keep the image pixel under the pointer stationary.
-        ///
-        /// Args:
-        ///   event: AppKit input event (`magnify`, `scrollWheel`, or `mouseDown`).
-        ///
-        /// Returns:
-        ///   Clamped pointer position in `[-1, 1]²` NDC, or `.zero` when view bounds are degenerate.
-        ///
-        /// Note:
-        ///   AppKit's `MTKView` uses non-flipped coordinates (`isFlipped == false`), so `local.y`
-        ///   increases bottom-to-top, matching Metal's clip-space `+Y` axis directly.
-        public func cursorNDC(for event: NSEvent) -> SIMD2<Float> {
-            guard bounds.width >= 1.0, bounds.height >= 1.0 else { return .zero }
-            let local = convert(event.locationInWindow, from: nil)
-            let rawNDC = SIMD2<Float>(
-                (Float(local.x - bounds.origin.x) / max(Float(bounds.width), 1.0)) * 2.0 - 1.0,
-                (Float(local.y - bounds.origin.y) / max(Float(bounds.height), 1.0)) * 2.0 - 1.0
-            )
-            return simd_clamp(rawNDC, SIMD2<Float>(repeating: -1.0), SIMD2<Float>(repeating: 1.0))
-        }
-
-        /// Handles trackpad pinch-to-zoom magnification gestures on the Loupe canvas, anchoring
-        /// magnification on the live pointer position.
-        ///
-        /// Resigns active text-field focus before applying cursor-anchored exponential zoom per
-        /// Apple's Human Interface Guidelines
-        /// (https://developer.apple.com/design/human-interface-guidelines) so keyboard navigation
-        /// responds immediately after trackpad interaction.
-        ///
-        /// Args:
-        ///   event: AppKit magnification gesture event delivered to the Metal viewport.
-        public override func magnify(with event: NSEvent) {
-            resignTextFieldFocusIfNeeded()
-            coordinator?.applyExponentialZoom(
-                exponentDelta: Float(event.magnification),
-                anchorNDC: cursorNDC(for: event),
-                in: self
-            )
-        }
-
-        /// Handles 120 Hz two-finger trackpad panning (including inertial momentum phases),
-        /// discrete scroll-wheel panning, and modifier-scroll cursor-anchored exponential zoom
-        /// (`⌥`/`⌘` + scroll).
-        ///
-        /// Preserves exact `1:1` point tracking for precision trackpads
-        /// (`hasPreciseScrollingDeltas == true`) and scales line-based external mouse wheels by
-        /// `10.0` points per step per Apple's Human Interface Guidelines
-        /// (https://developer.apple.com/design/human-interface-guidelines).
-        ///
-        /// Args:
-        ///   event: AppKit scroll-wheel event delivered to the Metal viewport.
-        ///
-        /// Note:
-        ///   Zero-delta events (such as momentum termination packets) are ignored to avoid
-        ///   redundant draw invalidations.
-        public override func scrollWheel(with event: NSEvent) {
-            if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
-                let step = Float(event.scrollingDeltaY) * (event.hasPreciseScrollingDeltas ? 0.008 : 0.06)
-                if (coordinator?.parent.zoomScale ?? 1.0) > 1.005 || abs(step) > 0.0001 {
-                    resignTextFieldFocusIfNeeded()
-                }
-                coordinator?.applyExponentialZoom(
-                    exponentDelta: step,
-                    anchorNDC: cursorNDC(for: event),
-                    in: self
-                )
-            } else {
-                let scale: Float = event.hasPreciseScrollingDeltas ? 1.0 : 10.0
-                let deltaPointsX = Float(event.scrollingDeltaX) * scale
-                let deltaPointsY = Float(event.scrollingDeltaY) * scale
-                guard abs(deltaPointsX) >= 0.01 || abs(deltaPointsY) >= 0.01 else { return }
-
-                if (coordinator?.parent.zoomScale ?? 1.0) > 1.005 {
-                    resignTextFieldFocusIfNeeded()
-                }
-                let w = max(Float(bounds.width), 1)
-                let h = max(Float(bounds.height), 1)
-                coordinator?.applyPanDelta(
-                    dx: deltaPointsX * 2.0 / w,
-                    dy: -deltaPointsY * 2.0 / h,
-                    in: self
-                )
-            }
-        }
-
-        /// Handles primary mouse-down events for cursor-anchored double-click 1:1 loupe toggling
-        /// and drag panning.
-        ///
-        /// Resigns active text-field focus (`NSText` / `NSTextView`, such as `NSSearchField`'s field
-        /// editor after `⌘F` search) before processing canvas gestures per Apple's Human Interface
-        /// Guidelines (https://developer.apple.com/design/human-interface-guidelines) so arrow-key
-        /// photo navigation responds immediately after clicking the Loupe canvas.
-        ///
-        /// Args:
-        ///   event: AppKit mouse-down event delivered to the Metal viewport.
-        public override func mouseDown(with event: NSEvent) {
-            resignTextFieldFocusIfNeeded()
-            if event.clickCount == 2 {
-                coordinator?.handleDoubleClick(anchorNDC: cursorNDC(for: event), in: self)
-                lastDragPoint = nil
-            } else {
-                lastDragPoint = convert(event.locationInWindow, from: nil)
-            }
-        }
-
-        public override func mouseDragged(with event: NSEvent) {
-            let current = convert(event.locationInWindow, from: nil)
-            if let prev = lastDragPoint {
-                let w = max(Float(bounds.width), 1)
-                let h = max(Float(bounds.height), 1)
-                coordinator?.applyPanDelta(
-                    dx: Float(current.x - prev.x) * 2.0 / w,
-                    dy: Float(current.y - prev.y) * 2.0 / h,
-                    in: self
-                )
-            }
-            lastDragPoint = current
-        }
-
-        public override func mouseUp(with event: NSEvent) {
-            lastDragPoint = nil
+    public final class InteractiveMTKView: BaseInteractiveMTKView {
+        weak var coordinator: Coordinator? {
+            didSet { interactiveCoordinator = coordinator }
         }
     }
 
     /// `@MainActor` `MTKViewDelegate` implementing aspect-aware pan clamping and Display P3 rendering.
     @MainActor
-    public final class Coordinator: NSObject, MTKViewDelegate {
+    public final class Coordinator: NSObject, MTKViewDelegate, InteractiveViewportCoordinator {
         var parent: MetalImageViewport
         private var lastReportedDrawableSize: CGSize = .zero
+
+        var interactiveZoomScale: Float { parent.zoomScale }
 
         init(parent: MetalImageViewport) {
             self.parent = parent

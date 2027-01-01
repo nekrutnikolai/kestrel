@@ -76,7 +76,7 @@ public enum KestrelHelpTopic: String, CaseIterable, Identifiable, Codable, Senda
     public var searchKeywords: [String] {
         switch self {
         case .quickTriage:
-            return ["pick", "reject", "unflag", "favorite", "cull", "keep only this", "burst", "delete", "trash", "staged", "undo", "redo", "multi-select", "shift", "command"]
+            return ["favorite", "cull", "keep only this", "burst", "delete", "trash", "staged", "undo", "redo", "multi-select", "shift", "command"]
         case .loupeAndCompare:
             return ["loupe", "zoom", "1:1", "100%", "pinch", "pan", "trackpad", "compare", "2-up", "focus peaking", "raw", "scrub", "arrow keys"]
         case .focusStacking:
@@ -294,6 +294,12 @@ public struct FocusStackResult: @unchecked Sendable {
     public let elapsedSeconds: Double
     /// `true` once the heavy 16-bit `fusedImage` export buffer has been released in favor of `displayPreviewImage`.
     public let isCompactedForPreview: Bool
+    /// Optional persisted PNG URL for `coverageMapImage` so Source Map diagnostics survive album switches and relaunches.
+    public let coverageMapURL: URL?
+    /// Optional persisted JPEG URL for `displayPreviewImage` so Focus Stack previews survive album switches and relaunches.
+    public let displayPreviewURL: URL?
+    /// Optional persisted JPEG URL for `referencePreviewImage` so Split comparison survives album switches and relaunches.
+    public let referencePreviewURL: URL?
 
     /// Creates a focus-stack result container.
     public init(
@@ -306,7 +312,10 @@ public struct FocusStackResult: @unchecked Sendable {
         displayPreviewImage: CGImage? = nil,
         pixelWidth: Int? = nil,
         pixelHeight: Int? = nil,
-        isCompactedForPreview: Bool = false
+        isCompactedForPreview: Bool = false,
+        coverageMapURL: URL? = nil,
+        displayPreviewURL: URL? = nil,
+        referencePreviewURL: URL? = nil
     ) {
         self.groupID = groupID
         self.fusedImage = fusedImage
@@ -318,6 +327,32 @@ public struct FocusStackResult: @unchecked Sendable {
         self.fusedSliceCount = fusedSliceCount
         self.elapsedSeconds = elapsedSeconds
         self.isCompactedForPreview = isCompactedForPreview
+        self.coverageMapURL = coverageMapURL
+        self.displayPreviewURL = displayPreviewURL
+        self.referencePreviewURL = referencePreviewURL
+    }
+
+    /// Returns a copy carrying persisted Focus Stack preview and diagnostic artifact URLs.
+    public func withPersistedArtifacts(
+        coverageMapURL: URL? = nil,
+        displayPreviewURL: URL? = nil,
+        referencePreviewURL: URL? = nil
+    ) -> FocusStackResult {
+        FocusStackResult(
+            groupID: groupID,
+            fusedImage: fusedImage,
+            coverageMapImage: coverageMapImage,
+            referencePreviewImage: referencePreviewImage,
+            fusedSliceCount: fusedSliceCount,
+            elapsedSeconds: elapsedSeconds,
+            displayPreviewImage: displayPreviewImage,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            isCompactedForPreview: isCompactedForPreview,
+            coverageMapURL: coverageMapURL ?? self.coverageMapURL,
+            displayPreviewURL: displayPreviewURL ?? self.displayPreviewURL,
+            referencePreviewURL: referencePreviewURL ?? self.referencePreviewURL
+        )
     }
 
     /// Releases the heavy 16-bit `fusedImage` export buffer once saved to `"Kestrel Masters"`, retaining
@@ -334,7 +369,10 @@ public struct FocusStackResult: @unchecked Sendable {
             displayPreviewImage: preview,
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
-            isCompactedForPreview: true
+            isCompactedForPreview: true,
+            coverageMapURL: coverageMapURL,
+            displayPreviewURL: displayPreviewURL,
+            referencePreviewURL: referencePreviewURL
         )
     }
 }
@@ -454,12 +492,16 @@ public struct PanoramaTilePyramidManifest: Codable, Sendable, Equatable {
     /// Returns:
     ///   Tuple `(width, height, cols, rows)` for the requested mip level.
     public func levelDimensions(level: Int) -> (width: Int, height: Int, cols: Int, rows: Int) {
-        let clamped = max(0, min(levelCount - 1, level))
+        let safeWidth = max(1, width)
+        let safeHeight = max(1, height)
+        let safeTileSize = max(1, tileSize)
+        let maxLevel = max(0, min(levelCount - 1, 30))
+        let clamped = max(0, min(maxLevel, level))
         let divisor = 1 << clamped
-        let lw = max(1, Int((Double(width) / Double(divisor)).rounded(.up)))
-        let lh = max(1, Int((Double(height) / Double(divisor)).rounded(.up)))
-        let cols = max(1, (lw + tileSize - 1) / tileSize)
-        let rows = max(1, (lh + tileSize - 1) / tileSize)
+        let lw = max(1, Int((Double(safeWidth) / Double(divisor)).rounded(.up)))
+        let lh = max(1, Int((Double(safeHeight) / Double(divisor)).rounded(.up)))
+        let cols = max(1, (lw + safeTileSize - 1) / safeTileSize)
+        let rows = max(1, (lh + safeTileSize - 1) / safeTileSize)
         return (lw, lh, cols, rows)
     }
 

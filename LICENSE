@@ -43,8 +43,10 @@ creative output.
 
 5. Third-Party Components and Models
 Optional third-party weights, datasets, or open-source dependencies (such as
-BioCLIP model weights obtained separately) remain subject to their own
-respective upstream licenses.
+BioCLIP 2.5 model weights and taxonomic/occurrence data bundled or obtained
+separately) remain subject to their own respective upstream licenses. See
+THIRD_PARTY_NOTICES.txt (included in dist/model-pack/ and any bundled model
+pack) for component-specific attributions and license notices.
 
 6. Commercial Licensing Inquiries
 To request a separate commercial license, please contact the copyright holder

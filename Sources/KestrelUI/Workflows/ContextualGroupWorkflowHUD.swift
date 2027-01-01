@@ -245,12 +245,75 @@ public final class ContextualWorkflowController {
 
     // MARK: - Focus Stack Preview & Task State
 
+    /// Per-group snapshot of panorama geometry controls (`Projection`, `Horizon`, `Auto-Crop`,
+    /// `Boundary Warp`) preserved independently when navigating across panorama groups.
+    public struct PanoramaAdjustSettings: Equatable, Sendable {
+        public var projection: PanoramaProjection = .auto
+        public var horizonAngleDegrees: Double = 0.0
+        public var autoCrop: Bool = true
+        public var boundaryWarp: Double = 0.0
+
+        public static let `default` = PanoramaAdjustSettings()
+
+        public var hasCustomValues: Bool {
+            projection != .auto
+                || abs(horizonAngleDegrees) > 0.05
+                || !autoCrop
+                || boundaryWarp > 0.005
+        }
+    }
+
     /// Selected Metal focus-fusion algorithm (`.natural` Guided Depth Map vs `.detailed` Linear Pyramid).
     ///
     /// Exposed in `ContextualGroupWorkflowHUD` per Apple's Human Interface Guidelines
     /// (https://developer.apple.com/design/human-interface-guidelines) as a compact two-segment control.
     public var focusStackMode: FocusStackMode = .detailed
-    public var focusPreviewMode: FocusStackPreviewMode = .result
+    /// Currently active focus-stack group or exported-master key used by the compatibility
+    /// `focusPreviewMode` computed property.
+    public var activeFocusPreviewGroupID: String?
+    /// Fallback preview mode when no explicit per-group override has been set.
+    var defaultFocusPreviewMode: FocusStackPreviewMode = .result
+    /// Per-group (and per-exported-master) canvas inspection modes preserving each focus stack's
+    /// chosen `.result`, `.split`, or `.coverageMap` view independently when switching groups.
+    public var focusPreviewModeByGroupID: [String: FocusStackPreviewMode] = [:]
+    /// Compatibility accessor backed by `focusPreviewModeByGroupID[activeFocusPreviewGroupID]`.
+    public var focusPreviewMode: FocusStackPreviewMode {
+        get {
+            if let key = activeFocusPreviewGroupID,
+               let override = focusPreviewModeByGroupID[key] {
+                return override
+            }
+            return defaultFocusPreviewMode
+        }
+        set {
+            defaultFocusPreviewMode = newValue
+            if let key = activeFocusPreviewGroupID {
+                focusPreviewModeByGroupID[key] = newValue
+            }
+        }
+    }
+
+    /// Returns the active focus-stack preview mode for the specified group or exported master key.
+    ///
+    /// Args:
+    ///   key: Originating `PhotoGroup.id` or exported `MergedMasterRecord.masterID`.
+    ///
+    /// Returns:
+    ///   The resolved `FocusStackPreviewMode` (`.result` by default).
+    public func focusPreviewMode(for key: String) -> FocusStackPreviewMode {
+        focusPreviewModeByGroupID[key] ?? defaultFocusPreviewMode
+    }
+
+    /// Updates the focus-stack preview mode for a specific group or exported master key without
+    /// clobbering other groups' selections.
+    ///
+    /// Args:
+    ///   mode: Desired `FocusStackPreviewMode`.
+    ///   key: Originating `PhotoGroup.id` or exported `MergedMasterRecord.masterID`.
+    public func setFocusPreviewMode(_ mode: FocusStackPreviewMode, for key: String) {
+        focusPreviewModeByGroupID[key] = mode
+    }
+
     public var splitPosition: Double = 0.5
     public var hiddenMergedGroupIDs: Set<String> = []
     public var isMergingFocusStack: Bool = false
@@ -260,12 +323,111 @@ public final class ContextualWorkflowController {
 
     // MARK: - Panorama Controls & Task State
 
-    public var panoramaProjection: PanoramaProjection = .auto
-    public var horizonAngleDegrees: Double = 0.0
-    public var panoramaAutoCrop: Bool = true
+    /// Currently active panorama group ID used by the compatibility geometry computed properties.
+    public var activePanoramaAdjustGroupID: String?
+    /// Default geometry settings used when no per-group override has been recorded yet.
+    var defaultPanoramaAdjustSettings: PanoramaAdjustSettings = .default
+    /// Per-group panorama geometry settings preserved independently across group navigation.
+    public var panoramaAdjustSettingsByGroupID: [String: PanoramaAdjustSettings] = [:]
+
+    /// Returns the panorama geometry settings for `groupID`, defaulting to `.default`.
+    ///
+    /// Args:
+    ///   groupID: Originating panorama `PhotoGroup.id`.
+    ///
+    /// Returns:
+    ///   The resolved `PanoramaAdjustSettings`.
+    public func panoramaAdjustSettings(for groupID: String) -> PanoramaAdjustSettings {
+        panoramaAdjustSettingsByGroupID[groupID] ?? defaultPanoramaAdjustSettings
+    }
+
+    /// Stores updated panorama geometry settings for `groupID`.
+    ///
+    /// Args:
+    ///   settings: Updated `PanoramaAdjustSettings`.
+    ///   groupID: Originating panorama `PhotoGroup.id`.
+    public func setPanoramaAdjustSettings(_ settings: PanoramaAdjustSettings, for groupID: String) {
+        panoramaAdjustSettingsByGroupID[groupID] = settings
+    }
+
+    public var panoramaProjection: PanoramaProjection {
+        get {
+            if let key = activePanoramaAdjustGroupID,
+               let stored = panoramaAdjustSettingsByGroupID[key] {
+                return stored.projection
+            }
+            return defaultPanoramaAdjustSettings.projection
+        }
+        set {
+            if let key = activePanoramaAdjustGroupID {
+                var current = panoramaAdjustSettings(for: key)
+                current.projection = newValue
+                panoramaAdjustSettingsByGroupID[key] = current
+            } else {
+                defaultPanoramaAdjustSettings.projection = newValue
+            }
+        }
+    }
+
+    public var horizonAngleDegrees: Double {
+        get {
+            if let key = activePanoramaAdjustGroupID,
+               let stored = panoramaAdjustSettingsByGroupID[key] {
+                return stored.horizonAngleDegrees
+            }
+            return defaultPanoramaAdjustSettings.horizonAngleDegrees
+        }
+        set {
+            if let key = activePanoramaAdjustGroupID {
+                var current = panoramaAdjustSettings(for: key)
+                current.horizonAngleDegrees = newValue
+                panoramaAdjustSettingsByGroupID[key] = current
+            } else {
+                defaultPanoramaAdjustSettings.horizonAngleDegrees = newValue
+            }
+        }
+    }
+
+    public var panoramaAutoCrop: Bool {
+        get {
+            if let key = activePanoramaAdjustGroupID,
+               let stored = panoramaAdjustSettingsByGroupID[key] {
+                return stored.autoCrop
+            }
+            return defaultPanoramaAdjustSettings.autoCrop
+        }
+        set {
+            if let key = activePanoramaAdjustGroupID {
+                var current = panoramaAdjustSettings(for: key)
+                current.autoCrop = newValue
+                panoramaAdjustSettingsByGroupID[key] = current
+            } else {
+                defaultPanoramaAdjustSettings.autoCrop = newValue
+            }
+        }
+    }
+
     /// Content-preserving boundary warp strength in `0.0 ... 1.0` (`0% ... 100%`) that smoothly
     /// pulls curved panorama borders toward the rectangular frame without cropping.
-    public var panoramaBoundaryWarp: Double = 0.0
+    public var panoramaBoundaryWarp: Double {
+        get {
+            if let key = activePanoramaAdjustGroupID,
+               let stored = panoramaAdjustSettingsByGroupID[key] {
+                return stored.boundaryWarp
+            }
+            return defaultPanoramaAdjustSettings.boundaryWarp
+        }
+        set {
+            if let key = activePanoramaAdjustGroupID {
+                var current = panoramaAdjustSettings(for: key)
+                current.boundaryWarp = newValue
+                panoramaAdjustSettingsByGroupID[key] = current
+            } else {
+                defaultPanoramaAdjustSettings.boundaryWarp = newValue
+            }
+        }
+    }
+
     /// Active canvas inspection mode fallback for stitched panoramas (`.result` vs `.alignmentMap`).
     ///
     /// Kept as a global fallback alongside `panoramaPreviewModeByGroupID` so programmatic callers
@@ -306,6 +468,19 @@ public final class ContextualWorkflowController {
     }
     /// Whether the compact Panorama Geometry & Warp tuning popover is currently presented.
     public var isPanoramaAdjustPopoverPresented: Bool = false
+    /// Whether the confirmation dialog for bulk panorama-to-burst conversion is presented.
+    public var isConvertAllPanoramasConfirmPresented: Bool = false
+    @ObservationIgnored private var isSplitDividerCursorPushed: Bool = false
+
+    func updateSplitDividerHoverCursor(hovering: Bool) {
+        if hovering && !isSplitDividerCursorPushed {
+            isSplitDividerCursorPushed = true
+            NSCursor.resizeLeftRight.push()
+        } else if !hovering && isSplitDividerCursorPushed {
+            isSplitDividerCursorPushed = false
+            NSCursor.pop()
+        }
+    }
     public var isStitchingPanorama: Bool = false
     public var activePanoramaGroupID: String?
     public var panoramaStageLabel: String = ""
@@ -331,17 +506,13 @@ public final class ContextualWorkflowController {
     }
 
     /// Restores all panorama geometric controls (`Projection`, `Horizon`, `Auto-Crop`, `Boundary Warp`) to defaults.
-    public func resetPanoramaGeometry() {
-        panoramaProjection = .auto
-        horizonAngleDegrees = 0.0
-        panoramaAutoCrop = true
-        panoramaBoundaryWarp = 0.0
+    public func resetPanoramaGeometry(for groupID: String? = nil) {
+        if let targetID = groupID ?? activePanoramaAdjustGroupID {
+            panoramaAdjustSettingsByGroupID[targetID] = .default
+        } else {
+            defaultPanoramaAdjustSettings = .default
+        }
     }
-
-    // MARK: - Overlay Pinch-Zoom & Drag-Pan Gesture Baselines
-
-    public var pinchStartZoomScale: Float?
-    public var dragStartPanOffset: SIMD2<Float>?
 
     @ObservationIgnored private var activeWorkerTask: Task<Void, Never>?
     @ObservationIgnored private var activeWorkerJobID: UUID?
@@ -422,12 +593,13 @@ public final class ContextualWorkflowController {
         cancelAllActiveAndQueuedJobs(state: state)
         clearFinishedJobs()
         hiddenMergedGroupIDs.removeAll()
+        focusPreviewModeByGroupID.removeAll()
         panoramaPreviewModeByGroupID.removeAll()
+        panoramaAdjustSettingsByGroupID.removeAll()
         savingMasterGroupIDs.removeAll()
         savedMasterGroupIDs.removeAll()
         isPanoramaAdjustPopoverPresented = false
-        pinchStartZoomScale = nil
-        dragStartPanOffset = nil
+        isConvertAllPanoramasConfirmPresented = false
     }
 
     /// Whether the merged master canvas overlay should currently render for the given group ID.
@@ -541,13 +713,14 @@ public final class ContextualWorkflowController {
             return
         }
 
+        let settings = panoramaAdjustSettings(for: group.id)
         let request = PanoramaRequest(
             groupID: group.id,
             assets: memberAssets,
-            projection: panoramaProjection,
-            horizonAngleDegrees: horizonAngleDegrees,
-            autoCrop: panoramaAutoCrop,
-            boundaryWarp: panoramaBoundaryWarp
+            projection: settings.projection,
+            horizonAngleDegrees: settings.horizonAngleDegrees,
+            autoCrop: settings.autoCrop,
+            boundaryWarp: settings.boundaryWarp
         )
         let primaryAsset = group.primaryAssetID.flatMap { assetLookup[$0] } ?? memberAssets.first
         let title = makeJobTitle(kind: .panorama, primaryAsset: primaryAsset, itemCount: memberAssets.count)
@@ -717,15 +890,51 @@ public final class ContextualWorkflowController {
                     let targetGroupID = self.resolveTargetGroupID(for: jobSnapshot, in: state)
                     state.storeFocusStackResult(result, for: targetGroupID)
                     state.markMergedMasterUnsaved(for: targetGroupID)
+                    var effectiveResult = result
+                    let masterID = UUID().uuidString
+                    if let persistedRecord = await MergedMasterArtifactStore.persistFocusStackArtifacts(
+                        masterID: masterID,
+                        groupID: targetGroupID,
+                        sourceAssetIDs: request.assets.map(\.id),
+                        result: result,
+                        rootDirectory: state.artifactRootDirectory
+                    ) {
+                        let previewURL = persistedRecord.displayPreviewPath.map {
+                            URL(fileURLWithPath: $0, isDirectory: false)
+                        }
+                        let coverageURL = persistedRecord.coverageMapPath.map {
+                            URL(fileURLWithPath: $0, isDirectory: false)
+                        }
+                        let referenceURL: URL? = {
+                            guard let anchor = persistedRecord.displayPreviewPath ?? persistedRecord.coverageMapPath else {
+                                return nil
+                            }
+                            let candidate = URL(fileURLWithPath: anchor, isDirectory: false)
+                                .deletingLastPathComponent()
+                                .appendingPathComponent("reference.jpg", isDirectory: false)
+                            return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+                        }()
+                        let updatedResult = result.withPersistedArtifacts(
+                            coverageMapURL: coverageURL,
+                            displayPreviewURL: previewURL,
+                            referencePreviewURL: referenceURL
+                        )
+                        effectiveResult = updatedResult
+                        state.storeFocusStackResult(updatedResult, for: targetGroupID)
+                        state.recordPersistedMergedMaster(persistedRecord)
+                    }
+                    try Task.checkCancellation()
+                    guard self.activeWorkerJobID == jobID else { return }
+
                     self.savedMasterGroupIDs.remove(targetGroupID)
                     self.savedMasterGroupIDs.remove(jobSnapshot.groupID)
                     state.savedMasterIdentifierByGroupID.removeValue(forKey: targetGroupID)
                     state.savedMasterIdentifierByGroupID.removeValue(forKey: jobSnapshot.groupID)
                     self.hiddenMergedGroupIDs.remove(targetGroupID)
                     self.hiddenMergedGroupIDs.remove(jobSnapshot.groupID)
-                    self.focusPreviewMode = .result
+                    self.setFocusPreviewMode(.result, for: targetGroupID)
 
-                    let summary = "Merged \(result.fusedSliceCount) Slices"
+                    let summary = "Merged \(effectiveResult.fusedSliceCount) Slices"
                     self.finishRunningJob(
                         id: jobID,
                         state: .completed(summary: summary)
@@ -747,7 +956,7 @@ public final class ContextualWorkflowController {
                             groupID: targetGroupID,
                             groupAssetIDs: request.assets.map(\.id),
                             refAsset: refAsset,
-                            focusResult: result,
+                            focusResult: effectiveResult,
                             panoramaResult: nil,
                             isAutomatic: true,
                             state: state
@@ -980,10 +1189,8 @@ public final class ContextualWorkflowController {
             }
         } catch is CancellationError {
             savingMasterGroupIDs.remove(targetGroupID)
-            state.unsavedMergedGroupIDs.remove(targetGroupID)
         } catch {
             savingMasterGroupIDs.remove(targetGroupID)
-            state.unsavedMergedGroupIDs.remove(targetGroupID)
             if isAutomatic {
                 Self.logger.error(
                     "Automatic save to Kestrel Masters failed for \(targetGroupID, privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -1211,7 +1418,9 @@ public final class ContextualWorkflowController {
         // Resolve the target range in O(1), relocating via `groupIndex(forID:)` if background chunk refinement shifted indices,
         // and falling back to full replacement only if the target slice bounds no longer exist.
         var resolvedRange: Range<Int>?
-        if range.lowerBound >= 0, range.upperBound <= state.groups.count {
+        if fallbackGroups == nil || !range.isEmpty,
+           range.lowerBound >= 0,
+           range.upperBound <= state.groups.count {
             if let expectedCurrentIDs {
                 if state.groups[range].map(\.id) == expectedCurrentIDs {
                     resolvedRange = range
@@ -1266,7 +1475,7 @@ public final class ContextualWorkflowController {
                     target.applyGroupsMutation(
                         range: 0..<0,
                         replacementSlice: [],
-                        expectedCurrentIDs: ["__fallback__"],
+                        expectedCurrentIDs: nil,
                         fallbackGroups: currentFullSnapshot,
                         selectedGroupID: previousSelectedGroupID,
                         actionName: actionName,
@@ -1299,9 +1508,48 @@ public struct ContextualGroupWorkflowHUD: View {
     }
 
     public var body: some View {
-        if let group = state.selectedGroup, shouldDisplayHUD(for: group) {
-            if let linked = activeLinkedPanoramaMaster, state.panoramaResults[group.id] == nil {
-                exportedPanoramaMasterControls(for: linked)
+        Group {
+            if let group = state.selectedGroup, shouldDisplayHUD(for: group) {
+                if let linked = activeLinkedPanoramaMaster, state.panoramaResults[group.id] == nil {
+                    exportedPanoramaMasterControls(for: linked)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        )
+                        .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("Exported panorama master controls")
+                } else if let linked = activeLinkedFocusStackMaster, state.focusStackResults[group.id] == nil {
+                    exportedFocusStackMasterControls(for: linked)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                        )
+                        .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
+                        .accessibilityElement(children: .contain)
+                        .accessibilityLabel("Exported focus stack master controls")
+                } else {
+                    HStack(spacing: 12) {
+                        switch group.kind {
+                        case .focusBracket:
+                            focusStackControls(for: group)
+                        case .panorama:
+                            panoramaControls(for: group)
+                        case .burst, .single:
+                            multiFrameBurstControls(for: group)
+                        }
+
+                        Divider()
+                            .frame(height: 16)
+
+                        groupActionsMenu(for: group)
+                    }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
                     .background(.ultraThinMaterial, in: Capsule())
@@ -1311,34 +1559,34 @@ public struct ContextualGroupWorkflowHUD: View {
                     )
                     .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
                     .accessibilityElement(children: .contain)
-                    .accessibilityLabel("Exported panorama master controls")
-            } else {
-                HStack(spacing: 12) {
-                    switch group.kind {
-                    case .focusBracket:
-                        focusStackControls(for: group)
-                    case .panorama:
-                        panoramaControls(for: group)
-                    case .burst, .single:
-                        multiFrameBurstControls(for: group)
-                    }
-
-                    Divider()
-                        .frame(height: 16)
-
-                    groupActionsMenu(for: group)
+                    .accessibilityLabel("\(group.kind.displayName) workflow controls")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                )
-                .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
-                .accessibilityElement(children: .contain)
-                .accessibilityLabel("\(group.kind.displayName) workflow controls")
             }
+        }
+        .onAppear {
+            controller.activeFocusPreviewGroupID = state.selectedGroupID
+            controller.activePanoramaAdjustGroupID = state.selectedGroupID
+        }
+        .onChange(of: state.selectedGroupID) { _, newGroupID in
+            controller.isPanoramaAdjustPopoverPresented = false
+            controller.activeFocusPreviewGroupID = newGroupID
+            controller.activePanoramaAdjustGroupID = newGroupID
+        }
+        .confirmationDialog(
+            "Convert All Panoramas in View to Bursts?",
+            isPresented: Binding(
+                get: { controller.isConvertAllPanoramasConfirmPresented },
+                set: { controller.isConvertAllPanoramasConfirmPresented = $0 }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Convert to Bursts", role: .destructive) {
+                _ = state.convertAllPanoramasInViewToBursts()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let count = state.groupCount(for: .panoramas)
+            Text("This reclassifies \(count) panorama \(count == 1 ? "group" : "groups") as burst sequences. You can undo this change with ⌘Z.")
         }
     }
 
@@ -1350,87 +1598,247 @@ public struct ContextualGroupWorkflowHUD: View {
         return linked
     }
 
+    private var activeLinkedFocusStackMaster: MergedMasterRecord? {
+        guard let linked = state.activeLinkedMergedMasterForSelectedAsset(),
+              linked.kind == .focusBracket else {
+            return nil
+        }
+        return linked
+    }
+
     private func shouldDisplayHUD(for group: PhotoGroup) -> Bool {
         group.kind == .focusBracket
             || group.kind == .panorama
             || group.count > 1
             || activeLinkedPanoramaMaster != nil
+            || activeLinkedFocusStackMaster != nil
     }
 
     /// Compact `Result | Alignment` inspection capsule for an already-exported `"Kestrel Masters"`
-    /// panorama linked to its persisted tile pyramid and diagnostic alignment map.
+    /// panorama linked to its persisted tile pyramid, diagnostic alignment map, and source frames.
     ///
     /// Designed per Apple's Human Interface Guidelines
     /// (https://developer.apple.com/design/human-interface-guidelines) to stay minimal by omitting
-    /// re-stitch, reclassification, and save actions on finalized masters.
+    /// re-stitch, reclassification, and save actions on finalized masters while offering one-click
+    /// navigation back to the originating capture sweep.
     ///
     /// Args:
     ///   linked: Persisted `MergedMasterRecord` linked to the active exported panorama asset.
     ///
     /// Returns:
-    ///   A compact `HStack` containing metadata readout and a per-master `Result | Alignment` picker.
+    ///   A compact `HStack` containing metadata readout, per-master mode picker, and source-frame jump.
     private func exportedPanoramaMasterControls(for linked: MergedMasterRecord) -> some View {
         let hasAlignmentMap = linked.alignmentMapPath != nil
         let projectionLabel = linked.projection?.rawValue ?? "Stitched"
-        return HStack(spacing: 10) {
-            Label {
-                Text("Panorama · \(projectionLabel) · \(linked.pixelWidth) × \(linked.pixelHeight)")
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .lineLimit(1)
-            } icon: {
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                Label {
+                    Text("Panorama · \(projectionLabel) · \(linked.pixelWidth) × \(linked.pixelHeight)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .lineLimit(1)
+                } icon: {
+                    Image(systemName: "pano")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                Divider().frame(height: 14)
+
+                exportedPanoramaModePicker(for: linked, hasAlignmentMap: hasAlignmentMap)
+
+                jumpToSourceFramesButton(for: linked, compact: false)
+            }
+
+            HStack(spacing: 8) {
                 Image(systemName: "pano")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-            .fixedSize(horizontal: true, vertical: false)
 
-            Divider().frame(height: 14)
+                exportedPanoramaModePicker(for: linked, hasAlignmentMap: hasAlignmentMap)
 
-            Picker("Panorama Preview", selection: Binding(
-                get: { controller.panoramaPreviewMode(for: linked.masterID) },
-                set: { newMode in
-                    controller.setPanoramaPreviewMode(newMode, for: linked.masterID)
-                }
-            )) {
-                ForEach(PanoramaPreviewMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
-                }
+                jumpToSourceFramesButton(for: linked, compact: true)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .controlSize(.small)
-            .frame(width: 138)
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(!hasAlignmentMap && controller.panoramaPreviewMode(for: linked.masterID) == .result)
-            .help(
-                hasAlignmentMap
-                    ? "Switch between full-resolution tiled panorama and diagnostic Alignment, Seams & Matched Features map"
-                    : "Alignment map unavailable for this exported panorama master"
-            )
-            .accessibilityLabel("Panorama preview mode")
         }
+    }
+
+    private func exportedPanoramaModePicker(for linked: MergedMasterRecord, hasAlignmentMap: Bool) -> some View {
+        Picker("Panorama Preview", selection: Binding(
+            get: { controller.panoramaPreviewMode(for: linked.masterID) },
+            set: { newMode in
+                controller.setPanoramaPreviewMode(newMode, for: linked.masterID)
+            }
+        )) {
+            ForEach(PanoramaPreviewMode.allCases) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .controlSize(.small)
+        .frame(width: 138)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(!hasAlignmentMap && controller.panoramaPreviewMode(for: linked.masterID) == .result)
+        .help(
+            hasAlignmentMap
+                ? "Switch between full-resolution tiled panorama and diagnostic Alignment, Seams & Matched Features map"
+                : "Alignment map unavailable for this exported panorama master"
+        )
+        .accessibilityLabel("Panorama preview mode")
+    }
+
+    /// Compact `Result | Split | Source Map` inspection capsule for an already-exported
+    /// `"Kestrel Masters"` focus stack linked to its persisted preview, reference frame,
+    /// coverage map, and originating source slices.
+    ///
+    /// Designed per Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   linked: Persisted `MergedMasterRecord` linked to the active exported focus stack asset.
+    ///
+    /// Returns:
+    ///   A compact `HStack` containing metadata readout, per-master mode picker, and source-frame jump.
+    private func exportedFocusStackMasterControls(for linked: MergedMasterRecord) -> some View {
+        let hasCoverageMap = linked.coverageMapPath != nil
+        let hasReference = Self.inferredReferencePreviewURL(for: linked) != nil
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 10) {
+                Label {
+                    Text("Focus Stack · \(linked.fusedSliceCount) slices · \(linked.pixelWidth) × \(linked.pixelHeight)")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .lineLimit(1)
+                } icon: {
+                    Image(systemName: "camera.metering.multispot")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+
+                Divider().frame(height: 14)
+
+                exportedFocusStackModePicker(for: linked, hasCoverageMap: hasCoverageMap, hasReference: hasReference)
+
+                jumpToSourceFramesButton(for: linked, compact: false)
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "camera.metering.multispot")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                exportedFocusStackModePicker(for: linked, hasCoverageMap: hasCoverageMap, hasReference: hasReference)
+
+                jumpToSourceFramesButton(for: linked, compact: true)
+            }
+        }
+    }
+
+    private func exportedFocusStackModePicker(
+        for linked: MergedMasterRecord,
+        hasCoverageMap: Bool,
+        hasReference: Bool
+    ) -> some View {
+        let modes = FocusStackPreviewMode.allCases.filter { mode in
+            switch mode {
+            case .result: return true
+            case .split: return hasReference
+            case .coverageMap: return hasCoverageMap
+            }
+        }
+        return Picker("Focus Stack Preview", selection: Binding(
+            get: { controller.focusPreviewMode(for: linked.masterID) },
+            set: { newMode in
+                controller.setFocusPreviewMode(newMode, for: linked.masterID)
+            }
+        )) {
+            ForEach(modes) { mode in
+                Text(mode.rawValue).tag(mode)
+            }
+        }
+        .labelsHidden()
+        .pickerStyle(.segmented)
+        .controlSize(.small)
+        .frame(width: modes.count >= 3 ? 210 : (modes.count == 2 ? 152 : 84))
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(modes.count <= 1)
+        .help("Switch between fused focus stack preview, before/after split, and slice coverage map")
+        .accessibilityLabel("Focus stack preview mode")
+    }
+
+    private func jumpToSourceFramesButton(for linked: MergedMasterRecord, compact: Bool) -> some View {
+        Button {
+            if !state.jumpToSourceFrames(for: linked) {
+                state.showTransientHUD("Source Frames Not Loaded")
+            }
+        } label: {
+            if compact {
+                Image(systemName: "arrow.uturn.left.circle")
+                    .font(.caption.weight(.medium))
+            } else {
+                Label("Jump to Source Frames", systemImage: "arrow.uturn.left.circle")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .fixedSize(horizontal: true, vertical: false)
+        .help("Jump back to the original capture frames used to create this merged master")
+        .accessibilityLabel("Jump to Source Frames")
+    }
+
+    fileprivate static func inferredReferencePreviewURL(for record: MergedMasterRecord) -> URL? {
+        guard record.kind == .focusBracket else { return nil }
+        let anchorPath = record.displayPreviewPath ?? record.coverageMapPath
+        guard let anchorPath, !anchorPath.isEmpty else { return nil }
+        let candidate = URL(fileURLWithPath: anchorPath, isDirectory: false)
+            .deletingLastPathComponent()
+            .appendingPathComponent("reference.jpg", isDirectory: false)
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
     }
 
     // MARK: - Focus Stack HUD Controls
 
     @ViewBuilder
     private func focusStackControls(for group: PhotoGroup) -> some View {
+        ViewThatFits(in: .horizontal) {
+            focusStackControlsContent(for: group, compact: false)
+            focusStackControlsContent(for: group, compact: true)
+        }
+    }
+
+    @ViewBuilder
+    private func focusStackControlsContent(for group: PhotoGroup, compact: Bool) -> some View {
         let excludedSet = state.excludedFocusSliceIDs[group.id] ?? []
         let includedCount = max(0, group.count - excludedSet.count)
         let mergedResult = state.focusStackResults[group.id]
 
-        HStack(spacing: 10) {
-            Label {
-                Text(
-                    excludedSet.isEmpty
-                        ? "Focus Stack · \(group.count) slices"
-                        : "Focus Stack · \(includedCount)/\(group.count) slices"
-                )
-                .font(.caption.monospacedDigit().weight(.medium))
-            } icon: {
+        HStack(spacing: compact ? 6 : 10) {
+            if compact {
                 Image(systemName: "camera.metering.multispot")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .help(
+                        excludedSet.isEmpty
+                            ? "Focus Stack · \(group.count) slices"
+                            : "Focus Stack · \(includedCount)/\(group.count) slices"
+                    )
+            } else {
+                Label {
+                    Text(
+                        excludedSet.isEmpty
+                            ? "Focus Stack · \(group.count) slices"
+                            : "Focus Stack · \(includedCount)/\(group.count) slices"
+                    )
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .lineLimit(1)
+                } icon: {
+                    Image(systemName: "camera.metering.multispot")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
 
             if controller.isMergingFocusStack && controller.activeFocusGroupID == group.id {
@@ -1440,16 +1848,20 @@ public struct ContextualGroupWorkflowHUD: View {
                     ProgressView(value: controller.focusStackProgress)
                         .progressViewStyle(.linear)
                         .frame(width: 68)
-                    Text(controller.focusStackStageLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if !compact {
+                        Text(controller.focusStackStageLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     Button("Cancel") {
                         controller.cancelFocusStackMerge(state: state)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .accessibilityLabel("Cancel focus stack merge")
                 }
+                .fixedSize(horizontal: true, vertical: false)
             } else if let queuedJob = controller.activeOrQueuedJob(forGroupID: group.id),
                       queuedJob.state == .queued {
                 Divider().frame(height: 14)
@@ -1457,7 +1869,7 @@ public struct ContextualGroupWorkflowHUD: View {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
-                    Text("Queued in Background")
+                    Text(compact ? "Queued" : "Queued in Background")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1466,14 +1878,16 @@ public struct ContextualGroupWorkflowHUD: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .accessibilityLabel("Cancel queued focus stack merge")
                 }
+                .fixedSize(horizontal: true, vertical: false)
             } else if mergedResult != nil {
                 Divider().frame(height: 14)
 
                 Picker("Focus Stack Preview", selection: Binding(
-                    get: { controller.focusPreviewMode },
+                    get: { controller.focusPreviewMode(for: group.id) },
                     set: { newMode in
-                        controller.focusPreviewMode = newMode
+                        controller.setFocusPreviewMode(newMode, for: group.id)
                         controller.hiddenMergedGroupIDs.remove(group.id)
                     }
                 )) {
@@ -1484,7 +1898,8 @@ public struct ContextualGroupWorkflowHUD: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .controlSize(.small)
-                .frame(width: 210)
+                .frame(width: compact ? 168 : 210)
+                .fixedSize(horizontal: true, vertical: false)
                 .accessibilityLabel("Focus stack preview mode")
 
                 Button {
@@ -1499,6 +1914,7 @@ public struct ContextualGroupWorkflowHUD: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize()
                 .help(
                     controller.isShowingMergedOverlay(for: group.id, state: state)
                         ? "Temporarily view source slices"
@@ -1510,30 +1926,39 @@ public struct ContextualGroupWorkflowHUD: View {
                         : "Show merged focus stack preview"
                 )
 
-                focusStackModePicker()
+                if !compact {
+                    focusStackModePicker()
 
-                Button("Re-Merge") {
-                    controller.startFocusStackMerge(group: group, state: state)
+                    Button("Re-Merge") {
+                        controller.startFocusStackMerge(group: group, state: state)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize()
+                    .help("Re-merge focus stack with current slice selection and fusion mode")
+
+                    saveMergedMasterButton(for: group)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                    Button {
+                        state.flagGroupMisclassification(
+                            group,
+                            correctedKind: .burst,
+                            note: "Flagged Not a Focus Stack from Loupe HUD"
+                        )
+                    } label: {
+                        Label("Not a Stack", systemImage: "arrow.uturn.backward.circle")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help("Flag misclassified focus stack and convert to Burst")
+                } else {
+                    saveMergedMasterButton(for: group)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Re-merge focus stack with current slice selection and fusion mode")
-
-                saveMergedMasterButton(for: group)
-
-                Button {
-                    state.flagGroupMisclassification(
-                        group,
-                        correctedKind: .burst,
-                        note: "Flagged Not a Focus Stack from Loupe HUD"
-                    )
-                } label: {
-                    Label("Not a Stack", systemImage: "arrow.uturn.backward.circle")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Flag misclassified focus stack and convert to Burst")
             } else {
                 Divider().frame(height: 14)
 
@@ -1542,42 +1967,57 @@ public struct ContextualGroupWorkflowHUD: View {
                     Button {
                         controller.toggleFocusSliceExclusion(assetID: selectedID, in: group.id, state: state)
                     } label: {
-                        Label(
-                            isExcluded ? "Excluded" : "Include Slice",
-                            systemImage: isExcluded ? "slash.circle" : "checkmark.circle.fill"
-                        )
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(isExcluded ? .orange : .primary)
+                        if compact {
+                            Image(systemName: isExcluded ? "slash.circle" : "checkmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(isExcluded ? .orange : .primary)
+                        } else {
+                            Label(
+                                isExcluded ? "Excluded" : "Include Slice",
+                                systemImage: isExcluded ? "slash.circle" : "checkmark.circle.fill"
+                            )
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(isExcluded ? .orange : .primary)
+                            .lineLimit(1)
+                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
                     .help("Exclude or include the current slice before merging")
+                    .accessibilityLabel(isExcluded ? "Include current slice" : "Exclude current slice")
                 }
 
-                Button {
-                    state.flagGroupMisclassification(
-                        group,
-                        correctedKind: .burst,
-                        note: "Flagged Not a Focus Stack from Loupe HUD"
-                    )
-                } label: {
-                    Label("Not a Stack", systemImage: "arrow.uturn.backward.circle")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Flag misclassified focus stack and convert to Burst")
+                if !compact {
+                    Button {
+                        state.flagGroupMisclassification(
+                            group,
+                            correctedKind: .burst,
+                            note: "Flagged Not a Focus Stack from Loupe HUD"
+                        )
+                    } label: {
+                        Label("Not a Stack", systemImage: "arrow.uturn.backward.circle")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help("Flag misclassified focus stack and convert to Burst")
 
-                focusStackModePicker()
+                    focusStackModePicker()
+                }
 
                 Button {
                     controller.startFocusStackMerge(group: group, state: state)
                 } label: {
                     Label("Merge Stack", systemImage: "square.3.layers.3d")
                         .font(.caption.weight(.semibold))
+                        .lineLimit(1)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
+                .fixedSize(horizontal: true, vertical: false)
                 .disabled(includedCount < 2)
                 .help("Align and fuse included focus slices on Metal")
             }
@@ -1656,19 +2096,34 @@ public struct ContextualGroupWorkflowHUD: View {
 
     @ViewBuilder
     private func panoramaControls(for group: PhotoGroup) -> some View {
+        ViewThatFits(in: .horizontal) {
+            panoramaControlsContent(for: group, compact: false)
+            panoramaControlsContent(for: group, compact: true)
+        }
+    }
+
+    @ViewBuilder
+    private func panoramaControlsContent(for group: PhotoGroup, compact: Bool) -> some View {
         let stitchedResult = state.panoramaResults[group.id]
 
-        HStack(spacing: 10) {
-            Label {
-                Text("Panorama · \(group.count) frames")
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .lineLimit(1)
-            } icon: {
+        HStack(spacing: compact ? 6 : 10) {
+            if compact {
                 Image(systemName: "pano")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .help("Panorama · \(group.count) frames")
+            } else {
+                Label {
+                    Text("Panorama · \(group.count) frames")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .lineLimit(1)
+                } icon: {
+                    Image(systemName: "pano")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .fixedSize(horizontal: true, vertical: false)
 
             Divider().frame(height: 14)
 
@@ -1677,15 +2132,18 @@ public struct ContextualGroupWorkflowHUD: View {
                     ProgressView(value: controller.panoramaProgress)
                         .progressViewStyle(.linear)
                         .frame(width: 68)
-                    Text(controller.panoramaStageLabel)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if !compact {
+                        Text(controller.panoramaStageLabel)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                     Button("Cancel") {
                         controller.cancelPanoramaStitch(state: state)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .accessibilityLabel("Cancel panorama stitch")
                 }
                 .fixedSize(horizontal: true, vertical: false)
             } else if let queuedJob = controller.activeOrQueuedJob(forGroupID: group.id),
@@ -1693,7 +2151,7 @@ public struct ContextualGroupWorkflowHUD: View {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
-                    Text("Queued in Background")
+                    Text(compact ? "Queued" : "Queued in Background")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1702,6 +2160,7 @@ public struct ContextualGroupWorkflowHUD: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
+                    .accessibilityLabel("Cancel queued panorama stitch")
                 }
                 .fixedSize(horizontal: true, vertical: false)
             } else {
@@ -1761,33 +2220,37 @@ public struct ContextualGroupWorkflowHUD: View {
                 panoramaAdjustButton(for: group, isRestitch: stitchedResult != nil)
 
                 if stitchedResult != nil {
-                    Button("Re-Stitch") {
-                        controller.startPanoramaStitch(group: group, state: state)
+                    if !compact {
+                        Button("Re-Stitch") {
+                            controller.startPanoramaStitch(group: group, state: state)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .help("Re-stitch panorama with current projection, horizon, and boundary warp settings")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .fixedSize()
-                    .help("Re-stitch panorama with current projection, horizon, and boundary warp settings")
 
                     saveMergedMasterButton(for: group)
                         .fixedSize(horizontal: true, vertical: false)
                 }
 
-                Button {
-                    state.flagGroupMisclassification(
-                        group,
-                        correctedKind: .burst,
-                        note: "Flagged Not a Panorama from Loupe HUD"
-                    )
-                } label: {
-                    Label("Not a Pano", systemImage: "arrow.uturn.backward.circle")
-                        .font(.caption.weight(.medium))
-                        .lineLimit(1)
+                if !compact {
+                    Button {
+                        state.flagGroupMisclassification(
+                            group,
+                            correctedKind: .burst,
+                            note: "Flagged Not a Panorama from Loupe HUD"
+                        )
+                    } label: {
+                        Label("Not a Pano", systemImage: "arrow.uturn.backward.circle")
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help("Flag misclassified panorama and convert to Burst")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .fixedSize(horizontal: true, vertical: false)
-                .help("Flag misclassified panorama and convert to Burst")
 
                 if stitchedResult == nil {
                     Button {
@@ -1844,13 +2307,16 @@ public struct ContextualGroupWorkflowHUD: View {
             HStack {
                 Label("Panorama Geometry", systemImage: "pano")
                     .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Spacer()
                 if controller.hasCustomPanoramaGeometry {
                     Button("Reset") {
-                        controller.resetPanoramaGeometry()
+                        controller.resetPanoramaGeometry(for: group.id)
                     }
                     .buttonStyle(.borderless)
                     .font(.caption)
+                    .accessibilityLabel("Reset panorama geometry settings")
                 }
                 KestrelContextualHelpButton(
                     topic: .panoramaStitching,
@@ -1866,9 +2332,15 @@ public struct ContextualGroupWorkflowHUD: View {
                 Text("Projection")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                 Picker("Projection", selection: Binding(
-                    get: { controller.panoramaProjection },
-                    set: { controller.panoramaProjection = $0 }
+                    get: { controller.panoramaAdjustSettings(for: group.id).projection },
+                    set: { newValue in
+                        var s = controller.panoramaAdjustSettings(for: group.id)
+                        s.projection = newValue
+                        controller.setPanoramaAdjustSettings(s, for: group.id)
+                    }
                 )) {
                     ForEach(PanoramaProjection.allCases) { proj in
                         Text(proj.rawValue).tag(proj)
@@ -1884,24 +2356,41 @@ public struct ContextualGroupWorkflowHUD: View {
                     Text("Horizon Level")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Spacer()
-                    Text(String(format: "%+.1f°", controller.horizonAngleDegrees))
+                    let angle = controller.panoramaAdjustSettings(for: group.id).horizonAngleDegrees
+                    Text(String(format: "%+.1f°", angle))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .onTapGesture(count: 2) {
-                            controller.horizonAngleDegrees = 0.0
+                            var s = controller.panoramaAdjustSettings(for: group.id)
+                            s.horizonAngleDegrees = 0.0
+                            controller.setPanoramaAdjustSettings(s, for: group.id)
                         }
                 }
                 Slider(
                     value: Binding(
-                        get: { controller.horizonAngleDegrees },
-                        set: { controller.horizonAngleDegrees = $0 }
+                        get: { controller.panoramaAdjustSettings(for: group.id).horizonAngleDegrees },
+                        set: { newValue in
+                            var s = controller.panoramaAdjustSettings(for: group.id)
+                            s.horizonAngleDegrees = newValue
+                            controller.setPanoramaAdjustSettings(s, for: group.id)
+                        }
                     ),
                     in: -10.0...10.0,
                     step: 0.5
                 )
                 .controlSize(.small)
                 .accessibilityLabel("Panorama horizon angle")
+                .accessibilityValue(String(format: "%+.1f degrees", controller.panoramaAdjustSettings(for: group.id).horizonAngleDegrees))
+                .accessibilityAction(named: "Reset Horizon") {
+                    var s = controller.panoramaAdjustSettings(for: group.id)
+                    s.horizonAngleDegrees = 0.0
+                    controller.setPanoramaAdjustSettings(s, for: group.id)
+                }
             }
 
             VStack(alignment: .leading, spacing: 4) {
@@ -1909,34 +2398,55 @@ public struct ContextualGroupWorkflowHUD: View {
                     Text("Boundary Warp")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     Spacer()
-                    let pct = Int((controller.panoramaBoundaryWarp * 100.0).rounded())
-                    Text(pct == 0 && controller.panoramaAutoCrop ? "Auto" : "\(pct)%")
+                    let settings = controller.panoramaAdjustSettings(for: group.id)
+                    let pct = Int((settings.boundaryWarp * 100.0).rounded())
+                    Text(pct == 0 && settings.autoCrop ? "Auto" : "\(pct)%")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .onTapGesture(count: 2) {
-                            controller.panoramaBoundaryWarp = 0.0
+                            var s = controller.panoramaAdjustSettings(for: group.id)
+                            s.boundaryWarp = 0.0
+                            controller.setPanoramaAdjustSettings(s, for: group.id)
                         }
                 }
                 Slider(
                     value: Binding(
-                        get: { controller.panoramaBoundaryWarp },
-                        set: { controller.panoramaBoundaryWarp = $0 }
+                        get: { controller.panoramaAdjustSettings(for: group.id).boundaryWarp },
+                        set: { newValue in
+                            var s = controller.panoramaAdjustSettings(for: group.id)
+                            s.boundaryWarp = newValue
+                            controller.setPanoramaAdjustSettings(s, for: group.id)
+                        }
                     ),
                     in: 0.0...1.0,
                     step: 0.01
                 )
                 .controlSize(.small)
                 .accessibilityLabel("Panorama boundary warp")
-                .accessibilityValue("\(Int((controller.panoramaBoundaryWarp * 100.0).rounded())) percent")
+                .accessibilityValue("\(Int((controller.panoramaAdjustSettings(for: group.id).boundaryWarp * 100.0).rounded())) percent")
+                .accessibilityAction(named: "Reset Boundary Warp") {
+                    var s = controller.panoramaAdjustSettings(for: group.id)
+                    s.boundaryWarp = 0.0
+                    controller.setPanoramaAdjustSettings(s, for: group.id)
+                }
             }
 
             Toggle(isOn: Binding(
-                get: { controller.panoramaAutoCrop },
-                set: { controller.panoramaAutoCrop = $0 }
+                get: { controller.panoramaAdjustSettings(for: group.id).autoCrop },
+                set: { newValue in
+                    var s = controller.panoramaAdjustSettings(for: group.id)
+                    s.autoCrop = newValue
+                    controller.setPanoramaAdjustSettings(s, for: group.id)
+                }
             )) {
                 Text("Auto-Crop Warp Borders")
                     .font(.caption)
+                    .lineLimit(1)
             }
             .toggleStyle(.checkbox)
             .controlSize(.small)
@@ -2002,7 +2512,7 @@ public struct ContextualGroupWorkflowHUD: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .help("Keep this photo as Picked and move the other \(deleteCount) \(deleteCount == 1 ? "frame" : "frames") to Recently Deleted / Trash (⌥⌫)")
+                .help("Keep only this photo and move the other \(deleteCount) \(deleteCount == 1 ? "frame" : "frames") to Recently Deleted / Trash (⌥⌫)")
                 .accessibilityLabel("Keep only this photo and delete \(deleteCount) other burst frames")
             }
         }
@@ -2058,9 +2568,9 @@ public struct ContextualGroupWorkflowHUD: View {
 
             if state.groupCount(for: .panoramas) > 0 {
                 Button {
-                    state.convertAllPanoramasInViewToBursts()
+                    controller.isConvertAllPanoramasConfirmPresented = true
                 } label: {
-                    Label("Convert All Panoramas in View to Bursts", systemImage: "arrow.uturn.backward.circle")
+                    Label("Convert All Panoramas in View to Bursts…", systemImage: "arrow.uturn.backward.circle")
                 }
             }
 
@@ -2139,11 +2649,15 @@ public struct MergedMasterCanvasOverlay: View {
                 panoramaOverlay(result: panoResult)
             }
         } else if state.selectedGroupID.flatMap({ state.panoramaResults[$0] }) == nil,
-                  let linked = state.activeLinkedMergedMasterForSelectedAsset(),
-                  linked.kind == .panorama,
-                  controller.panoramaPreviewMode(for: linked.masterID) == .alignmentMap
-                      || linked.tilePyramidDir != nil {
-            linkedPanoramaOverlay(record: linked)
+                  let linked = state.activeLinkedMergedMasterForSelectedAsset() {
+            if linked.kind == .panorama,
+               controller.panoramaPreviewMode(for: linked.masterID) == .alignmentMap
+                   || linked.tilePyramidDir != nil {
+                linkedPanoramaOverlay(record: linked)
+            } else if linked.kind == .focusBracket,
+                      state.selectedGroupID.flatMap({ state.focusStackResults[$0] }) == nil {
+                linkedFocusStackOverlay(record: linked)
+            }
         }
     }
 
@@ -2152,18 +2666,33 @@ public struct MergedMasterCanvasOverlay: View {
     @ViewBuilder
     private func focusStackOverlay(result: FocusStackResult) -> some View {
         let displayImage = result.displayPreviewImage ?? result.fusedImage
+        let previewMode = controller.focusPreviewMode(for: result.groupID)
 
         ZStack {
             Color(red: 0.118, green: 0.118, blue: 0.125)
 
-            switch controller.focusPreviewMode {
+            switch previewMode {
             case .result:
-                zoomableImage(displayImage, accessibilityLabel: "Merged focus stack result")
+                mergedViewportSurface(
+                    pyramidDirectory: nil,
+                    manifest: nil,
+                    fallbackImage: displayImage,
+                    exposureEV: state.exposureEV,
+                    focusPeaking: state.showFocusPeaking,
+                    accessibilityLabel: "Merged focus stack result"
+                )
 
             case .coverageMap:
+                let coverageImage = result.coverageMapImage
+                    ?? state.cachedArtifactImage(atPath: result.coverageMapURL?.path)
+                    ?? displayImage
                 ZStack(alignment: .topLeading) {
-                    zoomableImage(
-                        result.coverageMapImage ?? displayImage,
+                    mergedViewportSurface(
+                        pyramidDirectory: nil,
+                        manifest: nil,
+                        fallbackImage: coverageImage,
+                        exposureEV: 0.0,
+                        focusPeaking: false,
                         accessibilityLabel: "Focus stack source slice coverage map"
                     )
                     Text("Source Coverage Map · \(result.fusedSliceCount) slices")
@@ -2172,14 +2701,85 @@ public struct MergedMasterCanvasOverlay: View {
                         .padding(.vertical, 5)
                         .background(.ultraThinMaterial, in: Capsule())
                         .padding(14)
+                        .allowsHitTesting(false)
                 }
 
             case .split:
                 let beforeImage = result.referencePreviewImage
+                    ?? state.cachedArtifactImage(atPath: result.referencePreviewURL?.path)
                     ?? state.activeFallbackImage
                     ?? state.selectedAssetID.flatMap { state.thumbnails[$0] }
                     ?? displayImage
                 interactiveSplitView(before: beforeImage, after: displayImage)
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    /// Renders an exported `"Kestrel Masters"` focus stack from its persisted preview, reference
+    /// frame, and slice coverage map via the Metal viewport (with graceful fallback).
+    @ViewBuilder
+    private func linkedFocusStackOverlay(record: MergedMasterRecord) -> some View {
+        let previewMode = controller.focusPreviewMode(for: record.masterID)
+        let previewCG = state.cachedArtifactImage(atPath: record.displayPreviewPath)
+            ?? state.activeFallbackImage
+
+        ZStack(alignment: .topLeading) {
+            Color(red: 0.118, green: 0.118, blue: 0.125)
+
+            switch previewMode {
+            case .result:
+                mergedViewportSurface(
+                    pyramidDirectory: nil,
+                    manifest: nil,
+                    fallbackImage: previewCG,
+                    exposureEV: state.exposureEV,
+                    focusPeaking: state.showFocusPeaking,
+                    accessibilityLabel: "Exported focus stack result"
+                )
+
+                Text("Focus Stack · \(record.fusedSliceCount) slices · \(record.pixelWidth) × \(record.pixelHeight)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(14)
+                    .allowsHitTesting(false)
+
+            case .coverageMap:
+                let coverageCG = state.cachedArtifactImage(atPath: record.coverageMapPath) ?? previewCG
+                mergedViewportSurface(
+                    pyramidDirectory: nil,
+                    manifest: nil,
+                    fallbackImage: coverageCG,
+                    exposureEV: 0.0,
+                    focusPeaking: false,
+                    accessibilityLabel: "Focus stack source slice coverage map"
+                )
+
+                Text("Source Coverage Map · \(record.fusedSliceCount) slices")
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(14)
+                    .allowsHitTesting(false)
+
+            case .split:
+                let referencePath = ContextualGroupWorkflowHUD.inferredReferencePreviewURL(for: record)?.path
+                if let afterCG = previewCG,
+                   let beforeCG = state.cachedArtifactImage(atPath: referencePath) ?? previewCG {
+                    interactiveSplitView(before: beforeCG, after: afterCG)
+                } else {
+                    mergedViewportSurface(
+                        pyramidDirectory: nil,
+                        manifest: nil,
+                        fallbackImage: previewCG,
+                        exposureEV: state.exposureEV,
+                        focusPeaking: state.showFocusPeaking,
+                        accessibilityLabel: "Exported focus stack result"
+                    )
+                }
             }
         }
         .environment(\.colorScheme, .dark)
@@ -2191,10 +2791,10 @@ public struct MergedMasterCanvasOverlay: View {
             let clamped = max(0.05, min(0.95, controller.splitPosition))
             let dividerX = width * clamped
             let handleExcludedRect = CGRect(
-                x: dividerX - 20,
-                y: (geo.size.height * 0.5) - 20,
-                width: 40,
-                height: 40
+                x: dividerX - 18,
+                y: 0,
+                width: 36,
+                height: geo.size.height
             )
 
             ZStack {
@@ -2216,7 +2816,39 @@ public struct MergedMasterCanvasOverlay: View {
                 }
                 .allowsHitTesting(false)
 
-                // Vertical split hairline & interactive drag handle.
+                // Full-height transparent drag strip + vertical hairline & handle.
+                Rectangle()
+                    .fill(Color.clear)
+                    .frame(width: 36, height: geo.size.height)
+                    .contentShape(Rectangle())
+                    .position(x: dividerX, y: geo.size.height / 2)
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                controller.splitPosition = max(0.05, min(0.95, value.location.x / width))
+                            }
+                    )
+                    .onHover { hovering in
+                        controller.updateSplitDividerHoverCursor(hovering: hovering)
+                    }
+                    .onDisappear {
+                        controller.updateSplitDividerHoverCursor(hovering: false)
+                    }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Before and after split divider")
+                    .accessibilityValue("\(Int((clamped * 100).rounded())) percent")
+                    .accessibilityHint("Drag left or right to compare original slice and merged result")
+                    .accessibilityAdjustableAction { direction in
+                        switch direction {
+                        case .increment:
+                            controller.splitPosition = min(0.95, controller.splitPosition + 0.05)
+                        case .decrement:
+                            controller.splitPosition = max(0.05, controller.splitPosition - 0.05)
+                        @unknown default:
+                            break
+                        }
+                    }
+
                 Rectangle()
                     .fill(Color.white.opacity(0.9))
                     .frame(width: 1.5, height: geo.size.height)
@@ -2238,14 +2870,7 @@ public struct MergedMasterCanvasOverlay: View {
                         .foregroundStyle(.white)
                 }
                 .position(x: dividerX, y: geo.size.height / 2)
-                .gesture(
-                    DragGesture(minimumDistance: 0)
-                        .onChanged { value in
-                            controller.splitPosition = max(0.05, min(0.95, value.location.x / width))
-                        }
-                )
-                .accessibilityLabel("Before and after split divider")
-                .accessibilityValue("\(Int((clamped * 100).rounded())) percent")
+                .allowsHitTesting(false)
 
                 VStack {
                     HStack {
@@ -2272,7 +2897,7 @@ public struct MergedMasterCanvasOverlay: View {
     // MARK: - Stitched Panorama Result & Diagnostic Alignment Map
 
     @ViewBuilder
-    private func panoramaViewportSurface(
+    private func mergedViewportSurface(
         pyramidDirectory: URL?,
         manifest: PanoramaTilePyramidManifest?,
         fallbackImage: CGImage?,
@@ -2324,7 +2949,7 @@ public struct MergedMasterCanvasOverlay: View {
                 let manifest = state.manifestForTilePyramid(at: pyramidURL)
                 let fallbackCG = result.displayPreviewImage ?? result.stitchedImage
 
-                panoramaViewportSurface(
+                mergedViewportSurface(
                     pyramidDirectory: pyramidURL,
                     manifest: manifest,
                     fallbackImage: fallbackCG,
@@ -2348,7 +2973,7 @@ public struct MergedMasterCanvasOverlay: View {
                     ?? result.displayPreviewImage
                     ?? result.stitchedImage
 
-                panoramaViewportSurface(
+                mergedViewportSurface(
                     pyramidDirectory: nil,
                     manifest: nil,
                     fallbackImage: alignmentCG,
@@ -2392,7 +3017,7 @@ public struct MergedMasterCanvasOverlay: View {
                 let fallbackCG = state.cachedArtifactImage(atPath: record.displayPreviewPath)
                     ?? state.activeFallbackImage
 
-                panoramaViewportSurface(
+                mergedViewportSurface(
                     pyramidDirectory: pyramidURL,
                     manifest: manifest,
                     fallbackImage: fallbackCG,
@@ -2414,7 +3039,7 @@ public struct MergedMasterCanvasOverlay: View {
                     ?? state.cachedArtifactImage(atPath: record.displayPreviewPath)
                     ?? state.activeFallbackImage
 
-                panoramaViewportSurface(
+                mergedViewportSurface(
                     pyramidDirectory: nil,
                     manifest: nil,
                     fallbackImage: alignmentCG,

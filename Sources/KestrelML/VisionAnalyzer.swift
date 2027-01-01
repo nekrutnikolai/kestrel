@@ -21,40 +21,14 @@ public struct SceneClassification: Hashable, Sendable {
 }
 
 /// Phase 0/1 Apple Neural Engine and Accelerate wrapper for subject-aware burst ranking,
-/// coarse wildlife/scene gating, and perceptual embeddings.
+/// foreground instance bounds, and perceptual embeddings.
 ///
-/// Uses `VNGenerateForegroundInstanceMaskRequest`, `VNClassifyImageRequest`, and
-/// `VNGenerateImageFeaturePrintRequest`. `VNRecognizeAnimalsRequest` is intentionally avoided
-/// because macOS only detects domestic cats and dogs.
+/// Uses `VNGenerateForegroundInstanceMaskRequest` and `VNGenerateImageFeaturePrintRequest`.
+/// `VNRecognizeAnimalsRequest` is intentionally avoided for general wildlife because macOS
+/// only detects domestic cats and dogs.
 public struct VisionAnalyzer: Sendable {
     /// Creates a stateless Vision and Accelerate analyzer.
     public init() {}
-
-    /// Runs coarse ANE image classification for wildlife/scene gating (e.g., domestic dog vs wildlife).
-    ///
-    /// Args:
-    ///   cgImage: Input image to classify on the Apple Neural Engine.
-    ///   minConfidence: Minimum confidence threshold in `[0, 1]`.
-    ///   limit: Maximum number of top labels to return.
-    ///
-    /// Returns:
-    ///   Top `SceneClassification` observations sorted by descending confidence.
-    ///
-    /// Throws:
-    ///   Vision framework execution errors.
-    public func classifyScene(in cgImage: CGImage, minConfidence: Float = 0.25, limit: Int = 8) throws -> [SceneClassification] {
-        try autoreleasepool {
-            let request = VNClassifyImageRequest()
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            try handler.perform([request])
-
-            guard let observations = request.results else { return [] }
-            return observations
-                .filter { $0.confidence >= minConfidence }
-                .prefix(limit)
-                .map { SceneClassification(identifier: $0.identifier, confidence: $0.confidence) }
-        }
-    }
 
     /// Generates an Apple Neural Engine feature print for burst and scene similarity grouping.
     ///
@@ -75,44 +49,7 @@ public struct VisionAnalyzer: Sendable {
         }
     }
 
-    /// Counts distinct foreground subject instances detected by the Apple Neural Engine.
-    ///
-    /// Args:
-    ///   cgImage: Input preview image.
-    ///
-    /// Returns:
-    ///   Number of foreground subject instances found (`0` if none).
-    ///
-    /// Throws:
-    ///   Vision framework execution errors.
-    public func foregroundInstanceCount(in cgImage: CGImage) throws -> Int {
-        try autoreleasepool {
-            let request = VNGenerateForegroundInstanceMaskRequest()
-            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-            try handler.perform([request])
-            return request.results?.first?.allInstances.count ?? 0
-        }
-    }
-
-    /// Computes a subject-masked, luminance-normalized sharpness score for burst "Best Shot" ranking.
-    ///
-    /// Attempts ANE foreground-instance segmentation (`VNGenerateForegroundInstanceMaskRequest`) first
-    /// so sharp background branches do not outscore a slightly softer wildlife subject, falling back
-    /// to center-weighted ROI sharpness when no distinct foreground mask is available.
-    ///
-    /// Args:
-    ///   cgImage: Tier 1 preview `CGImage` for a burst frame.
-    ///
-    /// Returns:
-    ///   Luminance-normalized Sobel gradient energy inside the subject mask (higher means sharper).
-    public func scoreSubjectSharpness(of cgImage: CGImage) -> Double {
-        if let maskBounds = extractForegroundNormalizedBounds(from: cgImage) {
-            return estimateSharpness(of: cgImage, roiNormalized: maskBounds)
-        }
-        return estimateSharpness(of: cgImage, roiNormalized: nil)
-    }
-
-    /// Computes luminance-normalized Sobel gradient sharpness inside an optional normalized ROI using Accelerate `vImage`.
+    /// Computes luminance-normalized Sobel gradient sharpness inside an optional normalized ROI using Accelerate `vDSP`.
     ///
     /// Args:
     ///   cgImage: Input image to evaluate.
@@ -121,22 +58,23 @@ public struct VisionAnalyzer: Sendable {
     /// Returns:
     ///   Luminance-normalized mean squared Sobel gradient magnitude (higher values indicate sharper focus).
     public func estimateSharpness(of cgImage: CGImage, roiNormalized: CGRect? = nil) -> Double {
-        let targetW = min(max(cgImage.width, 8), 512)
-        let targetH = max(8, Int((Double(cgImage.height) * Double(targetW) / Double(max(1, cgImage.width))).rounded()))
-        var pixels = [UInt8](repeating: 0, count: targetW * targetH)
-        let graySpace = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: targetW,
-            height: targetH,
-            bitsPerComponent: 8,
-            bytesPerRow: targetW,
-            space: graySpace,
-            bitmapInfo: CGImageAlphaInfo.none.rawValue
-        ) else { return 0 }
+        guard let buffer = Self.makeAspectPreservingGrayscaleBuffer(from: cgImage, maxEdge: 512) else {
+            return 0
+        }
+        return estimateSharpness(from: buffer, roiNormalized: roiNormalized)
+    }
 
-        ctx.interpolationQuality = .medium
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+    /// Computes luminance-normalized finite-difference gradient sharpness directly on a pre-rasterized
+    /// float grayscale buffer so multi-metric burst ranking avoids redundant `CGContext` allocations.
+    internal func estimateSharpness(
+        from buffer: WorkingGrayscaleBuffer,
+        roiNormalized: CGRect? = nil
+    ) -> Double {
+        let targetW = buffer.width
+        let targetH = buffer.height
+        guard targetW >= 3, targetH >= 3, buffer.pixels.count == targetW * targetH else {
+            return 0
+        }
 
         let rect = roiNormalized ?? CGRect(x: 0.15, y: 0.15, width: 0.70, height: 0.70)
         let minX = max(1, Int(rect.minX * Double(targetW)))
@@ -145,10 +83,6 @@ public struct VisionAnalyzer: Sendable {
         let maxY = min(targetH - 2, Int(rect.maxY * Double(targetH)))
         guard maxX > minX, maxY > minY else { return 0 }
 
-        // Convert ROI luminance to Float and compute vectorized row/col finite differences via vDSP.
-        var floatPixels = [Float](repeating: 0, count: targetW * targetH)
-        vDSP_vfltu8(pixels, 1, &floatPixels, 1, vDSP_Length(pixels.count))
-
         let roiWidth = maxX - minX + 1
         var sumGradSq: Float = 0
         var sumLuma: Float = 0
@@ -156,7 +90,7 @@ public struct VisionAnalyzer: Sendable {
         var gxBuf = [Float](repeating: 0, count: roiWidth)
         var gyBuf = [Float](repeating: 0, count: roiWidth)
 
-        floatPixels.withUnsafeBufferPointer { ptr in
+        buffer.pixels.withUnsafeBufferPointer { ptr in
             guard let base = ptr.baseAddress else { return }
             for y in minY...maxY {
                 let rowCenter = base + y * targetW + minX
@@ -189,58 +123,163 @@ public struct VisionAnalyzer: Sendable {
         return meanGradSq * (128.0 / meanLuma)
     }
 
-    private func extractForegroundNormalizedBounds(from cgImage: CGImage) -> CGRect? {
+    /// Rasterizes `cgImage` into an aspect-preserving float grayscale buffer clamped to `max(w, h) <= maxEdge`.
+    internal static func makeAspectPreservingGrayscaleBuffer(
+        from cgImage: CGImage,
+        maxEdge: Int = 512
+    ) -> WorkingGrayscaleBuffer? {
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else { return nil }
+
+        let clampedMax = max(16, maxEdge)
+        let scale = min(1.0, Double(clampedMax) / Double(max(srcW, srcH)))
+        let targetW = max(8, min(clampedMax, Int((Double(srcW) * scale).rounded())))
+        let targetH = max(8, min(clampedMax, Int((Double(srcH) * scale).rounded())))
+
+        var pixels = [UInt8](repeating: 0, count: targetW * targetH)
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        guard let ctx = CGContext(
+            data: &pixels,
+            width: targetW,
+            height: targetH,
+            bitsPerComponent: 8,
+            bytesPerRow: targetW,
+            space: graySpace,
+            bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.interpolationQuality = .medium
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: targetW, height: targetH))
+
+        var floatPixels = [Float](repeating: 0, count: targetW * targetH)
+        vDSP_vfltu8(pixels, 1, &floatPixels, 1, vDSP_Length(pixels.count))
+        return WorkingGrayscaleBuffer(width: targetW, height: targetH, pixels: floatPixels)
+    }
+
+    /// Extracts normalized top-left bounding rectangles directly from `obs.instanceMask` in a single
+    /// CPU scan without calling `generateMaskedImage(...)`, avoiding up to 5 IOSurface allocations per photo.
+    internal static func extractForegroundBounds(
+        from obs: VNInstanceMaskObservation,
+        minArea: Double = 0.0025,
+        maxArea: Double = 0.95,
+        maxIndividualInstances: Int = 4
+    ) -> (individual: [CGRect], combined: CGRect?) {
+        let allInstances = obs.allInstances
+        guard !allInstances.isEmpty else { return ([], nil) }
+
+        let maskBuffer = obs.instanceMask
+        guard CVPixelBufferGetPixelFormatType(maskBuffer) == kCVPixelFormatType_OneComponent8 else {
+            return ([], nil)
+        }
+
+        CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
+
+        let w = CVPixelBufferGetWidth(maskBuffer)
+        let h = CVPixelBufferGetHeight(maskBuffer)
+        let bpr = CVPixelBufferGetBytesPerRow(maskBuffer)
+        guard w >= 8, h >= 8,
+              let base = CVPixelBufferGetBaseAddress(maskBuffer)?.assumingMemoryBound(to: UInt8.self) else {
+            return ([], nil)
+        }
+
+        let trackedInstances = maxIndividualInstances > 0
+            ? Array(allInstances.prefix(maxIndividualInstances)).filter { $0 > 0 && $0 < 256 }
+            : []
+        var slotForLabel = [Int8](repeating: -1, count: 256)
+        for (slot, instanceID) in trackedInstances.enumerated() {
+            slotForLabel[instanceID] = Int8(slot)
+        }
+
+        let trackedCount = trackedInstances.count
+        var instMinX = [Int](repeating: w, count: trackedCount)
+        var instMinY = [Int](repeating: h, count: trackedCount)
+        var instMaxX = [Int](repeating: -1, count: trackedCount)
+        var instMaxY = [Int](repeating: -1, count: trackedCount)
+
+        var combMinX = w
+        var combMinY = h
+        var combMaxX = -1
+        var combMaxY = -1
+
+        let step = max(1, min(w, h) / 256)
+        for y in stride(from: 0, to: h, by: step) {
+            let row = base + y * bpr
+            for x in stride(from: 0, to: w, by: step) {
+                let label = row[x]
+                guard label != 0 else { continue }
+                if x < combMinX { combMinX = x }
+                if x > combMaxX { combMaxX = x }
+                if y < combMinY { combMinY = y }
+                if y > combMaxY { combMaxY = y }
+
+                let slot = Int(slotForLabel[Int(label)])
+                if slot >= 0 {
+                    if x < instMinX[slot] { instMinX[slot] = x }
+                    if x > instMaxX[slot] { instMaxX[slot] = x }
+                    if y < instMinY[slot] { instMinY[slot] = y }
+                    if y > instMaxY[slot] { instMaxY[slot] = y }
+                }
+            }
+        }
+
+        func makeNormalizedRect(minX: Int, minY: Int, maxX: Int, maxY: Int) -> CGRect? {
+            guard maxX >= minX, maxY >= minY else { return nil }
+            let nx = Double(minX) / Double(w)
+            let ny = Double(minY) / Double(h)
+            let nw = min(1.0 - nx, Double(maxX - minX + step) / Double(w))
+            let nh = min(1.0 - ny, Double(maxY - minY + step) / Double(h))
+            let area = nw * nh
+            guard area >= minArea, area <= maxArea else { return nil }
+            return CGRect(x: nx, y: ny, width: nw, height: nh)
+        }
+
+        var individual: [CGRect] = []
+        individual.reserveCapacity(trackedCount)
+        for slot in 0..<trackedCount {
+            if let rect = makeNormalizedRect(
+                minX: instMinX[slot],
+                minY: instMinY[slot],
+                maxX: instMaxX[slot],
+                maxY: instMaxY[slot]
+            ) {
+                individual.append(rect)
+            }
+        }
+
+        let combined = makeNormalizedRect(
+            minX: combMinX,
+            minY: combMinY,
+            maxX: combMaxX,
+            maxY: combMaxY
+        )
+
+        return (individual, combined)
+    }
+
+    /// Runs `VNGenerateForegroundInstanceMaskRequest` and returns the combined normalized top-left
+    /// foreground subject bounds directly from `obs.instanceMask`.
+    internal static func extractCombinedForegroundBounds(
+        from cgImage: CGImage,
+        minArea: Double = 0.015,
+        maxArea: Double = 0.95
+    ) -> CGRect? {
         autoreleasepool {
             let request = VNGenerateForegroundInstanceMaskRequest()
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             guard (try? handler.perform([request])) != nil,
-                  let obs = request.results?.first,
-                  !obs.allInstances.isEmpty,
-                  let maskBuffer = try? obs.generateMaskedImage(
-                      ofInstances: obs.allInstances,
-                      from: handler,
-                      croppedToInstancesExtent: false
-                  ) else {
+                  let obs = request.results?.first else {
                 return nil
             }
-
-            CVPixelBufferLockBaseAddress(maskBuffer, .readOnly)
-            defer { CVPixelBufferUnlockBaseAddress(maskBuffer, .readOnly) }
-
-            let w = CVPixelBufferGetWidth(maskBuffer)
-            let h = CVPixelBufferGetHeight(maskBuffer)
-            let bpr = CVPixelBufferGetBytesPerRow(maskBuffer)
-            guard w >= 8, h >= 8, let base = CVPixelBufferGetBaseAddress(maskBuffer)?.assumingMemoryBound(to: UInt8.self) else {
-                return nil
-            }
-
-            var minX = w, minY = h, maxX = -1, maxY = -1
-            let step = max(1, min(w, h) / 128)
-            // Alpha channel in BGRA8 pixel buffer is offset +3.
-            for y in stride(from: 0, to: h, by: step) {
-                let row = base + y * bpr
-                for x in stride(from: 0, to: w, by: step) {
-                    if row[x * 4 + 3] > 32 {
-                        if x < minX { minX = x }
-                        if x > maxX { maxX = x }
-                        if y < minY { minY = y }
-                        if y > maxY { maxY = y }
-                    }
-                }
-            }
-
-            guard maxX > minX, maxY > minY else { return nil }
-            let boxW = Double(maxX - minX) / Double(w)
-            let boxH = Double(maxY - minY) / Double(h)
-            // Ignore tiny noise specks (<1.5% area) or full-frame masks (>95% area).
-            guard boxW * boxH >= 0.015, boxW * boxH <= 0.95 else { return nil }
-
-            return CGRect(
-                x: max(0.0, Double(minX) / Double(w) - 0.03),
-                y: max(0.0, Double(minY) / Double(h) - 0.03),
-                width: min(1.0, boxW + 0.06),
-                height: min(1.0, boxH + 0.06)
-            )
+            return extractForegroundBounds(
+                from: obs,
+                minArea: minArea,
+                maxArea: maxArea,
+                maxIndividualInstances: 0
+            ).combined
         }
     }
 }

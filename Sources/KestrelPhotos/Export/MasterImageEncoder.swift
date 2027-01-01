@@ -3,6 +3,7 @@ import Foundation
 import ImageIO
 import KestrelCore
 import UniformTypeIdentifiers
+import os
 
 /// Output description produced after encoding a `MergedMasterExportItem` to disk.
 public struct EncodedMasterResult: Sendable {
@@ -307,12 +308,18 @@ public enum MasterImageEncoder {
             if let captureDate = meta.captureDate {
                 let exifDate = formatEXIFDateTime(captureDate)
                 let subsec = formatSubseconds(captureDate)
+                let offset = formatTimezoneOffset(for: captureDate)
                 tiff[kCGImagePropertyTIFFDateTime] = exifDate
                 exif[kCGImagePropertyExifDateTimeOriginal] = exifDate
                 exif[kCGImagePropertyExifSubsecTimeOriginal] = subsec
+                exif[kCGImagePropertyExifOffsetTimeOriginal] = offset
+                exif[kCGImagePropertyExifOffsetTime] = offset
             }
             if let focalLength = meta.focalLengthMM, focalLength.isFinite, focalLength > 0 {
                 exif[kCGImagePropertyExifFocalLength] = focalLength
+            }
+            if let focal35 = meta.focalLength35mmEquivalent, focal35.isFinite, focal35 > 0 {
+                exif[kCGImagePropertyExifFocalLenIn35mmFilm] = Int(focal35.rounded())
             }
             if let aperture = meta.apertureFNumber, aperture.isFinite, aperture > 0 {
                 exif[kCGImagePropertyExifFNumber] = aperture
@@ -334,8 +341,8 @@ public enum MasterImageEncoder {
                     kCGImagePropertyGPSLongitudeRef: lon >= 0 ? "E" : "W"
                 ]
                 if let gpsDate = meta.gpsTimestamp {
-                    gps[kCGImagePropertyGPSDateStamp] = formatUTCDate(gpsDate, pattern: "yyyy:MM:dd")
-                    gps[kCGImagePropertyGPSTimeStamp] = formatUTCDate(gpsDate, pattern: "HH:mm:ss")
+                    gps[kCGImagePropertyGPSDateStamp] = formatUTCDateStamp(gpsDate)
+                    gps[kCGImagePropertyGPSTimeStamp] = formatUTCTimeStamp(gpsDate)
                 }
                 root[kCGImagePropertyGPSDictionary] = gps
             }
@@ -426,8 +433,18 @@ public enum MasterImageEncoder {
         utType: UTType,
         properties: [CFString: Any]
     ) -> Bool {
+        let ext = url.pathExtension.isEmpty ? "tmp" : url.pathExtension
+        let stagedURL = url.deletingLastPathComponent()
+            .appendingPathComponent(".kestrel-enc-\(UUID().uuidString).\(ext)")
+        let fm = FileManager.default
+        defer {
+            if fm.fileExists(atPath: stagedURL.path) {
+                try? fm.removeItem(at: stagedURL)
+            }
+        }
+
         guard let destination = CGImageDestinationCreateWithURL(
-            url as CFURL,
+            stagedURL as CFURL,
             utType.identifier as CFString,
             1,
             nil
@@ -436,7 +453,6 @@ public enum MasterImageEncoder {
         }
         CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
         guard CGImageDestinationFinalize(destination) else {
-            try? FileManager.default.removeItem(at: url)
             return false
         }
 
@@ -444,17 +460,30 @@ public enum MasterImageEncoder {
         // Hardware HEIC encoders above hardware dimension limits can return true from finalize while
         // producing a corrupt 0 x 0 container.
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let imageSource = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary),
+        guard let imageSource = CGImageSourceCreateWithURL(stagedURL as CFURL, sourceOptions as CFDictionary),
               CGImageSourceGetCount(imageSource) > 0,
               let writtenProperties = CGImageSourceCopyPropertiesAtIndex(imageSource, 0, nil) as NSDictionary?,
               let pixelWidth = (writtenProperties[kCGImagePropertyPixelWidth as String] as? NSNumber)?.intValue,
               let pixelHeight = (writtenProperties[kCGImagePropertyPixelHeight as String] as? NSNumber)?.intValue,
               pixelWidth > 0,
               pixelHeight > 0 else {
-            try? FileManager.default.removeItem(at: url)
             return false
         }
-        return true
+
+        do {
+            if fm.fileExists(atPath: url.path) {
+                _ = try fm.replaceItemAt(url, withItemAt: stagedURL)
+            } else {
+                try fm.moveItem(at: stagedURL, to: url)
+            }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private static func hasAlphaChannel(_ image: CGImage) -> Bool {
+        image.alphaInfo != .none && image.alphaInfo != .noneSkipFirst && image.alphaInfo != .noneSkipLast
     }
 
     private static func prepareDisplayP3Image(
@@ -466,11 +495,11 @@ public enum MasterImageEncoder {
             return nil
         }
 
+        let sourceHasAlpha = hasAlphaChannel(source)
         // Preserve source directly when color space, bit depth, and alpha contract already match.
         if source.colorSpace?.name == CGColorSpace.displayP3,
            source.bitsPerComponent == targetBitsPerComponent {
-            let hasAlpha = source.alphaInfo != .none && source.alphaInfo != .noneSkipFirst && source.alphaInfo != .noneSkipLast
-            if allowAlpha || !hasAlpha {
+            if allowAlpha || !sourceHasAlpha {
                 return source
             }
         }
@@ -479,7 +508,9 @@ public enum MasterImageEncoder {
         let height = source.height
         guard width > 0, height > 0 else { return nil }
 
-        let alphaInfo: CGImageAlphaInfo = allowAlpha ? .premultipliedLast : .noneSkipLast
+        // Match source alpha instead of promoting opaque RGB images to RGBA (+33% disk bloat).
+        let includeAlpha = allowAlpha && sourceHasAlpha
+        let alphaInfo: CGImageAlphaInfo = includeAlpha ? .premultipliedLast : .noneSkipLast
         let bitmapInfo: CGBitmapInfo
         if targetBitsPerComponent == 16 {
             bitmapInfo = CGBitmapInfo(rawValue: alphaInfo.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
@@ -528,12 +559,42 @@ public enum MasterImageEncoder {
         return url.deletingPathExtension().appendingPathExtension(ext)
     }
 
+    private struct SharedFormatters: @unchecked Sendable {
+        let exifDateTime: DateFormatter
+        let utcDateStamp: DateFormatter
+        let utcTimeStamp: DateFormatter
+
+        static func makeDefault() -> SharedFormatters {
+            let exif = DateFormatter()
+            exif.locale = Locale(identifier: "en_US_POSIX")
+            exif.timeZone = TimeZone.current
+            exif.dateFormat = "yyyy:MM:dd HH:mm:ss"
+
+            let gpsDate = DateFormatter()
+            gpsDate.locale = Locale(identifier: "en_US_POSIX")
+            gpsDate.timeZone = TimeZone(secondsFromGMT: 0)
+            gpsDate.dateFormat = "yyyy:MM:dd"
+
+            let gpsTime = DateFormatter()
+            gpsTime.locale = Locale(identifier: "en_US_POSIX")
+            gpsTime.timeZone = TimeZone(secondsFromGMT: 0)
+            gpsTime.dateFormat = "HH:mm:ss"
+
+            return SharedFormatters(
+                exifDateTime: exif,
+                utcDateStamp: gpsDate,
+                utcTimeStamp: gpsTime
+            )
+        }
+    }
+
+    private static let formatterLock = OSAllocatedUnfairLock(initialState: SharedFormatters.makeDefault())
+
     private static func formatEXIFDateTime(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone.current
-        formatter.dateFormat = "yyyy:MM:dd HH:mm:ss"
-        return formatter.string(from: date)
+        formatterLock.withLock { state in
+            state.exifDateTime.timeZone = TimeZone.current
+            return state.exifDateTime.string(from: date)
+        }
     }
 
     private static func formatSubseconds(_ date: Date) -> String {
@@ -542,11 +603,20 @@ public enum MasterImageEncoder {
         return String(format: "%03d", millis)
     }
 
-    private static func formatUTCDate(_ date: Date, pattern: String) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = pattern
-        return formatter.string(from: date)
+    private static func formatTimezoneOffset(for date: Date) -> String {
+        let totalSeconds = TimeZone.current.secondsFromGMT(for: date)
+        let sign = totalSeconds >= 0 ? "+" : "-"
+        let absSeconds = abs(totalSeconds)
+        let hours = absSeconds / 3_600
+        let minutes = (absSeconds % 3_600) / 60
+        return String(format: "%@%02d:%02d", sign, hours, minutes)
+    }
+
+    private static func formatUTCDateStamp(_ date: Date) -> String {
+        formatterLock.withLock { $0.utcDateStamp.string(from: date) }
+    }
+
+    private static func formatUTCTimeStamp(_ date: Date) -> String {
+        formatterLock.withLock { $0.utcTimeStamp.string(from: date) }
     }
 }

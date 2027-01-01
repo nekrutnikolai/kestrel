@@ -429,8 +429,8 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             displayPreviewImage = nil
         }
 
-        // Build a disk-backed deep-zoom tile pyramid while `finalImage` is still hot in memory so
-        // ultra-wide panoramas (> 4,096 px) pan and zoom smoothly at true 1:1 native resolution.
+        // Build a disk-backed deep-zoom tile pyramid off `@MainActor` while `finalImage` is still hot
+        // in memory so ultra-wide panoramas (> 4,096 px) pan and zoom smoothly at true 1:1 native resolution.
         var tilePyramidURL: URL?
         if max(finalImage.width, finalImage.height) > Self.minTiledPyramidDimension {
             try Task.checkCancellation()
@@ -438,8 +438,11 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             let pyramidDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("kestrel-pano-tiles-\(UUID().uuidString)", isDirectory: true)
             do {
-                _ = try PanoramaTilePyramid.buildPyramid(from: finalImage, into: pyramidDir)
+                _ = try await PanoramaTilePyramid.buildPyramidAsync(from: finalImage, into: pyramidDir)
                 tilePyramidURL = pyramidDir
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: pyramidDir)
+                throw CancellationError()
             } catch {
                 try? FileManager.default.removeItem(at: pyramidDir)
             }
@@ -447,7 +450,8 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
 
         // Render diagnostic Alignment & Matched-Features Viewer overlay matching final warp & crop.
         // Reuse the already-downscaled 8-bit Display P3 preview when available to avoid re-rasterizing
-        // the full-resolution 16-bit master a second time.
+        // the full-resolution 16-bit master a second time, passing exact native full dimensions so
+        // seam lines, frame footprints, and RANSAC inlier dots project accurately onto the preview.
         try Task.checkCancellation()
         onProgress("Rendering Alignment Map", 0.98)
         let alignmentOverlay = PanoramaAlignmentMapRenderer.render(
@@ -456,7 +460,9 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             seamMap: seamMap,
             registration: registration,
             boundaryWarpField: boundaryWarpField,
-            cropOrigin: cropOrigin
+            cropOrigin: cropOrigin,
+            fullWidth: finalImage.width,
+            fullHeight: finalImage.height
         )
 
         let elapsed = CFAbsoluteTimeGetCurrent() - startTime
@@ -502,14 +508,53 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
         }
     }
 
-    /// Wraps a tightly packed 16-bit Display P3 RGBA pixel array into an immutable `CGImage`.
+    /// Immutable reference-counted holder keeping a 16-bit RGBA pixel buffer alive for a zero-copy
+    /// `CGDataProvider` without duplicating multi-gigabyte panorama pixel buffers.
+    private final class OwnedUInt16PixelBuffer: @unchecked Sendable {
+        let pixels: [UInt16]
+        let baseAddress: UnsafeRawPointer
+        let byteCount: Int
+
+        init?(_ pixels: [UInt16], minimumBytes: Int) {
+            let totalBytes = pixels.count * MemoryLayout<UInt16>.stride
+            guard totalBytes >= minimumBytes, minimumBytes > 0 else { return nil }
+            self.pixels = pixels
+            self.byteCount = minimumBytes
+            guard let ptr = self.pixels.withUnsafeBytes({ $0.baseAddress }) else {
+                return nil
+            }
+            self.baseAddress = ptr
+        }
+    }
+
+    /// Wraps a tightly packed 16-bit Display P3 RGBA pixel array into an immutable `CGImage`
+    /// zero-copy via `CGDataProvider(dataInfo:data:size:releaseData:)`.
     private func makeDisplayP3CGImage16(rgba16: [UInt16], width: Int, height: Int) throws -> CGImage {
         try autoreleasepool {
+            guard width > 0, height > 0 else {
+                throw PanoramaError.invalidCanvasBounds(width: width, height: height)
+            }
+            let bytesPerRow = width * 8
+            let expectedBytes = bytesPerRow * height
+            guard let box = OwnedUInt16PixelBuffer(rgba16, minimumBytes: expectedBytes) else {
+                throw PanoramaError.renderFailed("Insufficient 16-bit pixel buffer for stitched panorama (\(width) × \(height)).")
+            }
+
             let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-            let data = rgba16.withUnsafeBytes { Data($0) }
-            guard let provider = CGDataProvider(data: data as CFData) else {
+            let unmanaged = Unmanaged.passRetained(box)
+            guard let provider = CGDataProvider(
+                dataInfo: unmanaged.toOpaque(),
+                data: box.baseAddress,
+                size: box.byteCount,
+                releaseData: { info, _, _ in
+                    guard let info else { return }
+                    Unmanaged<OwnedUInt16PixelBuffer>.fromOpaque(info).release()
+                }
+            ) else {
+                unmanaged.release()
                 throw PanoramaError.renderFailed("Unable to create 16-bit CGDataProvider for stitched panorama.")
             }
+
             let bitmapInfo = CGBitmapInfo(
                 rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
             )
@@ -518,7 +563,7 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
                 height: height,
                 bitsPerComponent: 16,
                 bitsPerPixel: 64,
-                bytesPerRow: width * 8,
+                bytesPerRow: bytesPerRow,
                 space: colorSpace,
                 bitmapInfo: bitmapInfo,
                 provider: provider,
@@ -535,67 +580,11 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
     /// Rasterizes a stitched panorama into a CoreAnimation-safe (`<= maxDimension` px) 8-bit
     /// Display P3 premultiplied RGBA `CGImage` for responsive GPU viewport display, preserving
     /// exact aspect ratio.
-    ///
-    /// macOS `WindowServer` / `CALayer` can reject single layer textures wider than `8,192 px`
-    /// (rendering an opaque black quad), and 16-bit stitched masters retain substantial memory
-    /// when kept in Loupe. Follows Apple Human Interface Guidelines
-    /// (`https://developer.apple.com/design/human-interface-guidelines`) so interactive panning
-    /// and zooming stay smooth and color-accurate while `stitchedImage` retains every native
-    /// 16-bit sensor pixel.
-    ///
-    /// Args:
-    ///   source: Full-resolution stitched `CGImage` master.
-    ///   maxDimension: Maximum allowed width or height in pixels (default `maxDisplayPreviewDimension`,
-    ///     `8_192`, safely within macOS CoreAnimation / `CALayer` limits).
-    ///
-    /// Returns:
-    ///   An 8-bit Display P3 premultiplied RGBA `CGImage` capped at `maxDimension`, or `nil` if
-    ///   `source` is already `<= maxDimension` and `<= 8` bits per component (or context creation fails).
     private static func makeDisplayPreviewImage(
         from source: CGImage,
         maxDimension: Int = maxDisplayPreviewDimension
     ) -> CGImage? {
-        let srcW = source.width
-        let srcH = source.height
-        let maxSide = max(srcW, srcH)
-        guard maxDimension > 0, srcW > 0, srcH > 0 else {
-            return nil
-        }
-        guard maxSide > maxDimension || source.bitsPerComponent > 8 else {
-            return nil
-        }
-
-        let dstW: Int
-        let dstH: Int
-        if maxSide > maxDimension {
-            let scale = Double(maxDimension) / Double(maxSide)
-            dstW = max(1, min(maxDimension, Int((Double(srcW) * scale).rounded())))
-            dstH = max(1, min(maxDimension, Int((Double(srcH) * scale).rounded())))
-        } else {
-            dstW = srcW
-            dstH = srcH
-        }
-
-        return autoreleasepool {
-            let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
-            let bitmapInfo = CGBitmapInfo(
-                rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-            )
-            guard let ctx = CGContext(
-                data: nil,
-                width: dstW,
-                height: dstH,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo.rawValue
-            ) else {
-                return nil
-            }
-            ctx.interpolationQuality = .high
-            ctx.draw(source, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
-            return ctx.makeImage()
-        }
+        DisplayPreviewHelper.makeDisplayPreviewImage(from: source, maxDimension: maxDimension)
     }
 
     /// Copies a cropped sub-rectangle of row-major 16-bit RGBA pixels into a tightly packed `[UInt16]` buffer
@@ -709,9 +698,19 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
                     guard let source = CGImageSourceCreateWithURL(url as CFURL, uncachedSourceOptions) else {
                         throw RAWDecodeError.unreadableSource
                     }
+                    let nativeLongest: Int = {
+                        guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else {
+                            return TextureUploadHelper.maxMetalTextureDimension
+                        }
+                        let pw = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+                        let ph = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+                        let longest = max(pw, ph)
+                        return longest > 0 ? longest : TextureUploadHelper.maxMetalTextureDimension
+                    }()
                     let options: [CFString: Any] = [
                         kCGImageSourceCreateThumbnailFromImageAlways: true,
                         kCGImageSourceCreateThumbnailWithTransform: true,
+                        kCGImageSourceThumbnailMaxPixelSize: nativeLongest,
                         kCGImageSourceShouldCache: false,
                         kCGImageSourceShouldCacheImmediately: true
                     ]

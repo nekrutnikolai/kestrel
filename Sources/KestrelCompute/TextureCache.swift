@@ -223,24 +223,36 @@ public final class TextureCache: @unchecked Sendable {
         }
     }
 
-    /// Estimates uncompressed GPU memory footprint for a 2D `MTLTexture`, including mipmap levels
-    /// only when `texture.mipmapLevelCount > 1`.
+    /// Estimates uncompressed GPU memory footprint for a 2D `MTLTexture`, honoring Metal's
+    /// actual `allocatedSize` when available and including mipmap levels only when
+    /// `texture.mipmapLevelCount > 1`.
     ///
     /// Args:
     ///   texture: Metal texture to measure.
     ///
     /// Returns:
-    ///   Estimated byte size based on dimensions, pixel format, and mipmap chain.
+    ///   Allocated or estimated byte size based on dimensions, pixel format, and mipmap chain.
     public static func estimatedByteSize(for texture: MTLTexture) -> Int {
+        if texture.allocatedSize > 0 {
+            return texture.allocatedSize
+        }
         let bpp: Int
         switch texture.pixelFormat {
-        case .rgba16Float, .rgba16Unorm:
-            bpp = 8
-        case .rgba32Float:
-            bpp = 16
-        case .bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb,
+        case .r8Unorm, .r8Snorm, .r8Uint, .r8Sint, .a8Unorm:
+            bpp = 1
+        case .r16Float, .r16Unorm, .r16Snorm, .r16Uint, .r16Sint,
+             .rg8Unorm, .rg8Snorm, .rg8Uint, .rg8Sint:
+            bpp = 2
+        case .r32Float, .r32Uint, .r32Sint,
+             .rg16Float, .rg16Unorm, .rg16Snorm, .rg16Uint, .rg16Sint,
+             .bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb,
              .bgr10a2Unorm, .rgb10a2Unorm, .bgr10_xr, .bgr10_xr_srgb:
             bpp = 4
+        case .rgba16Float, .rgba16Unorm, .rgba16Snorm, .rgba16Uint, .rgba16Sint,
+             .rg32Float, .rg32Uint, .rg32Sint:
+            bpp = 8
+        case .rgba32Float, .rgba32Uint, .rgba32Sint:
+            bpp = 16
         default:
             bpp = 8
         }

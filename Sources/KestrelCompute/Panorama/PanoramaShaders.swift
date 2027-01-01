@@ -61,13 +61,15 @@ public enum PanoramaShaders {
         );
     }
 
-    // Anti-ringing 16-tap Catmull-Rom bicubic sampler clamped gently to local 2x2 neighborhood.
+    // Anti-ringing 16-tap Catmull-Rom bicubic sampler operating in true linear light (matching CPU
+    // `PanoramaLinearImage.sampleCatmullRom` 1:1) and clamped gently to the local 2x2 neighborhood.
     static inline float4 sampleCatmullRom(
         texture2d<float, access::read> tex,
         float sx,
         float sy,
         int srcW,
-        int srcH
+        int srcH,
+        bool srcIsLinear
     ) {
         float px = sx - 0.5f;
         float py = sy - 0.5f;
@@ -92,6 +94,9 @@ public enum PanoramaShaders {
                 float4 tap = tex.read(uint2(uint(xx), uint(yy)));
                 float a = tap.a;
                 float3 unpremul = (a > 1e-4f) ? (tap.rgb / a) : float3(0.0f);
+                if (!srcIsLinear) {
+                    unpremul = srgbToLinear3(unpremul);
+                }
                 float w = wx[i] * wyj;
                 sumRGB += unpremul * w;
                 sumA += a * w;
@@ -262,16 +267,13 @@ public enum PanoramaShaders {
             return;
         }
 
-        float4 sampled = sampleCatmullRom(srcTex, sx, sy, srcWi, srcHi);
+        float4 sampled = sampleCatmullRom(srcTex, sx, sy, srcWi, srcHi, u.modeAndFlags.w != 0);
         if (sampled.a < 0.01f) {
             dstColor.write(float4(0.0f, 0.0f, 0.0f, 0.0f), gid);
             return;
         }
 
         float3 rgb = sampled.rgb;
-        if (u.modeAndFlags.w == 0) {
-            rgb = srgbToLinear3(rgb);
-        }
 
         // Apply smooth shared radial lens vignetting compensation 1 / V(r) clamped to [0.80, 1.45].
         float rdx = sx - srcW * 0.5f;
@@ -537,38 +539,6 @@ public enum PanoramaShaders {
         }
         float3 srgb = linearToSRGB3(px.rgb);
         outTex.write(float4(srgb, 1.0f), gid);
-    }
-
-    // Computes per-pixel photometric + gradient mismatch energy between two overlapping warped frames.
-    kernel void panoSeamEnergy(
-        texture2d<float, access::read> frameA [[texture(0)]],
-        texture2d<float, access::read> frameB [[texture(1)]],
-        texture2d<float, access::write> energyOut [[texture(2)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        uint w = energyOut.get_width();
-        uint h = energyOut.get_height();
-        if (gid.x >= w || gid.y >= h) {
-            return;
-        }
-
-        float4 a = frameA.read(gid);
-        float4 b = frameB.read(gid);
-        if (a.a < 0.5f || b.a < 0.5f) {
-            energyOut.write(float4(1e4f, 0.0f, 0.0f, 0.0f), gid);
-            return;
-        }
-
-        float colorDiff = length(a.rgb - b.rgb);
-        uint rx = min(gid.x + 1, w - 1);
-        uint by = min(gid.y + 1, h - 1);
-        float3 gradAx = frameA.read(uint2(rx, gid.y)).rgb - a.rgb;
-        float3 gradAy = frameA.read(uint2(gid.x, by)).rgb - a.rgb;
-        float3 gradBx = frameB.read(uint2(rx, gid.y)).rgb - b.rgb;
-        float3 gradBy = frameB.read(uint2(gid.x, by)).rgb - b.rgb;
-        float gradDiff = length(gradAx - gradBx) + length(gradAy - gradBy);
-
-        energyOut.write(float4(colorDiff + 0.5f * gradDiff, 0.0f, 0.0f, 0.0f), gid);
     }
     """
 }

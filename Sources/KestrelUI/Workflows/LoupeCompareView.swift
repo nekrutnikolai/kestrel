@@ -10,7 +10,7 @@ import simd
 /// coordinates across `←`/`→` challenger switches, and tracks the user's preferred winner side.
 @MainActor
 @Observable
-final class LoupeCompareController {
+public final class LoupeCompareController {
     private static let store = NSMapTable<KestrelAppState, LoupeCompareController>.weakToStrongObjects()
 
     /// Returns the per-window compare controller bound to `state`.
@@ -20,7 +20,7 @@ final class LoupeCompareController {
     ///
     /// Returns:
     ///   A stable `LoupeCompareController` instance scoped to the lifetime of `state`.
-    static func shared(for state: KestrelAppState) -> LoupeCompareController {
+    public static func shared(for state: KestrelAppState) -> LoupeCompareController {
         if let existing = store.object(forKey: state) {
             return existing
         }
@@ -314,7 +314,7 @@ final class LoupeCompareController {
     /// Note:
     ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
     ///   for reversible photo culling from a 2-up compare session.
-    func keepWinnerAndDeleteRest(state: KestrelAppState, confirmLocalTrash: Bool = true) {
+    public func keepWinnerAndDeleteRest(state: KestrelAppState, confirmLocalTrash: Bool = true) {
         let winnerID = resolvedWinnerAssetID(for: state)
         state.triggerKeepOnlySelectedInGroup(
             winnerAssetID: winnerID,

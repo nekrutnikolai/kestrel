@@ -64,10 +64,9 @@ public struct SpeciesFusionClassifier: Sendable {
         extractedCrops: [ExtractedSpeciesCrop] = []
     ) throws -> SpeciesPrediction {
         let similarities = try bank.aggregateMultiCropSimilarities(for: cropEmbeddings)
-        let negativeSim = bank.maxNegativePromptSimilarity(for: cropEmbeddings)
         return classify(
             aggregatedSimilarities: similarities,
-            maxNegativePromptSimilarity: negativeSim,
+            maxNegativePromptSimilarity: nil,
             bank: bank,
             location: location,
             visionSignals: visionSignals,
@@ -104,7 +103,35 @@ public struct SpeciesFusionClassifier: Sendable {
         extractedCrops: [ExtractedSpeciesCrop] = []
     ) -> SpeciesPrediction {
         let taxa = bank.taxa
-        precondition(aggregatedSimilarities.count == taxa.count, "Similarities must align 1:1 with taxonomy bank.")
+        guard !taxa.isEmpty, aggregatedSimilarities.count == taxa.count else {
+            let invalidCandidate = SpeciesCandidate(
+                commonName: "No Wildlife Detected",
+                scientificName: "",
+                taxonomicGroup: "Non-Wildlife",
+                familyName: nil,
+                rank: .kingdom,
+                confidence: 0.0,
+                localObservationCount: nil,
+                isWildlife: false
+            )
+            return SpeciesPrediction(
+                primary: invalidCandidate,
+                alternatives: [],
+                hasOverconfidenceWarning: false,
+                isOutOfRangeOrCaptiveWarning: false,
+                diagnosticNote: "Invalid similarity vector length (\(aggregatedSimilarities.count)) for taxonomy bank (\(taxa.count) taxa).",
+                isOnlineVerified: false,
+                subjectBoundingBox: nil
+            )
+        }
+
+        // Sanitize any non-finite (NaN/Inf) entries before vDSP reductions.
+        let safeSimilarities: [Float]
+        if aggregatedSimilarities.contains(where: { !$0.isFinite }) {
+            safeSimilarities = aggregatedSimilarities.map { $0.isFinite ? $0 : -1.0 }
+        } else {
+            safeSimilarities = aggregatedSimilarities
+        }
 
         var notes: [String] = []
         if let encoderDiagnostic, !encoderDiagnostic.isEmpty {
@@ -119,25 +146,45 @@ public struct SpeciesFusionClassifier: Sendable {
         // 1. Worldwide visual ranking (un-prioritized) via vectorized vDSP max-index.
         var worldMaxFloat: Float = -.greatestFiniteMagnitude
         var worldBestIdxRaw: vDSP_Length = 0
-        vDSP_maxvi(aggregatedSimilarities, 1, &worldMaxFloat, &worldBestIdxRaw, vDSP_Length(taxa.count))
-        let worldBestIdx = Int(worldBestIdxRaw)
-        let worldMax = Double(worldMaxFloat)
+        vDSP_maxvi(safeSimilarities, 1, &worldMaxFloat, &worldBestIdxRaw, vDSP_Length(taxa.count))
+        let worldBestIdx = min(taxa.count - 1, Int(worldBestIdxRaw))
+        let worldMax = worldMaxFloat.isFinite ? Double(worldMaxFloat) : -1.0
         let worldTopTaxon = taxa[worldBestIdx]
 
         // 2. Non-wildlife negative prompt / Vision gate (`classify.py:56-68`).
-        // Returns `isWildlife: false` when negative non-wildlife prompts or strong Vision non-wildlife signals
-        // outweigh biological taxa so batch auto-ID leaves buildings, people, vehicles, documents, and blank scenes untagged.
-        let hasStrongVisionAnimalSignal: Bool = visionSignals.labels.contains { item in
-            let id = item.identifier.lowercased()
-            return item.confidence >= 0.25 && (
-                id.contains("animal") || id.contains("bird") || id.contains("mammal") ||
-                id.contains("insect") || id.contains("reptile") || id.contains("amphibian") ||
-                id.contains("fish") || id.contains("wildlife")
-            )
-        }
+        // Score negative prompts symmetrically on the winning subject crop (when crop embeddings are available)
+        // so background buildings/sky in the full frame do not drown out a distant small bird in its subject crop.
+        let (gateWildlifeSim, resolvedNegativeSim): (Double, Float?) = {
+            if !cropEmbeddings.isEmpty {
+                let subjectIndices = extractedCrops.indices.filter { idx in
+                    idx < cropEmbeddings.count &&
+                    (extractedCrops[idx].source == "foreground" || extractedCrops[idx].source == "saliency")
+                }
+                let candidateIndices = subjectIndices.isEmpty ? Array(cropEmbeddings.indices) : subjectIndices
+                if let winCropIdx = bank.bestSubjectCropIndex(
+                    forTaxonIndex: worldBestIdx,
+                    cropEmbeddings: cropEmbeddings,
+                    subjectCropIndices: candidateIndices
+                ) {
+                    let winEmbedding = cropEmbeddings[winCropIdx]
+                    let winWildlife = bank.taxonSimilarity(taxonIndex: worldBestIdx, cropEmbedding: winEmbedding)
+                    let winNeg = bank.maxNegativePromptSimilarity(for: [winEmbedding])
+                    let effectiveWildlife = winWildlife.map(Double.init) ?? worldMax
+                    let effectiveNeg = winNeg ?? maxNegativePromptSimilarity.flatMap { $0.isFinite ? $0 : nil }
+                    return (effectiveWildlife, effectiveNeg)
+                }
+            }
+            let fallbackNeg = maxNegativePromptSimilarity.flatMap { $0.isFinite ? $0 : nil }
+                ?? bank.maxNegativePromptSimilarity(for: cropEmbeddings)
+            return (worldMax, fallbackNeg)
+        }()
+
+        // Expanded biological Vision signal check covering fauna, specific animal taxa, flora, and fungi.
+        let hasStrongVisionAnimalSignal = Self.hasStrongVisionBiologicalSignal(in: visionSignals.labels)
+
         let negativePromptOutweighsWildlife: Bool = {
-            guard let negSim = maxNegativePromptSimilarity else { return false }
-            let margin = worldMax - Double(negSim)
+            guard let negSim = resolvedNegativeSim, negSim.isFinite else { return false }
+            let margin = gateWildlifeSim - Double(negSim)
             if visionSignals.isLikelyNonWildlife && !hasStrongVisionAnimalSignal {
                 return margin < Self.minimumWildlifeMarginOverNegative + 0.04
             }
@@ -146,23 +193,23 @@ public struct SpeciesFusionClassifier: Sendable {
             }
             return margin < -Self.negativePromptGateMargin
         }()
-        let visionRejectsWeakWildlife = visionSignals.isLikelyNonWildlife && !hasStrongVisionAnimalSignal && worldMax < Self.weakWildlifeSimilarityCeiling
+        let visionRejectsWeakWildlife = visionSignals.isLikelyNonWildlife && !hasStrongVisionAnimalSignal && gateWildlifeSim < Self.weakWildlifeSimilarityCeiling
 
         if negativePromptOutweighsWildlife || visionRejectsWeakWildlife {
             let nonWildlifeConfidence: Double
-            if let negSim = maxNegativePromptSimilarity {
-                let probs = Self.softmax([Self.visualLogitScale * Double(negSim), Self.visualLogitScale * worldMax])
+            if let negSim = resolvedNegativeSim, negSim.isFinite {
+                let probs = Self.softmax([Self.visualLogitScale * Double(negSim), Self.visualLogitScale * gateWildlifeSim])
                 nonWildlifeConfidence = min(0.99, max(0.50, probs.first ?? 0.75))
                 notes.append(
                     String(
                         format: "Non-wildlife gate triggered (negative prompt similarity %.3f vs best wildlife %.3f).",
                         Double(negSim),
-                        worldMax
+                        gateWildlifeSim
                     )
                 )
             } else {
                 let topVisionConf = Double(visionSignals.labels.first?.confidence ?? 0.75)
-                nonWildlifeConfidence = min(0.99, max(0.50, topVisionConf))
+                nonWildlifeConfidence = min(0.99, max(0.50, topVisionConf.isFinite ? topVisionConf : 0.75))
                 notes.append("Non-wildlife gate triggered: Apple Vision detected predominantly non-wildlife scene tags with weak biological similarity.")
             }
 
@@ -203,7 +250,7 @@ public struct SpeciesFusionClassifier: Sendable {
                     let count = localQuery.countsByCanonicalKey[canonicalKeys[i]] ?? 0
                     localCountsByIndex[i] = count
                     if count > 0 {
-                        localMax = max(localMax, Double(aggregatedSimilarities[i]))
+                        localMax = max(localMax, Double(safeSimilarities[i]))
                     }
                 }
             }
@@ -237,7 +284,7 @@ public struct SpeciesFusionClassifier: Sendable {
                 }
             }
             vDSP_vsma(
-                aggregatedSimilarities, 1,
+                safeSimilarities, 1,
                 &visualScale,
                 localBoosts, 1,
                 &logits, 1,
@@ -245,7 +292,7 @@ public struct SpeciesFusionClassifier: Sendable {
             )
         } else {
             vDSP_vsma(
-                aggregatedSimilarities, 1,
+                safeSimilarities, 1,
                 &visualScale,
                 bank.defaultPriorBoosts, 1,
                 &logits, 1,
@@ -337,7 +384,7 @@ public struct SpeciesFusionClassifier: Sendable {
 
         if !location.hasCoordinates, !bank.geoPrior.nationalCountsByCanonicalKey.isEmpty {
             let nationalAgreementRank = Self.nationalVsWorldwideAgreementRank(
-                similarities: aggregatedSimilarities,
+                similarities: safeSimilarities,
                 taxa: taxa,
                 canonicalKeys: canonicalKeys,
                 nationalCounts: bank.geoPrior.nationalCountsByCanonicalKey,
@@ -727,5 +774,43 @@ public struct SpeciesFusionClassifier: Sendable {
 
     private static func coarserRank(_ a: TaxonomicRank, _ b: TaxonomicRank) -> TaxonomicRank {
         rankDepth(a) >= rankDepth(b) ? a : b
+    }
+
+    private static let biologicalVisionConcepts: [String] = [
+        // Coarse fauna
+        "animal", "wildlife", "fauna", "bird", "avian", "aves", "mammal", "insect", "arthropod",
+        "reptile", "amphibian", "fish", "arachnid", "invertebrate", "mollusk", "crustacean",
+        "marine_invertebrates", "marine_life",
+        // Specific bird labels
+        "raptor", "waterfowl", "seabird", "songbird", "shorebird", "poultry", "feather",
+        "owl", "hawk", "eagle", "falcon", "duck", "goose", "swan", "gull", "heron", "egret",
+        "sparrow", "finch", "warbler", "hummingbird", "woodpecker", "crow", "raven", "jay",
+        "pelican", "cormorant", "parrot", "pigeon", "dove", "kingfisher",
+        // Specific mammal labels
+        "canine", "feline", "dog", "puppy", "cat", "wolf", "fox", "coyote", "deer", "elk", "moose",
+        "bear", "squirrel", "rabbit", "hare", "rodent", "ungulate", "horse", "bison", "seal",
+        "whale", "dolphin", "otter", "primate", "monkey", "bat",
+        // Specific reptile / amphibian / fish / insect / invertebrate labels
+        "lizard", "snake", "turtle", "tortoise", "gecko", "iguana", "crocodile", "alligator",
+        "frog", "toad", "salamander", "newt", "shark", "trout", "salmon",
+        "butterfly", "moth", "bee", "wasp", "ant", "beetle", "dragonfly", "damselfly", "bug",
+        "caterpillar", "spider", "scorpion", "snail", "crab",
+        // Flora & fungi
+        "plant", "flower", "tree", "flora", "cactus", "succulent", "leaf", "foliage",
+        "blossom", "bloom", "wildflower", "fern", "moss", "shrub", "herb", "grass",
+        "vegetation", "conifer", "pine", "oak", "palm", "botanical",
+        "fungus", "fungi", "mushroom", "toadstool", "lichen"
+    ]
+
+    private static func hasStrongVisionBiologicalSignal(in labels: [SceneClassification]) -> Bool {
+        labels.contains { item in
+            guard item.confidence >= 0.25 else { return false }
+            let id = item.identifier.lowercased()
+            return biologicalVisionConcepts.contains { concept in
+                if id == concept { return true }
+                if concept.count >= 4, id.contains(concept) { return true }
+                return id.split(separator: "_").contains { $0 == Substring(concept) }
+            }
+        }
     }
 }

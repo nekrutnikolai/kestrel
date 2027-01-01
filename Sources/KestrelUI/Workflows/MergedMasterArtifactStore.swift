@@ -17,11 +17,19 @@ public enum MergedMasterArtifactStore {
     public static let maxDiskCacheBytes: Int64 = 1_024 * 1_024 * 1_024
 
     private static let alignmentFilename = "alignment.png"
+    private static let coverageFilename = "coverage.png"
     private static let previewFilename = "preview.jpg"
+    private static let referenceFilename = "reference.jpg"
     private static let tilesDirectoryName = "tiles"
     private static let manifestFilename = "manifest.json"
     private static let previewJPEGQuality: Double = 0.92
     private static let maxPreviewDimension = 8_192
+
+    /// Serial queue synchronizing all artifact writes, pyramid relocations, and LRU quota sweeps.
+    private static let ioQueue = DispatchQueue(
+        label: "com.nekrutnikolai.kestrel.artifact-store",
+        qos: .utility
+    )
 
     /// Returns the default Application Support root directory (`~/Library/Application Support/Kestrel/MergedArtifacts`).
     ///
@@ -59,80 +67,185 @@ public enum MergedMasterArtifactStore {
     ) async -> MergedMasterRecord? {
         let sanitizedFolderName = sanitizedDirectoryName(for: masterID)
         return await Task.detached(priority: .utility) {
-            autoreleasepool {
-                let fm = FileManager.default
-                let masterDir = rootDirectory.appendingPathComponent(sanitizedFolderName, isDirectory: true)
-                do {
-                    try fm.createDirectory(at: masterDir, withIntermediateDirectories: true)
-                } catch {
-                    return nil
-                }
-
-                var alignmentMapPath: String?
-                if let alignmentImage = result.alignmentMapImage {
-                    let alignmentURL = masterDir.appendingPathComponent(alignmentFilename, isDirectory: false)
-                    if writeLosslessPNG(alignmentImage, to: alignmentURL) {
-                        alignmentMapPath = alignmentURL.path
+            ioQueue.sync {
+                autoreleasepool {
+                    let fm = FileManager.default
+                    let masterDir = rootDirectory.appendingPathComponent(sanitizedFolderName, isDirectory: true)
+                    do {
+                        try fm.createDirectory(at: masterDir, withIntermediateDirectories: true)
+                    } catch {
+                        return nil
                     }
-                }
 
-                var displayPreviewPath: String?
-                let previewSource: CGImage? = result.displayPreviewImage
-                    ?? (max(result.stitchedImage.width, result.stitchedImage.height) <= maxPreviewDimension
-                        ? result.stitchedImage
-                        : nil)
-                if let previewImage = previewSource {
+                    var alignmentMapPath: String?
+                    if let alignmentImage = result.alignmentMapImage {
+                        let alignmentURL = masterDir.appendingPathComponent(alignmentFilename, isDirectory: false)
+                        if writeLosslessPNG(alignmentImage, to: alignmentURL) {
+                            alignmentMapPath = alignmentURL.path
+                        }
+                    }
+
+                    var displayPreviewPath: String?
+                    let previewSource = result.displayPreviewImage ?? result.stitchedImage
                     let previewURL = masterDir.appendingPathComponent(previewFilename, isDirectory: false)
-                    if writeOpaqueDisplayP3JPEG(previewImage, quality: previewJPEGQuality, to: previewURL) {
+                    if writeOpaqueDisplayP3JPEG(
+                        previewSource,
+                        quality: previewJPEGQuality,
+                        maxDimension: maxPreviewDimension,
+                        to: previewURL
+                    ) {
                         displayPreviewPath = previewURL.path
                     }
-                }
 
-                var tilePyramidPath: String?
-                let tilesDestURL = masterDir.appendingPathComponent(tilesDirectoryName, isDirectory: true)
-                if let stagingURL = result.tilePyramidURL {
-                    let stagingManifest = stagingURL.appendingPathComponent(manifestFilename, isDirectory: false)
-                    if fm.fileExists(atPath: stagingManifest.path) {
-                        if relocateTilePyramid(from: stagingURL, to: tilesDestURL, fileManager: fm) {
+                    var tilePyramidPath: String?
+                    let tilesDestURL = masterDir.appendingPathComponent(tilesDirectoryName, isDirectory: true)
+                    if let stagingURL = result.tilePyramidURL {
+                        let stagingManifest = stagingURL.appendingPathComponent(manifestFilename, isDirectory: false)
+                        if fm.fileExists(atPath: stagingManifest.path) {
+                            if relocateTilePyramid(from: stagingURL, to: tilesDestURL, fileManager: fm) {
+                                tilePyramidPath = tilesDestURL.path
+                            }
+                        }
+                    } else {
+                        let existingManifest = tilesDestURL.appendingPathComponent(manifestFilename, isDirectory: false)
+                        if fm.fileExists(atPath: existingManifest.path) {
                             tilePyramidPath = tilesDestURL.path
                         }
                     }
-                } else {
-                    let existingManifest = tilesDestURL.appendingPathComponent(manifestFilename, isDirectory: false)
-                    if fm.fileExists(atPath: existingManifest.path) {
-                        tilePyramidPath = tilesDestURL.path
+
+                    guard alignmentMapPath != nil || displayPreviewPath != nil || tilePyramidPath != nil else {
+                        return nil
                     }
+
+                    try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: masterDir.path)
+                    enforceDiskQuotaUnlocked(
+                        maxBytes: maxDiskCacheBytes,
+                        excludingMasterID: masterID,
+                        rootDirectory: rootDirectory
+                    )
+
+                    return MergedMasterRecord(
+                        masterID: masterID,
+                        sourceGroupID: groupID,
+                        sourceAssetIDs: sourceAssetIDs,
+                        exportedAssetID: nil,
+                        kind: .panorama,
+                        projection: result.resolvedProjection,
+                        pixelWidth: result.pixelWidth,
+                        pixelHeight: result.pixelHeight,
+                        matchedFeatureCount: result.matchedFeatureCount,
+                        fusedSliceCount: sourceAssetIDs.count,
+                        elapsedSeconds: result.elapsedSeconds,
+                        alignmentMapPath: alignmentMapPath,
+                        coverageMapPath: nil,
+                        displayPreviewPath: displayPreviewPath,
+                        tilePyramidDir: tilePyramidPath,
+                        createdAt: Date()
+                    )
                 }
+            }
+        }.value
+    }
 
-                guard alignmentMapPath != nil || displayPreviewPath != nil || tilePyramidPath != nil else {
-                    return nil
+    /// Persists focus-stack preview and diagnostic images (`preview.jpg`, `coverage.png`, and
+    /// `reference.jpg`) off `@MainActor` under a serialized I/O queue, then enforces the LRU disk
+    /// cache quota.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) so merged focus stacks retain
+    /// fast previews, split-compare reference frames, and slice coverage maps across album switches
+    /// and app relaunches.
+    ///
+    /// Args:
+    ///   masterID: Unique persisted master identifier used as the folder name under `rootDirectory`.
+    ///   groupID: Originating `PhotoGroup.id` linked to the focus stack.
+    ///   sourceAssetIDs: Ordered source slice identifiers included in the stack.
+    ///   result: Computed `FocusStackResult` whose artifacts should be persisted.
+    ///   rootDirectory: Destination root directory (defaults to `defaultRootDirectory()`).
+    ///
+    /// Returns:
+    ///   A `MergedMasterRecord` populated with absolute paths for all persisted artifacts, or `nil`
+    ///   if the directory could not be created or no artifacts could be written.
+    public static func persistFocusStackArtifacts(
+        masterID: String,
+        groupID: String,
+        sourceAssetIDs: [String],
+        result: FocusStackResult,
+        rootDirectory: URL = defaultRootDirectory()
+    ) async -> MergedMasterRecord? {
+        let sanitizedFolderName = sanitizedDirectoryName(for: masterID)
+        return await Task.detached(priority: .utility) {
+            ioQueue.sync {
+                autoreleasepool {
+                    let fm = FileManager.default
+                    let masterDir = rootDirectory.appendingPathComponent(sanitizedFolderName, isDirectory: true)
+                    do {
+                        try fm.createDirectory(at: masterDir, withIntermediateDirectories: true)
+                    } catch {
+                        return nil
+                    }
+
+                    var displayPreviewPath: String?
+                    let previewSource = result.displayPreviewImage ?? result.fusedImage
+                    let previewURL = masterDir.appendingPathComponent(previewFilename, isDirectory: false)
+                    if writeOpaqueDisplayP3JPEG(
+                        previewSource,
+                        quality: previewJPEGQuality,
+                        maxDimension: maxPreviewDimension,
+                        to: previewURL
+                    ) {
+                        displayPreviewPath = previewURL.path
+                    }
+
+                    var coverageMapPath: String?
+                    if let coverageImage = result.coverageMapImage {
+                        let coverageURL = masterDir.appendingPathComponent(coverageFilename, isDirectory: false)
+                        if writeLosslessPNG(coverageImage, to: coverageURL) {
+                            coverageMapPath = coverageURL.path
+                        }
+                    }
+
+                    var wroteReference = false
+                    if let referenceImage = result.referencePreviewImage {
+                        let referenceURL = masterDir.appendingPathComponent(referenceFilename, isDirectory: false)
+                        wroteReference = writeOpaqueDisplayP3JPEG(
+                            referenceImage,
+                            quality: previewJPEGQuality,
+                            maxDimension: maxPreviewDimension,
+                            to: referenceURL
+                        )
+                    }
+
+                    guard displayPreviewPath != nil || coverageMapPath != nil || wroteReference else {
+                        return nil
+                    }
+
+                    try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: masterDir.path)
+                    enforceDiskQuotaUnlocked(
+                        maxBytes: maxDiskCacheBytes,
+                        excludingMasterID: masterID,
+                        rootDirectory: rootDirectory
+                    )
+
+                    return MergedMasterRecord(
+                        masterID: masterID,
+                        sourceGroupID: groupID,
+                        sourceAssetIDs: sourceAssetIDs,
+                        exportedAssetID: nil,
+                        kind: .focusBracket,
+                        projection: nil,
+                        pixelWidth: result.pixelWidth,
+                        pixelHeight: result.pixelHeight,
+                        matchedFeatureCount: 0,
+                        fusedSliceCount: result.fusedSliceCount,
+                        elapsedSeconds: result.elapsedSeconds,
+                        alignmentMapPath: nil,
+                        coverageMapPath: coverageMapPath,
+                        displayPreviewPath: displayPreviewPath,
+                        tilePyramidDir: nil,
+                        createdAt: Date()
+                    )
                 }
-
-                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: masterDir.path)
-                enforceDiskQuota(
-                    maxBytes: maxDiskCacheBytes,
-                    excludingMasterID: masterID,
-                    rootDirectory: rootDirectory
-                )
-
-                return MergedMasterRecord(
-                    masterID: masterID,
-                    sourceGroupID: groupID,
-                    sourceAssetIDs: sourceAssetIDs,
-                    exportedAssetID: nil,
-                    kind: .panorama,
-                    projection: result.resolvedProjection,
-                    pixelWidth: result.pixelWidth,
-                    pixelHeight: result.pixelHeight,
-                    matchedFeatureCount: result.matchedFeatureCount,
-                    fusedSliceCount: sourceAssetIDs.count,
-                    elapsedSeconds: result.elapsedSeconds,
-                    alignmentMapPath: alignmentMapPath,
-                    coverageMapPath: nil,
-                    displayPreviewPath: displayPreviewPath,
-                    tilePyramidDir: tilePyramidPath,
-                    createdAt: Date()
-                )
             }
         }.value
     }
@@ -184,13 +297,19 @@ public enum MergedMasterArtifactStore {
     /// Returns:
     ///   Total disk size in bytes across regular files, or `0` if the directory does not exist.
     public static func directorySizeBytes(rootDirectory: URL = defaultRootDirectory()) -> Int64 {
+        ioQueue.sync {
+            directorySizeBytesUnlocked(rootDirectory: rootDirectory)
+        }
+    }
+
+    private static func directorySizeBytesUnlocked(rootDirectory: URL) -> Int64 {
         let fm = FileManager.default
         guard fm.fileExists(atPath: rootDirectory.path) else { return 0 }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]
         guard let enumerator = fm.enumerator(
             at: rootDirectory,
             includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles]
+            options: []
         ) else {
             return 0
         }
@@ -207,32 +326,35 @@ public enum MergedMasterArtifactStore {
     }
 
     /// Removes only heavy `tiles/` subdirectories across persisted master folders while preserving
-    /// lightweight `alignment.png` and `preview.jpg` diagnostics.
+    /// lightweight `alignment.png`, `coverage.png`, `reference.jpg`, and `preview.jpg` diagnostics.
     ///
     /// Args:
     ///   rootDirectory: Artifact cache root directory to prune.
     public static func clearTilePyramids(rootDirectory: URL = defaultRootDirectory()) {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(
-            at: rootDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return
-        }
-        for folder in entries {
-            guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
-                continue
+        ioQueue.sync {
+            let fm = FileManager.default
+            guard let entries = try? fm.contentsOfDirectory(
+                at: rootDirectory,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: []
+            ) else {
+                return
             }
-            let tilesURL = folder.appendingPathComponent(tilesDirectoryName, isDirectory: true)
-            if fm.fileExists(atPath: tilesURL.path) {
-                try? fm.removeItem(at: tilesURL)
+            for folder in entries {
+                guard (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else {
+                    continue
+                }
+                let tilesURL = folder.appendingPathComponent(tilesDirectoryName, isDirectory: true)
+                if fm.fileExists(atPath: tilesURL.path) {
+                    try? fm.removeItem(at: tilesURL)
+                }
             }
         }
     }
 
-    /// Enforces an LRU disk cache quota under `rootDirectory`, evicting oldest `tiles/` pyramids
-    /// first and deleting oldest master directories only if still over budget.
+    /// Enforces an LRU disk cache quota under `rootDirectory`, sweeping dot-prefixed crash
+    /// leftovers first, evicting oldest `tiles/` pyramids next, and deleting oldest master
+    /// directories only if still over budget.
     ///
     /// Args:
     ///   maxBytes: Target maximum disk size in bytes (defaults to `maxDiskCacheBytes`).
@@ -243,11 +365,72 @@ public enum MergedMasterArtifactStore {
         excludingMasterID: String? = nil,
         rootDirectory: URL = defaultRootDirectory()
     ) {
+        ioQueue.sync {
+            enforceDiskQuotaUnlocked(
+                maxBytes: maxBytes,
+                excludingMasterID: excludingMasterID,
+                rootDirectory: rootDirectory
+            )
+        }
+    }
+
+    private static func isCrashLeftover(name: String) -> Bool {
+        name.hasSuffix(".tmp")
+            || name.hasPrefix(".tiles-old-")
+            || name.hasPrefix(".tiles-tmp-")
+    }
+
+    private static func folderUsage(for folderURL: URL, tilesURL: URL, fileManager fm: FileManager) -> (totalBytes: Int64, tilesBytes: Int64, hasTiles: Bool) {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+        let tilesPrefix = tilesURL.standardizedFileURL.path + "/"
+        var hasTiles = fm.fileExists(atPath: tilesURL.path)
+        var totalBytes: Int64 = 0
+        var tilesBytes: Int64 = 0
+        var leftoversToRemove: [URL] = []
+
+        guard let enumerator = fm.enumerator(
+            at: folderURL,
+            includingPropertiesForKeys: Array(keys),
+            options: []
+        ) else {
+            return (0, 0, hasTiles)
+        }
+
+        for case let entryURL as URL in enumerator {
+            let name = entryURL.lastPathComponent
+            if isCrashLeftover(name: name) {
+                leftoversToRemove.append(entryURL)
+                enumerator.skipDescendants()
+                continue
+            }
+            guard let values = try? entryURL.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else {
+                continue
+            }
+            let bytes = Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+            totalBytes += bytes
+            if hasTiles && entryURL.standardizedFileURL.path.hasPrefix(tilesPrefix) {
+                tilesBytes += bytes
+            }
+        }
+
+        for leftover in leftoversToRemove {
+            try? fm.removeItem(at: leftover)
+        }
+        hasTiles = hasTiles && fm.fileExists(atPath: tilesURL.path)
+        return (totalBytes, tilesBytes, hasTiles)
+    }
+
+    private static func enforceDiskQuotaUnlocked(
+        maxBytes: Int64,
+        excludingMasterID: String?,
+        rootDirectory: URL
+    ) {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
             at: rootDirectory,
             includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
+            options: []
         ) else {
             return
         }
@@ -267,23 +450,26 @@ public enum MergedMasterArtifactStore {
         var totalBytes: Int64 = 0
 
         for url in entries {
+            let name = url.lastPathComponent
+            if isCrashLeftover(name: name) {
+                try? fm.removeItem(at: url)
+                continue
+            }
             guard let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey]),
                   values.isDirectory == true else {
                 continue
             }
             let tilesURL = url.appendingPathComponent(tilesDirectoryName, isDirectory: true)
-            let hasTiles = fm.fileExists(atPath: tilesURL.path)
-            let tilesSize = hasTiles ? directorySizeBytes(rootDirectory: tilesURL) : 0
-            let folderSize = directorySizeBytes(rootDirectory: url)
-            totalBytes += folderSize
+            let usage = folderUsage(for: url, tilesURL: tilesURL, fileManager: fm)
+            totalBytes += usage.totalBytes
             folders.append(
                 FolderEntry(
-                    name: url.lastPathComponent,
+                    name: name,
                     url: url,
                     tilesURL: tilesURL,
-                    hasTiles: hasTiles,
-                    tilesBytes: tilesSize,
-                    totalBytes: folderSize,
+                    hasTiles: usage.hasTiles,
+                    tilesBytes: usage.tilesBytes,
+                    totalBytes: usage.totalBytes,
                     modifiedAt: values.contentModificationDate ?? .distantPast
                 )
             )
@@ -355,8 +541,13 @@ public enum MergedMasterArtifactStore {
         return atomicallyReplace(targetURL: url, with: tempURL, fileManager: fm)
     }
 
-    private static func writeOpaqueDisplayP3JPEG(_ image: CGImage, quality: Double, to url: URL) -> Bool {
-        guard let opaqueImage = renderOpaqueDisplayP3RGB(image) else {
+    private static func writeOpaqueDisplayP3JPEG(
+        _ image: CGImage,
+        quality: Double,
+        maxDimension: Int,
+        to url: URL
+    ) -> Bool {
+        guard let opaqueImage = renderOpaqueDisplayP3RGB(image, maxDimension: maxDimension) else {
             return false
         }
         let fm = FileManager.default
@@ -381,34 +572,51 @@ public enum MergedMasterArtifactStore {
         return atomicallyReplace(targetURL: url, with: tempURL, fileManager: fm)
     }
 
-    private static func renderOpaqueDisplayP3RGB(_ image: CGImage) -> CGImage? {
+    private static func renderOpaqueDisplayP3RGB(_ image: CGImage, maxDimension: Int) -> CGImage? {
+        let srcWidth = max(1, image.width)
+        let srcHeight = max(1, image.height)
+        let longestEdge = max(srcWidth, srcHeight)
+        let needsDownsample = longestEdge > maxDimension
+
         guard let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) else {
             return image
         }
         let alpha = image.alphaInfo
         let isOpaque = (alpha == .none || alpha == .noneSkipFirst || alpha == .noneSkipLast)
-        if isOpaque,
+        if !needsDownsample,
+           isOpaque,
            image.bitsPerComponent == 8,
            image.colorSpace?.name == CGColorSpace.displayP3 {
             return image
         }
-        let width = max(1, image.width)
-        let height = max(1, image.height)
+
+        let targetWidth: Int
+        let targetHeight: Int
+        if needsDownsample {
+            let scale = Double(maxDimension) / Double(longestEdge)
+            targetWidth = max(1, Int((Double(srcWidth) * scale).rounded()))
+            targetHeight = max(1, Int((Double(srcHeight) * scale).rounded()))
+        } else {
+            targetWidth = srcWidth
+            targetHeight = srcHeight
+        }
+
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
         guard let ctx = CGContext(
             data: nil,
-            width: width,
-            height: height,
+            width: targetWidth,
+            height: targetHeight,
             bitsPerComponent: 8,
-            bytesPerRow: width * 4,
+            bytesPerRow: targetWidth * 4,
             space: displayP3,
             bitmapInfo: bitmapInfo
         ) else {
             return image
         }
+        ctx.interpolationQuality = needsDownsample ? .high : .default
         ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
-        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.fill(CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
         return ctx.makeImage()
     }
 

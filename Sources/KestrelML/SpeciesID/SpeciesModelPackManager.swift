@@ -1,8 +1,175 @@
 @preconcurrency import CoreML
 import CryptoKit
+import Darwin
 import Foundation
 import KestrelCore
+import os
 import OSLog
+
+/// Shared HTTPS & SSRF network validator and redirect-blocking `URLSessionTaskDelegate`
+/// used by `SpeciesModelPackManager` and `OnlineSpeciesVerifier`.
+internal enum SpeciesNetworkSecurity {
+    /// Strictly enforces `https://` and blocks loopback, link-local, RFC1918 private,
+    /// IPv6 ULA/link-local/loopback, multicast, and `.local` hosts.
+    static func validateHTTPSURL(_ url: URL) throws {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" else {
+            throw SpeciesIDError.networkFailure(
+                "Only HTTPS URLs are permitted (rejected scheme '\(url.scheme ?? "missing")')."
+            )
+        }
+        guard let rawHost = url.host, !rawHost.isEmpty else {
+            throw SpeciesIDError.networkFailure("URL must specify a valid hostname.")
+        }
+
+        var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            host = String(host.dropFirst().dropLast())
+        }
+        if let zoneIdx = host.firstIndex(of: "%") {
+            host = String(host[..<zoneIdx])
+        }
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else {
+            throw SpeciesIDError.networkFailure("URL hostname is empty.")
+        }
+
+        // Block loopback and mDNS / local domain hostnames.
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host == "local"
+            || host.hasSuffix(".local")
+            || host == "ip6-localhost"
+            || host == "ip6-loopback"
+            || host == "localdomain"
+            || host.hasSuffix(".localdomain") {
+            throw SpeciesIDError.networkFailure("Blocked request to disallowed local host '\(host)'.")
+        }
+
+        // Check IPv4 address literals.
+        var ipv4Addr = in_addr()
+        if inet_pton(AF_INET, host, &ipv4Addr) == 1 {
+            let ip = UInt32(bigEndian: ipv4Addr.s_addr)
+            let b0 = UInt8((ip >> 24) & 0xFF)
+            let b1 = UInt8((ip >> 16) & 0xFF)
+            let b2 = UInt8((ip >> 8) & 0xFF)
+            let b3 = UInt8(ip & 0xFF)
+            if isDisallowedIPv4(b0, b1, b2, b3) {
+                throw SpeciesIDError.networkFailure("Blocked request to private, loopback, or link-local IPv4 address '\(host)'.")
+            }
+            return
+        }
+
+        // Reject obfuscated numeric/hex/octal IPv4 hostnames (e.g. 2130706433, 0x7f000001, 0177.0.0.1).
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        if !labels.isEmpty && labels.allSatisfy({ label in
+            guard !label.isEmpty else { return false }
+            if label.hasPrefix("0x") {
+                let hexDigits = label.dropFirst(2)
+                return !hexDigits.isEmpty && hexDigits.allSatisfy(\.isHexDigit)
+            }
+            return label.allSatisfy(\.isNumber)
+        }) {
+            throw SpeciesIDError.networkFailure("Blocked request to non-canonical numeric IP host '\(host)'.")
+        }
+
+        // Check IPv6 address literals (including IPv4-mapped / IPv4-compatible / 6to4).
+        var ipv6Addr = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6Addr) == 1 {
+            let bytes: [UInt8] = withUnsafeBytes(of: &ipv6Addr) { Array($0) }
+            if isDisallowedIPv6(bytes) {
+                throw SpeciesIDError.networkFailure("Blocked request to private, loopback, or link-local IPv6 address '\(host)'.")
+            }
+            return
+        }
+    }
+
+    private static func isDisallowedIPv4(_ b0: UInt8, _ b1: UInt8, _ b2: UInt8, _ b3: UInt8) -> Bool {
+        if b0 == 0 { return true }                          // 0.0.0.0/8 (unspecified)
+        if b0 == 10 { return true }                         // 10.0.0.0/8 (RFC1918)
+        if b0 == 100 && (b1 & 0xC0) == 64 { return true }   // 100.64.0.0/10 (CGNAT)
+        if b0 == 127 { return true }                        // 127.0.0.0/8 (loopback)
+        if b0 == 169 && b1 == 254 { return true }           // 169.254.0.0/16 (link-local / metadata)
+        if b0 == 172 && (b1 & 0xF0) == 16 { return true }   // 172.16.0.0/12 (RFC1918)
+        if b0 == 192 && b1 == 168 { return true }           // 192.168.0.0/16 (RFC1918)
+        if b0 == 192 && b1 == 0 && b2 == 0 { return true }  // 192.0.0.0/24 (IETF protocol)
+        if b0 >= 224 { return true }                        // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
+        _ = b3
+        return false
+    }
+
+    private static func isDisallowedIPv6(_ b: [UInt8]) -> Bool {
+        guard b.count == 16 else { return true }
+        // :: (unspecified) and ::1 (loopback)
+        let first15Zero = b[0..<15].allSatisfy { $0 == 0 }
+        if first15Zero && (b[15] == 0 || b[15] == 1) { return true }
+        // fc00::/7 (Unique Local Address)
+        if (b[0] & 0xFE) == 0xFC { return true }
+        // fe80::/10 (Link-Local) and fec0::/10 (Site-Local)
+        if b[0] == 0xFE && ((b[1] & 0xC0) == 0x80 || (b[1] & 0xC0) == 0xC0) { return true }
+        // ff00::/8 (Multicast)
+        if b[0] == 0xFF { return true }
+        // IPv4-mapped ::ffff:a.b.c.d
+        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF {
+            return isDisallowedIPv4(b[12], b[13], b[14], b[15])
+        }
+        // IPv4-compatible ::a.b.c.d
+        if b[0..<12].allSatisfy({ $0 == 0 }) {
+            return isDisallowedIPv4(b[12], b[13], b[14], b[15])
+        }
+        // 6to4 2002::/16
+        if b[0] == 0x20 && b[1] == 0x02 {
+            return isDisallowedIPv4(b[2], b[3], b[4], b[5])
+        }
+        return false
+    }
+
+    /// Creates a hardened ephemeral `URLSession` with explicit request/resource timeouts and no cookies/cache.
+    static func makeHardenedSession(
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval
+    ) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config)
+    }
+
+    /// `URLSessionTaskDelegate` validating every HTTP redirect against `validateHTTPSURL`.
+    final class RedirectBlockingDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let blockedReasonLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        var blockedRedirectReason: String? {
+            blockedReasonLock.withLock { $0 }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let targetURL = request.url else {
+                blockedReasonLock.withLock { $0 = "Blocked HTTP redirect with missing target URL." }
+                completionHandler(nil)
+                return
+            }
+            do {
+                try SpeciesNetworkSecurity.validateHTTPSURL(targetURL)
+                completionHandler(request)
+            } catch {
+                blockedReasonLock.withLock { $0 = "Blocked HTTP redirect: \(error.localizedDescription)" }
+                completionHandler(nil)
+            }
+        }
+    }
+}
 
 /// Single downloadable file entry declared inside a remote `SpeciesModelPackManifest`.
 public struct SpeciesModelPackArtifact: Hashable, Codable, Sendable {
@@ -131,6 +298,10 @@ public actor SpeciesModelPackManager {
     private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "SpeciesModelPackManager")
     private static let activePackFilename = "active_pack.json"
     private static let manifestFilename = "manifest.json"
+    /// Maximum allowed remote manifest JSON size (`2 MB`).
+    private static let maxManifestBytes: Int = 2 * 1024 * 1024
+    /// Dedicated background I/O queue so blocking `ditto`/`unzip`/file copies/directory walks never starve Swift's cooperative pool.
+    private static let ioQueue = DispatchQueue(label: "com.nekrutnikolai.kestrel.modelpack.io", qos: .utility)
 
     /// Root models storage directory (`~/Library/Application Support/Kestrel/Models/` by default).
     public let modelsRootURL: URL
@@ -142,6 +313,7 @@ public actor SpeciesModelPackManager {
     private let urlSession: URLSession
     private var currentStatus: ModelPackStatus
     private var activeDescriptor: InstalledModelPackDescriptor?
+    private var isInstalling: Bool = false
 
     /// Creates a model pack manager.
     ///
@@ -149,12 +321,12 @@ public actor SpeciesModelPackManager {
     ///   modelsRootURL: Optional override for the model storage root (defaults to `~/Library/Application Support/Kestrel/Models`).
     ///   cachesRootURL: Optional override for the macOS Caches root (defaults to `~/Library/Caches`).
     ///   bundleIdentifier: Optional bundle ID override for E5 cache lookup (defaults to `Bundle.main.bundleIdentifier ?? "com.nekrutnikolai.kestrel"`).
-    ///   urlSession: `URLSession` used for manifest and artifact downloads (defaults to `.shared`).
+    ///   urlSession: Optional `URLSession` override for manifest and artifact downloads (defaults to a hardened ephemeral session with timeouts).
     public init(
         modelsRootURL: URL? = nil,
         cachesRootURL: URL? = nil,
         bundleIdentifier: String? = nil,
-        urlSession: URLSession = .shared
+        urlSession: URLSession? = nil
     ) {
         let fm = FileManager.default
         if let modelsRootURL {
@@ -177,7 +349,10 @@ public actor SpeciesModelPackManager {
         self.bundleIdentifier = bundleIdentifier
             ?? Bundle.main.bundleIdentifier
             ?? "com.nekrutnikolai.kestrel"
-        self.urlSession = urlSession
+        self.urlSession = urlSession ?? SpeciesNetworkSecurity.makeHardenedSession(
+            requestTimeout: 30,
+            resourceTimeout: 600
+        )
         self.currentStatus = .notInstalled
         self.activeDescriptor = nil
     }
@@ -316,6 +491,18 @@ public actor SpeciesModelPackManager {
         from directoryURL: URL,
         copyFiles: Bool = false
     ) async throws -> ModelPackStatus {
+        guard !isInstalling else {
+            throw SpeciesIDError.invalidModelPack("A model pack installation is already in progress.")
+        }
+        isInstalling = true
+        defer { isInstalling = false }
+        return try await performImportLocalModelPack(from: directoryURL, copyFiles: copyFiles)
+    }
+
+    private func performImportLocalModelPack(
+        from directoryURL: URL,
+        copyFiles: Bool
+    ) async throws -> ModelPackStatus {
         let fm = FileManager.default
         let canonicalSourceURL = directoryURL.standardizedFileURL
         var isDir: ObjCBool = false
@@ -339,7 +526,7 @@ public actor SpeciesModelPackManager {
                 let computeSummary = try await BioCLIPNeuralEngineEncoder.inspectComputeSummary(in: canonicalSourceURL)
 
                 if let previousVersion, previousVersion != version {
-                    _ = cleanupSupersededE5Caches()
+                    _ = await cleanupSupersededE5Caches()
                 }
 
                 let descriptor = InstalledModelPackDescriptor(
@@ -362,11 +549,7 @@ public actor SpeciesModelPackManager {
                     aneOpFraction: descriptor.aneOpFraction,
                     storagePath: descriptor.directoryPath
                 )
-                currentStatus = .ready(
-                    version: descriptor.version,
-                    aneOpFraction: descriptor.aneOpFraction,
-                    storagePath: descriptor.directoryPath
-                )
+                currentStatus = ready
                 return ready
             }
 
@@ -374,7 +557,7 @@ public actor SpeciesModelPackManager {
             let destinationURL = modelsRootURL.appendingPathComponent(version, isDirectory: true)
             let stagingURL = modelsRootURL.appendingPathComponent(".staging-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: stagingURL, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: stagingURL) }
+            defer { try? FileManager.default.removeItem(at: stagingURL) }
 
             // 1. Validate & copy/compile part0..part3 (.mlmodelc preferred, .mlpackage compiled automatically).
             for partIndex in 0..<BioCLIPNeuralEngineEncoder.partCount {
@@ -386,35 +569,40 @@ public actor SpeciesModelPackManager {
                 let packageSrc = canonicalSourceURL.appendingPathComponent("part\(partIndex).mlpackage", isDirectory: true)
                 let compiledDst = stagingURL.appendingPathComponent("part\(partIndex).mlmodelc", isDirectory: true)
 
-                if fm.fileExists(atPath: compiledSrc.path) {
-                    try fm.copyItem(at: compiledSrc, to: compiledDst)
+                if Self.isValidCompiledPartDirectory(compiledSrc) {
+                    try await Self.runBlockingIO {
+                        try FileManager.default.copyItem(at: compiledSrc, to: compiledDst)
+                    }
                 } else if fm.fileExists(atPath: packageSrc.path) {
                     let tempCompiled = try await Self.compileModelPackage(at: packageSrc)
-                    defer { try? fm.removeItem(at: tempCompiled) }
-                    try fm.copyItem(at: tempCompiled, to: compiledDst)
+                    defer { try? FileManager.default.removeItem(at: tempCompiled) }
+                    try await Self.runBlockingIO {
+                        try FileManager.default.copyItem(at: tempCompiled, to: compiledDst)
+                    }
                 } else {
                     throw SpeciesIDError.missingModelPart(partIndex: partIndex, expectedPath: compiledSrc.path)
                 }
             }
 
-            // 2. Copy supporting species embeddings, taxonomy JSON, geo-prior, and manifest files.
+            // 2. Copy supporting species embeddings, taxonomy JSON, geo-prior, and manifest files off cooperative pool.
             currentStatus = .installing(stage: "Copying species embeddings & taxonomy", progress: 0.80)
-            let copiedBankArtifact = try copySupportingPackFiles(from: canonicalSourceURL, to: stagingURL, manifest: manifest)
+            let copiedBankArtifact = try await Self.runBlockingIO {
+                try Self.copySupportingPackFiles(from: canonicalSourceURL, to: stagingURL, manifest: manifest)
+            }
             if !copiedBankArtifact {
                 Self.logger.notice(
                     "Imported BioCLIP pack from \(canonicalSourceURL.path, privacy: .public) does not contain a species embedding bank; generate species_taxonomy.json + species_embeddings.fp16 with build_kestrel_pack.py."
                 )
             }
 
-            // 3. Atomically swap destination version directory.
-            if fm.fileExists(atPath: destinationURL.path) {
-                try fm.removeItem(at: destinationURL)
+            // 3. Atomically swap destination version directory with backup-and-rollback safety.
+            try await Self.runBlockingIO {
+                try Self.atomicReplaceDirectory(at: destinationURL, with: stagingURL)
             }
-            try fm.moveItem(at: stagingURL, to: destinationURL)
 
             // 4. Clean superseded E5 compiled caches whenever switching/upgrading versions.
             if previousVersion != nil {
-                _ = cleanupSupersededE5Caches()
+                _ = await cleanupSupersededE5Caches()
             }
 
             // 5. Inspect ANE placement via MLComputePlan.
@@ -443,11 +631,12 @@ public actor SpeciesModelPackManager {
         }
     }
 
-    /// Downloads a versioned BioCLIP 2.5 model pack from a JSON manifest URL, verifying every
-    /// artifact's SHA-256 checksum before installing and cleaning up superseded E5 caches.
+    /// Downloads a versioned BioCLIP 2.5 model pack from an HTTPS JSON manifest URL, verifying every
+    /// artifact's HTTPS/SSRF constraints, zip archive safety, and SHA-256 checksum before installing
+    /// and cleaning up superseded E5 caches.
     ///
     /// Args:
-    ///   manifestURL: Remote (or file) URL to a `SpeciesModelPackManifest` JSON document.
+    ///   manifestURL: Remote HTTPS URL to a `SpeciesModelPackManifest` JSON document (`<= 2 MB`).
     ///   onProgress: Progress callback receiving normalized completion values in `[0.0, 1.0]`.
     ///
     /// Returns:
@@ -459,14 +648,18 @@ public actor SpeciesModelPackManager {
         from manifestURL: URL,
         onProgress: @Sendable (Double) -> Void
     ) async throws -> ModelPackStatus {
+        guard !isInstalling else {
+            throw SpeciesIDError.invalidModelPack("A model pack installation is already in progress.")
+        }
+        isInstalling = true
+        defer { isInstalling = false }
+
         currentStatus = .installing(stage: "Downloading pack manifest", progress: 0.02)
         onProgress(0.02)
 
         do {
-            let (manifestData, manifestResponse) = try await urlSession.data(from: manifestURL)
-            if let http = manifestResponse as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                throw SpeciesIDError.networkFailure("Manifest HTTP status \(http.statusCode).")
-            }
+            try SpeciesNetworkSecurity.validateHTTPSURL(manifestURL)
+            let manifestData = try await downloadManifestWithCap(from: manifestURL)
 
             let manifest: SpeciesModelPackManifest
             do {
@@ -479,11 +672,18 @@ public actor SpeciesModelPackManager {
                 throw SpeciesIDError.invalidModelPack("Manifest contains no downloadable artifacts.")
             }
 
+            // Pre-validate every artifact URL, relative filename, and SHA-256 hex digest before network download.
+            for artifact in artifacts {
+                try SpeciesNetworkSecurity.validateHTTPSURL(artifact.url)
+                _ = try Self.sanitizeRelativePath(artifact.filename)
+                _ = try Self.validateSHA256Hex(artifact.sha256, filename: artifact.filename)
+            }
+
             let fm = FileManager.default
             try fm.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
             let stagingURL = modelsRootURL.appendingPathComponent(".download-\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: stagingURL, withIntermediateDirectories: true)
-            defer { try? fm.removeItem(at: stagingURL) }
+            defer { try? FileManager.default.removeItem(at: stagingURL) }
 
             // Save manifest alongside downloaded files.
             try manifestData.write(to: stagingURL.appendingPathComponent(Self.manifestFilename), options: .atomic)
@@ -498,8 +698,9 @@ public actor SpeciesModelPackManager {
                 currentStatus = .installing(stage: stageLabel, progress: startFraction)
                 onProgress(startFraction)
 
-                let sanitizedRelPath = try sanitizeRelativePath(artifact.filename)
-                let targetFileURL = stagingURL.appendingPathComponent(sanitizedRelPath)
+                let sanitizedRelPath = try Self.sanitizeRelativePath(artifact.filename)
+                let expectedHex = try Self.validateSHA256Hex(artifact.sha256, filename: artifact.filename)
+                let targetFileURL = try Self.validatedDescendantURL(relativePath: sanitizedRelPath, in: stagingURL)
                 try fm.createDirectory(at: targetFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
                 let priorCompletedBytes = completedBytes
@@ -510,7 +711,6 @@ public actor SpeciesModelPackManager {
                     onProgress(min(0.80, 0.05 + 0.75 * aggregate))
                 }
 
-                let expectedHex = artifact.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard digestHex == expectedHex else {
                     throw SpeciesIDError.checksumMismatch(
                         filename: artifact.filename,
@@ -519,17 +719,19 @@ public actor SpeciesModelPackManager {
                     )
                 }
 
-                // Extract .zip archives safely into staging directory if an artifact is a zipped .mlmodelc/.mlpackage.
+                // Pre-scan zip entries for Zip-Slip/symlinks and extract safely off the cooperative pool.
                 if targetFileURL.pathExtension.lowercased() == "zip" {
-                    try extractZipArchive(at: targetFileURL, into: stagingURL)
-                    try? fm.removeItem(at: targetFileURL)
+                    try await Self.runBlockingIO {
+                        try Self.extractZipArchiveSafely(at: targetFileURL, into: stagingURL)
+                        try? FileManager.default.removeItem(at: targetFileURL)
+                    }
                 }
 
                 completedBytes += max(1, artifact.byteSize ?? 1)
             }
 
             onProgress(0.85)
-            let readyStatus = try await importLocalModelPack(from: stagingURL, copyFiles: true)
+            let readyStatus = try await performImportLocalModelPack(from: stagingURL, copyFiles: true)
             onProgress(1.0)
             return readyStatus
         } catch {
@@ -548,69 +750,75 @@ public actor SpeciesModelPackManager {
     /// Returns:
     ///   `E5CacheCleanupResult` reporting removed entry count and reclaimed bytes.
     @discardableResult
-    public func cleanupSupersededE5Caches(keepNewestSeconds: TimeInterval? = nil) -> E5CacheCleanupResult {
+    public func cleanupSupersededE5Caches(keepNewestSeconds: TimeInterval? = nil) async -> E5CacheCleanupResult {
         let e5CacheURL = cachesRootURL
             .appendingPathComponent(bundleIdentifier, isDirectory: true)
             .appendingPathComponent("com.apple.e5rt.e5bundlecache", isDirectory: true)
 
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: e5CacheURL.path) else {
-            return E5CacheCleanupResult(inspectedCacheURL: e5CacheURL, removedItemCount: 0, reclaimedBytes: 0)
-        }
-
-        var removedCount = 0
-        var reclaimedBytes: Int64 = 0
-        let now = Date()
-
-        guard let children = try? fm.contentsOfDirectory(
-            at: e5CacheURL,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey],
-            options: []
-        ) else {
-            return E5CacheCleanupResult(inspectedCacheURL: e5CacheURL, removedItemCount: 0, reclaimedBytes: 0)
-        }
-
-        for entryURL in children {
-            if let grace = keepNewestSeconds,
-               let values = try? entryURL.resourceValues(forKeys: [.contentModificationDateKey]),
-               let modDate = values.contentModificationDate,
-               now.timeIntervalSince(modDate) < grace {
-                continue
+        return (try? await Self.runBlockingIO {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: e5CacheURL.path) else {
+                return E5CacheCleanupResult(inspectedCacheURL: e5CacheURL, removedItemCount: 0, reclaimedBytes: 0)
             }
 
-            let entryBytes = Self.directorySizeBytes(at: entryURL)
-            do {
-                try fm.removeItem(at: entryURL)
-                removedCount += 1
-                reclaimedBytes += entryBytes
-            } catch {
-                Self.logger.warning("Could not delete E5 cache entry \(entryURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            var removedCount = 0
+            var reclaimedBytes: Int64 = 0
+            let now = Date()
+
+            guard let children = try? fm.contentsOfDirectory(
+                at: e5CacheURL,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isDirectoryKey],
+                options: []
+            ) else {
+                return E5CacheCleanupResult(inspectedCacheURL: e5CacheURL, removedItemCount: 0, reclaimedBytes: 0)
             }
-        }
 
-        if removedCount > 0 {
-            let mb = Double(reclaimedBytes) / 1_048_576.0
-            Self.logger.info("Cleaned \(removedCount) superseded E5 cache entries (reclaimed \(String(format: "%.1f", mb), privacy: .public) MB).")
-        }
+            for entryURL in children {
+                if let grace = keepNewestSeconds,
+                   let values = try? entryURL.resourceValues(forKeys: [.contentModificationDateKey]),
+                   let modDate = values.contentModificationDate,
+                   now.timeIntervalSince(modDate) < grace {
+                    continue
+                }
 
-        return E5CacheCleanupResult(
-            inspectedCacheURL: e5CacheURL,
-            removedItemCount: removedCount,
-            reclaimedBytes: reclaimedBytes
-        )
+                let entryBytes = Self.directorySizeBytes(at: entryURL)
+                do {
+                    try fm.removeItem(at: entryURL)
+                    removedCount += 1
+                    reclaimedBytes += entryBytes
+                } catch {
+                    Self.logger.warning("Could not delete E5 cache entry \(entryURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                }
+            }
+
+            if removedCount > 0 {
+                let mb = Double(reclaimedBytes) / 1_048_576.0
+                Self.logger.info("Cleaned \(removedCount) superseded E5 cache entries (reclaimed \(String(format: "%.1f", mb), privacy: .public) MB).")
+            }
+
+            return E5CacheCleanupResult(
+                inspectedCacheURL: e5CacheURL,
+                removedItemCount: removedCount,
+                reclaimedBytes: reclaimedBytes
+            )
+        }) ?? E5CacheCleanupResult(inspectedCacheURL: e5CacheURL, removedItemCount: 0, reclaimedBytes: 0)
     }
 
     /// Computes total disk usage in bytes of the active model pack weights and macOS E5 compiled cache.
     ///
     /// Returns:
     ///   Tuple `(weightsBytes, e5CacheBytes)` for display in Settings → Wildlife ID.
-    public func diskFootprintBytes() -> (weightsBytes: Int64, e5CacheBytes: Int64) {
-        let weightsBytes = activeDescriptor.map { Self.directorySizeBytes(at: $0.directoryURL) } ?? 0
+    public func diskFootprintBytes() async -> (weightsBytes: Int64, e5CacheBytes: Int64) {
+        let activeDirURL = activeDescriptor?.directoryURL
         let e5CacheURL = cachesRootURL
             .appendingPathComponent(bundleIdentifier, isDirectory: true)
             .appendingPathComponent("com.apple.e5rt.e5bundlecache", isDirectory: true)
-        let e5Bytes = Self.directorySizeBytes(at: e5CacheURL)
-        return (weightsBytes, e5Bytes)
+
+        return (try? await Self.runBlockingIO {
+            let weightsBytes = activeDirURL.map { Self.directorySizeBytes(at: $0) } ?? 0
+            let e5Bytes = Self.directorySizeBytes(at: e5CacheURL)
+            return (weightsBytes, e5Bytes)
+        }) ?? (0, 0)
     }
 
     /// Computes the lowercase hexadecimal SHA-256 digest of a file on disk using streaming reads.
@@ -639,15 +847,87 @@ public actor SpeciesModelPackManager {
 
     // MARK: - Private Helpers
 
+    private nonisolated static func runBlockingIO<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            ioQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     private nonisolated static func compileModelPackage(at packageURL: URL) async throws -> URL {
         try await MLModel.compileModel(at: packageURL)
     }
 
+    private func downloadManifestWithCap(from manifestURL: URL) async throws -> Data {
+        var request = URLRequest(url: manifestURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 30
+
+        let redirectGuard = SpeciesNetworkSecurity.RedirectBlockingDelegate()
+        let (asyncBytes, response) = try await urlSession.bytes(for: request, delegate: redirectGuard)
+
+        if let blocked = redirectGuard.blockedRedirectReason {
+            throw SpeciesIDError.networkFailure(blocked)
+        }
+        if let http = response as? HTTPURLResponse {
+            guard (200...299).contains(http.statusCode) else {
+                throw SpeciesIDError.networkFailure("Manifest HTTP status \(http.statusCode).")
+            }
+            if http.expectedContentLength > Int64(Self.maxManifestBytes) {
+                throw SpeciesIDError.invalidModelPack("Manifest exceeds maximum allowed size of 2 MB.")
+            }
+        }
+
+        var manifestData = Data()
+        manifestData.reserveCapacity(min(Self.maxManifestBytes, max(4096, Int(response.expectedContentLength))))
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            if manifestData.count >= Self.maxManifestBytes {
+                throw SpeciesIDError.invalidModelPack("Manifest exceeds maximum allowed size of 2 MB.")
+            }
+            manifestData.append(byte)
+        }
+        return manifestData
+    }
+
     private final class ArtifactDownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         private let onProgressBytes: @Sendable (Int64) -> Void
+        private let blockedReasonLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        var blockedRedirectReason: String? {
+            blockedReasonLock.withLock { $0 }
+        }
 
         init(onProgressBytes: @escaping @Sendable (Int64) -> Void) {
             self.onProgressBytes = onProgressBytes
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            guard let targetURL = request.url else {
+                blockedReasonLock.withLock { $0 = "Blocked artifact HTTP redirect with missing target URL." }
+                completionHandler(nil)
+                return
+            }
+            do {
+                try SpeciesNetworkSecurity.validateHTTPSURL(targetURL)
+                completionHandler(request)
+            } catch {
+                blockedReasonLock.withLock { $0 = "Blocked artifact HTTP redirect: \(error.localizedDescription)" }
+                completionHandler(nil)
+            }
         }
 
         func urlSession(
@@ -665,7 +945,7 @@ public actor SpeciesModelPackManager {
             downloadTask: URLSessionDownloadTask,
             didFinishDownloadingTo location: URL
         ) {
-            // File relocation is handled by the async `URLSession.download(from:delegate:)` return value.
+            // File relocation is handled by the async `URLSession.download(for:delegate:)` return value.
         }
     }
 
@@ -674,6 +954,8 @@ public actor SpeciesModelPackManager {
         to destinationURL: URL,
         onBytesWritten: @Sendable (Int64) -> Void
     ) async throws -> String {
+        try SpeciesNetworkSecurity.validateHTTPSURL(artifact.url)
+
         let (progressStream, progressContinuation) = AsyncStream<Int64>.makeStream(
             bufferingPolicy: .bufferingNewest(1)
         )
@@ -681,10 +963,14 @@ public actor SpeciesModelPackManager {
             progressContinuation.yield(written)
         }
         let session = self.urlSession
-        let artifactURL = artifact.url
+        var request = URLRequest(url: artifact.url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 600
+        let immutableRequest = request
+
         let downloadTask = Task<(URL, URLResponse), Error> {
             defer { progressContinuation.finish() }
-            return try await session.download(from: artifactURL, delegate: delegate)
+            return try await session.download(for: immutableRequest, delegate: delegate)
         }
 
         let (tempURL, response) = try await withTaskCancellationHandler {
@@ -697,54 +983,215 @@ public actor SpeciesModelPackManager {
         }
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
+        if let blocked = delegate.blockedRedirectReason {
+            throw SpeciesIDError.networkFailure(blocked)
+        }
+
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw SpeciesIDError.networkFailure("Download of \(artifact.filename) returned HTTP \(http.statusCode).")
         }
 
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
-        }
-        do {
-            try fm.moveItem(at: tempURL, to: destinationURL)
-        } catch {
-            try fm.copyItem(at: tempURL, to: destinationURL)
+        let (fileSize, digestHex) = try await Self.runBlockingIO {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            do {
+                try fm.moveItem(at: tempURL, to: destinationURL)
+            } catch {
+                try fm.copyItem(at: tempURL, to: destinationURL)
+            }
+            let attrs = try? fm.attributesOfItem(atPath: destinationURL.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value
+            let hex = try Self.sha256Hex(ofFileAt: destinationURL)
+            return (size, hex)
         }
 
-        if let attrs = try? fm.attributesOfItem(atPath: destinationURL.path),
-           let fileSize = (attrs[.size] as? NSNumber)?.int64Value {
+        if let fileSize {
             onBytesWritten(fileSize)
         }
-
-        return try await Task.detached(priority: .userInitiated) {
-            try Self.sha256Hex(ofFileAt: destinationURL)
-        }.value
+        return digestHex
     }
 
-    private func extractZipArchive(at zipURL: URL, into destinationDirectory: URL) throws {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        process.arguments = ["-x", "-k", zipURL.path, destinationDirectory.path]
+    /// Pre-scans a `.zip` archive via `/usr/bin/unzip` (Process arg array, zero shell interpolation)
+    /// to reject Zip-Slip traversal, absolute paths, backslashes, symlinks, and special files BEFORE
+    /// extracting with `/usr/bin/ditto`, then verifies every extracted path stays strictly inside `destinationDirectory`.
+    private nonisolated static func extractZipArchiveSafely(
+        at zipURL: URL,
+        into destinationDirectory: URL
+    ) throws {
+        // 1. Pre-scan raw entry paths via `/usr/bin/unzip -Z1`.
+        let rawPathsOutput = try runProcessCaptureStdout(
+            executablePath: "/usr/bin/unzip",
+            arguments: ["-Z1", zipURL.path],
+            failureContext: "Failed to inspect archive entries for \(zipURL.lastPathComponent)"
+        )
+        let entryPaths = rawPathsOutput.split(whereSeparator: \.isNewline).map(String.init)
+        guard !entryPaths.isEmpty else {
+            throw SpeciesIDError.invalidModelPack("Archive \(zipURL.lastPathComponent) contains no entries.")
+        }
+
+        let canonicalDestURL = destinationDirectory.resolvingSymlinksInPath()
+        let canonicalDestPath = canonicalDestURL.path
+        let requiredPrefix = canonicalDestPath.hasSuffix("/") ? canonicalDestPath : canonicalDestPath + "/"
+
+        for rawEntry in entryPaths {
+            let cleaned = rawEntry.hasSuffix("/") ? String(rawEntry.dropLast()) : rawEntry
+            let validatedRel = try sanitizeRelativePath(cleaned)
+            let candidate = canonicalDestURL.appendingPathComponent(validatedRel).standardizedFileURL.path
+            guard candidate.hasPrefix(requiredPrefix) else {
+                throw SpeciesIDError.invalidModelPack("Archive entry '\(rawEntry)' escapes extraction root.")
+            }
+        }
+
+        // 2. Pre-scan Unix file mode attributes via `/usr/bin/unzip -Z -s` to block symlinks & special files.
+        let metadataOutput = try runProcessCaptureStdout(
+            executablePath: "/usr/bin/unzip",
+            arguments: ["-Z", "-s", zipURL.path],
+            failureContext: "Failed to inspect archive metadata for \(zipURL.lastPathComponent)"
+        )
+        let metaLines = metadataOutput.split(whereSeparator: \.isNewline).map(String.init)
+        // Skip header ("Archive: ...", "Zip file size: ...") and trailing summary ("N files, ...%").
+        for line in metaLines {
+            if line.hasPrefix("Archive:") || line.hasPrefix("Zip file size:") || line.hasSuffix("%") { continue }
+            guard let firstToken = line.split(separator: " ", maxSplits: 1).first else { continue }
+            let mode = String(firstToken)
+            // Entry lines begin with Unix permission strings (e.g. "-rw-r--r--", "drwxr-xr-x", "lrwxr-xr-x").
+            guard mode.count >= 4 else { continue }
+            if let firstChar = mode.first {
+                if firstChar == "l" || firstChar == "b" || firstChar == "c" || firstChar == "p" || firstChar == "s" {
+                    throw SpeciesIDError.invalidModelPack("Archive \(zipURL.lastPathComponent) contains disallowed symlink or special file entry.")
+                }
+            }
+            if mode.count == 10 {
+                let modeChars = Array(mode)
+                let hasSetUIDOrGID = modeChars[3] == "s" || modeChars[3] == "S" || modeChars[6] == "s" || modeChars[6] == "S"
+                if hasSetUIDOrGID {
+                    throw SpeciesIDError.invalidModelPack("Archive \(zipURL.lastPathComponent) contains disallowed setuid/setgid entry.")
+                }
+            }
+        }
+
+        // 3. Extract validated archive via `/usr/bin/ditto`.
+        let dittoProcess = Process()
+        dittoProcess.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        dittoProcess.arguments = ["-x", "-k", zipURL.path, destinationDirectory.path]
         let stderrPipe = Pipe()
+        dittoProcess.standardError = stderrPipe
+        try dittoProcess.run()
+        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        dittoProcess.waitUntilExit()
+
+        guard dittoProcess.terminationStatus == 0 else {
+            let errMsg = String(data: errData, encoding: .utf8) ?? "ditto exited with status \(dittoProcess.terminationStatus)"
+            throw SpeciesIDError.invalidModelPack("Failed to extract \(zipURL.lastPathComponent): \(errMsg)")
+        }
+
+        // 4. Post-extraction verification: ensure zero symlinks exist and all resolved paths remain strictly inside destinationDirectory.
+        let fm = FileManager.default
+        if let enumerator = fm.enumerator(
+            at: destinationDirectory,
+            includingPropertiesForKeys: [.isSymbolicLinkKey],
+            options: []
+        ) {
+            for case let extractedURL as URL in enumerator {
+                let values = try extractedURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+                if values.isSymbolicLink == true {
+                    try? fm.removeItem(at: extractedURL)
+                    throw SpeciesIDError.invalidModelPack("Extracted archive contained a disallowed symbolic link '\(extractedURL.lastPathComponent)'.")
+                }
+                let resolvedPath = extractedURL.resolvingSymlinksInPath().path
+                guard resolvedPath.hasPrefix(requiredPrefix) else {
+                    throw SpeciesIDError.invalidModelPack("Extracted item '\(extractedURL.lastPathComponent)' resolved outside staging directory.")
+                }
+            }
+        }
+    }
+
+    private nonisolated static func runProcessCaptureStdout(
+        executablePath: String,
+        arguments: [String],
+        failureContext: String
+    ) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         try process.run()
-        // Drain stderr before waiting for exit to prevent >64 KB pipe buffer deadlocks.
-        let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+
+        // Drain stderr asynchronously while reading stdout to prevent >64 KB pipe buffer deadlocks.
+        let errLock = OSAllocatedUnfairLock<Data>(initialState: Data())
+        let group = DispatchGroup()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            errLock.withLock { $0 = data }
+            group.leave()
+        }
+
+        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        group.wait()
         process.waitUntilExit()
 
         guard process.terminationStatus == 0 else {
-            let errMsg = String(data: errData, encoding: .utf8) ?? "ditto exited with status \(process.terminationStatus)"
-            throw SpeciesIDError.invalidModelPack("Failed to extract \(zipURL.lastPathComponent): \(errMsg)")
+            let errData = errLock.withLock { $0 }
+            let errMsg = String(data: errData, encoding: .utf8) ?? "exit status \(process.terminationStatus)"
+            throw SpeciesIDError.invalidModelPack("\(failureContext): \(errMsg)")
+        }
+        return String(data: outData, encoding: .utf8) ?? ""
+    }
+
+    /// Atomically replaces `destinationURL` with `stagingURL`, preserving the previous pack on failure.
+    private nonisolated static func atomicReplaceDirectory(at destinationURL: URL, with stagingURL: URL) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: destinationURL.path) {
+            try fm.moveItem(at: stagingURL, to: destinationURL)
+            return
+        }
+
+        do {
+            _ = try fm.replaceItemAt(
+                destinationURL,
+                withItemAt: stagingURL,
+                backupItemName: nil,
+                options: [.usingNewMetadataOnly]
+            )
+        } catch {
+            // Fallback backup-and-rollback swap if replaceItemAt is unsupported by the underlying volume.
+            let backupURL = destinationURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(".backup-\(UUID().uuidString)", isDirectory: true)
+            try fm.moveItem(at: destinationURL, to: backupURL)
+            do {
+                try fm.moveItem(at: stagingURL, to: destinationURL)
+                try? fm.removeItem(at: backupURL)
+            } catch {
+                try? fm.moveItem(at: backupURL, to: destinationURL)
+                throw error
+            }
         }
     }
 
-    private func copySupportingPackFiles(
+    private nonisolated static func copySupportingPackFiles(
         from sourceDir: URL,
         to destinationDir: URL,
         manifest: SpeciesModelPackManifest?
     ) throws -> Bool {
         let fm = FileManager.default
-        let items = try fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: nil)
+        let canonicalSourcePath = sourceDir.resolvingSymlinksInPath().path
+        let requiredSourcePrefix = canonicalSourcePath.hasSuffix("/") ? canonicalSourcePath : canonicalSourcePath + "/"
+
+        // Validate any manifest-declared relative paths up front.
+        var explicitNames = Set<String>([Self.manifestFilename])
+        for rel in [manifest?.embeddingsFilename, manifest?.taxonomyFilename, manifest?.geoPriorFilename].compactMap({ $0 }) {
+            let validatedURL = try SpeciesTaxonomyBank.validatedPackFileURL(relativePath: rel, in: sourceDir)
+            explicitNames.insert(validatedURL.lastPathComponent)
+        }
+
+        let items = try fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: [.isSymbolicLinkKey])
         let allowedExtensions: Set<String> = ["json", "bin", "fp16", "f32", "sqlite", "db"]
         var copiedTaxonomyOrEmbeddings = false
 
@@ -754,13 +1201,16 @@ public actor SpeciesModelPackManager {
                 continue
             }
             let ext = item.pathExtension.lowercased()
-            let isExplicitManifestFile = name == manifest?.embeddingsFilename
-                || name == manifest?.taxonomyFilename
-                || name == manifest?.geoPriorFilename
-                || name == Self.manifestFilename
+            let isExplicitManifestFile = explicitNames.contains(name)
             guard allowedExtensions.contains(ext) || isExplicitManifestFile else { continue }
 
-            let dst = destinationDir.appendingPathComponent(name)
+            // Reject symlinks escaping sourceDir.
+            let resolvedItemPath = item.resolvingSymlinksInPath().path
+            guard resolvedItemPath.hasPrefix(requiredSourcePrefix) else {
+                throw SpeciesIDError.invalidModelPack("Supporting file '\(name)' resolves outside model pack directory.")
+            }
+
+            let dst = try validatedDescendantURL(relativePath: name, in: destinationDir)
             if fm.fileExists(atPath: dst.path) {
                 try fm.removeItem(at: dst)
             }
@@ -808,19 +1258,63 @@ public actor SpeciesModelPackManager {
         return str.isEmpty ? "bioclip-2.5-local" : str
     }
 
-    private func sanitizeRelativePath(_ raw: String) throws -> String {
+    private nonisolated static func sanitizeRelativePath(_ raw: String) throws -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"), !trimmed.contains("..") else {
+        guard !trimmed.isEmpty,
+              !trimmed.hasPrefix("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("\0") else {
             throw SpeciesIDError.invalidModelPack("Unsafe artifact filename '\(raw)'.")
+        }
+        let components = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        for comp in components {
+            if comp.isEmpty || comp == "." || comp == ".." {
+                throw SpeciesIDError.invalidModelPack("Unsafe traversal component in filename '\(raw)'.")
+            }
         }
         return trimmed
     }
 
-    private static func directoryHasAllCompiledParts(_ directoryURL: URL) -> Bool {
+    private nonisolated static func validatedDescendantURL(relativePath: String, in rootDir: URL) throws -> URL {
+        let sanitized = try sanitizeRelativePath(relativePath)
+        let canonicalRootURL = rootDir.resolvingSymlinksInPath()
+        let canonicalRoot = canonicalRootURL.path
+        let requiredPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        let candidate = canonicalRootURL.appendingPathComponent(sanitized)
+        let resolvedPath = candidate.resolvingSymlinksInPath().path
+        guard resolvedPath.hasPrefix(requiredPrefix) else {
+            throw SpeciesIDError.invalidModelPack("Resolved path for '\(relativePath)' escapes pack directory.")
+        }
+        return candidate
+    }
+
+    private nonisolated static func validateSHA256Hex(_ raw: String, filename: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.count == 64, trimmed.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+            throw SpeciesIDError.invalidModelPack(
+                "Invalid SHA-256 digest for '\(filename)' (expected 64 lowercase hex characters)."
+            )
+        }
+        return trimmed
+    }
+
+    private nonisolated static func isValidCompiledPartDirectory(_ partURL: URL) -> Bool {
         let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: partURL.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        let coremlData = partURL.appendingPathComponent("coremldata.bin").path
+        let modelMIL = partURL.appendingPathComponent("model.mil").path
+        let espressoNet = partURL.appendingPathComponent("model.espresso.net").path
+        return fm.fileExists(atPath: coremlData)
+            && (fm.fileExists(atPath: modelMIL) || fm.fileExists(atPath: espressoNet))
+    }
+
+    private nonisolated static func directoryHasAllCompiledParts(_ directoryURL: URL) -> Bool {
         for k in 0..<BioCLIPNeuralEngineEncoder.partCount {
             let partURL = directoryURL.appendingPathComponent("part\(k).mlmodelc", isDirectory: true)
-            if !fm.fileExists(atPath: partURL.path) {
+            if !isValidCompiledPartDirectory(partURL) {
                 return false
             }
         }

@@ -51,6 +51,35 @@ public enum ViewportShaders {
         return dot(rgb, float3(0.2126, 0.7152, 0.0722));
     }
 
+    static inline float srgbToLinear1(float c) {
+        float s = sign(c);
+        float v = fabs(c);
+        float lin = (v <= 0.04045f) ? (v / 12.92f) : pow((v + 0.055f) / 1.055f, 2.4f);
+        return s * lin;
+    }
+
+    static inline float3 srgbToLinear(float3 rgb) {
+        return float3(srgbToLinear1(rgb.r), srgbToLinear1(rgb.g), srgbToLinear1(rgb.b));
+    }
+
+    static inline float linearToSRGB1(float c) {
+        float s = sign(c);
+        float v = fabs(c);
+        float enc = (v <= 0.0031308f) ? (v * 12.92f) : (1.055f * pow(v, 1.0f / 2.4f) - 0.055f);
+        return s * enc;
+    }
+
+    static inline float3 linearToSRGB(float3 rgb) {
+        return float3(linearToSRGB1(rgb.r), linearToSRGB1(rgb.g), linearToSRGB1(rgb.b));
+    }
+
+    static inline float3 applyLinearExposure(float3 encodedRGB, float expGain, bool hasExposure) {
+        if (!hasExposure) {
+            return encodedRGB;
+        }
+        return linearToSRGB(srgbToLinear(encodedRGB) * expGain);
+    }
+
     fragment float4 kestrelViewportFragment(
         VertexOut in [[stage_in]],
         texture2d<float, access::sample> imageTex [[texture(0)]],
@@ -63,22 +92,23 @@ public enum ViewportShaders {
             mip_filter::linear
         );
 
-        float expGain = (abs(u.exposureEV) > 0.001) ? exp2(u.exposureEV) : 1.0;
+        bool hasExposure = abs(u.exposureEV) > 0.001f;
+        float expGain = hasExposure ? exp2(u.exposureEV) : 1.0f;
         float4 color = imageTex.sample(mipSampler, in.uv);
-        color.rgb *= expGain;
+        color.rgb = applyLinearExposure(color.rgb, expGain, hasExposure);
 
         if (u.focusPeaking > 0.01) {
             float2 fw = fwidth(in.uv);
             float2 t = max(u.texelSize, fw);
 
-            float tl = luma(imageTex.sample(mipSampler, in.uv + float2(-t.x, -t.y)).rgb * expGain);
-            float tc = luma(imageTex.sample(mipSampler, in.uv + float2( 0.0, -t.y)).rgb * expGain);
-            float tr = luma(imageTex.sample(mipSampler, in.uv + float2( t.x, -t.y)).rgb * expGain);
-            float ml = luma(imageTex.sample(mipSampler, in.uv + float2(-t.x,  0.0)).rgb * expGain);
-            float mr = luma(imageTex.sample(mipSampler, in.uv + float2( t.x,  0.0)).rgb * expGain);
-            float bl = luma(imageTex.sample(mipSampler, in.uv + float2(-t.x,  t.y)).rgb * expGain);
-            float bc = luma(imageTex.sample(mipSampler, in.uv + float2( 0.0,  t.y)).rgb * expGain);
-            float br = luma(imageTex.sample(mipSampler, in.uv + float2( t.x,  t.y)).rgb * expGain);
+            float tl = luma(applyLinearExposure(imageTex.sample(mipSampler, in.uv + float2(-t.x, -t.y)).rgb, expGain, hasExposure));
+            float tc = luma(applyLinearExposure(imageTex.sample(mipSampler, in.uv + float2( 0.0, -t.y)).rgb, expGain, hasExposure));
+            float tr = luma(applyLinearExposure(imageTex.sample(mipSampler, in.uv + float2( t.x, -t.y)).rgb, expGain, hasExposure));
+            float ml = luma(applyLinearExposure(imageTex.sample(mipSampler, in.uv + float2(-t.x,  0.0)).rgb, expGain, hasExposure));
+            float mr = luma(applyLinearExposure(imageTex.sample(mipSampler, in.uv + float2( t.x,  0.0)).rgb, expGain, hasExposure));
+            float bl = luma(applyLinearExposure(imageTex.sample(mipSampler, in.uv + float2(-t.x,  t.y)).rgb, expGain, hasExposure));
+            float bc = luma(applyLinearExposure(imageTex.sample(mipSampler, in.uv + float2( 0.0,  t.y)).rgb, expGain, hasExposure));
+            float br = luma(applyLinearExposure(imageTex.sample(mipSampler, in.uv + float2( t.x,  t.y)).rgb, expGain, hasExposure));
 
             float gx = -tl - 2.0 * ml - bl + tr + 2.0 * mr + br;
             float gy = -tl - 2.0 * tc - tr + bl + 2.0 * bc + br;

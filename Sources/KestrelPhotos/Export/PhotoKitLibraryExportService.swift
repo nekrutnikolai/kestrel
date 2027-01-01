@@ -16,10 +16,123 @@ import os
 ///   optionally sync `isFavorite = true`, and import encoded merged masters from temporary files that
 ///   are deleted immediately after `performChanges` completes.
 public final class PhotoKitLibraryExportService: LibraryExportService, @unchecked Sendable {
-    private let fileManager = FileManager.default
+    private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
 
-    /// Creates a lightweight PhotoKit / local-disk export service without triggering permission prompts.
-    public init() {}
+    private actor AlbumSerializationLock {
+        private struct Waiter {
+            let id: UUID
+            let continuation: CheckedContinuation<Bool, Never>
+        }
+
+        private var isHeld = false
+        private var waiters: [Waiter] = []
+
+        func acquire() async -> Bool {
+            if Task.isCancelled { return false }
+            if !isHeld {
+                isHeld = true
+                return true
+            }
+            let waiterID = UUID()
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                    if Task.isCancelled {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    if !isHeld {
+                        isHeld = true
+                        continuation.resume(returning: true)
+                        return
+                    }
+                    waiters.append(Waiter(id: waiterID, continuation: continuation))
+                }
+            } onCancel: {
+                Task {
+                    await self.cancelWaiter(id: waiterID)
+                }
+            }
+        }
+
+        func release() {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.continuation.resume(returning: true)
+            } else {
+                isHeld = false
+            }
+        }
+
+        private func cancelWaiter(id: UUID) {
+            if let index = waiters.firstIndex(where: { $0.id == id }) {
+                let waiter = waiters.remove(at: index)
+                waiter.continuation.resume(returning: false)
+            }
+        }
+    }
+
+    private static let staleExportTempAgeSeconds: TimeInterval = 3_600
+    private static let defaultAlbumTitle = "Kestrel Masters"
+
+    private let fileManager = FileManager.default
+    private let albumLock = AlbumSerializationLock()
+
+    /// Creates a lightweight PhotoKit / local-disk export service without triggering permission prompts,
+    /// asynchronously sweeping stale `kestrel-photos-export-*` staging folders older than 1 hour.
+    public init() {
+        DispatchQueue.global(qos: .utility).async {
+            Self.sweepStaleExportTempDirectories()
+        }
+    }
+
+    private static func sweepStaleExportTempDirectories() {
+        autoreleasepool {
+            let fm = FileManager.default
+            let cutoff = Date().addingTimeInterval(-staleExportTempAgeSeconds)
+            let candidateRoots: [URL] = [
+                fm.temporaryDirectory,
+                URL(fileURLWithPath: "/tmp", isDirectory: true)
+            ]
+            var visitedRoots = Set<String>()
+            let keys: [URLResourceKey] = [.contentModificationDateKey, .creationDateKey]
+
+            for root in candidateRoots {
+                let rootPath = root.standardizedFileURL.path
+                guard visitedRoots.insert(rootPath).inserted else { continue }
+                guard let items = try? fm.contentsOfDirectory(
+                    at: root,
+                    includingPropertiesForKeys: keys,
+                    options: [.skipsHiddenFiles]
+                ) else {
+                    continue
+                }
+
+                for itemURL in items where itemURL.lastPathComponent.hasPrefix("kestrel-photos-export-") {
+                    guard let values = try? itemURL.resourceValues(forKeys: Set(keys)),
+                          let timestamp = values.contentModificationDate ?? values.creationDate else {
+                        continue
+                    }
+                    if timestamp < cutoff {
+                        try? fm.removeItem(at: itemURL)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func mapPhotoKitError(_ error: Error) -> Error {
+        if error is CancellationError {
+            return CancellationError()
+        }
+        let nsError = error as NSError
+        // Code 3072 (`PHPhotosError.userCancelled`) or `NSUserCancelledError` means the user cancelled.
+        if nsError.code == 3072 || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
+            return CancellationError()
+        }
+        return LibraryExportError.photoKitOperationFailed(error.localizedDescription)
+    }
 
     /// Exports picked assets and merged masters to Apple Photos or a local directory.
     ///
@@ -74,8 +187,10 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
         try Task.checkCancellation()
         try await ensurePhotoLibraryAuthorized()
 
-        let precheck = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
-        guard precheck.firstObject != nil else {
+        let hasAsset = await Task.detached(priority: .userInitiated) {
+            PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject != nil
+        }.value
+        guard hasAsset else {
             throw LibraryExportError.assetNotFound(localIdentifier)
         }
 
@@ -89,7 +204,7 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
                 changeRequest.isFavorite = isFavorite
             }
         } catch {
-            throw LibraryExportError.photoKitOperationFailed(error.localizedDescription)
+            throw Self.mapPhotoKitError(error)
         }
 
         let didFind = foundLock.withLock { $0 }
@@ -142,8 +257,10 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
 
         if !photoIDs.isEmpty {
             try await ensurePhotoLibraryAuthorized()
-            let precheck = PHAsset.fetchAssets(withLocalIdentifiers: photoIDs, options: nil)
-            if precheck.count > 0 {
+            let precheckCount = await Task.detached(priority: .userInitiated) {
+                PHAsset.fetchAssets(withLocalIdentifiers: photoIDs, options: nil).count
+            }.value
+            if precheckCount > 0 {
                 let deletedPhotoCountLock = OSAllocatedUnfairLock(initialState: 0)
                 do {
                     try await PHPhotoLibrary.shared().performChanges {
@@ -152,16 +269,8 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
                         PHAssetChangeRequest.deleteAssets(fetched)
                         deletedPhotoCountLock.withLock { $0 = fetched.count }
                     }
-                } catch is CancellationError {
-                    throw CancellationError()
                 } catch {
-                    let nsError = error as NSError
-                    // Code 3072 (`PHPhotosError.userCancelled` / `NSUserCancelledError`) means the user clicked
-                    // "Cancel" on macOS's native confirmation sheet—return quietly without surfacing an error banner.
-                    if nsError.code == 3072 || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError) {
-                        throw CancellationError()
-                    }
-                    throw LibraryExportError.photoKitOperationFailed(error.localizedDescription)
+                    throw Self.mapPhotoKitError(error)
                 }
                 deletedCount += deletedPhotoCountLock.withLock { $0 }
             }
@@ -339,12 +448,16 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
         try await ensurePhotoLibraryAuthorized()
 
         let normalizedAlbumTitle = albumTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectiveAlbumTitle = normalizedAlbumTitle.isEmpty ? "Kestrel Picks" : normalizedAlbumTitle
+        let effectiveAlbumTitle = normalizedAlbumTitle.isEmpty ? Self.defaultAlbumTitle : normalizedAlbumTitle
 
         let localPicks = try prepareLocalPicks(from: request.pickedAssets)
-        let existingPhotoIDs: [String] = request.pickedAssets.compactMap { asset in
-            if case let .photoLibrary(localID) = asset.origin { return localID }
-            return nil
+        var seenExistingPhotoIDs = Set<String>()
+        var existingPhotoIDs: [String] = []
+        for asset in request.pickedAssets {
+            if case let .photoLibrary(localID) = asset.origin,
+               seenExistingPhotoIDs.insert(localID).inserted {
+                existingPhotoIDs.append(localID)
+            }
         }
 
         let tempDirectory = fileManager.temporaryDirectory
@@ -393,122 +506,146 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
 
         try Task.checkCancellation()
 
-        let existingCollectionID = findUserAlbumIdentifier(titled: effectiveAlbumTitle)
         let syncFavorites = request.syncFavoritesToExistingPhotos
 
         struct TransactionCounts: Sendable {
             var addedAssets = 0
             var addedMasters = 0
             var syncedFavorites = 0
+            var missingPlaceholders = 0
         }
         let countsLock = OSAllocatedUnfairLock(initialState: TransactionCounts())
         let createdMasterIDsLock = OSAllocatedUnfairLock(initialState: [String]())
 
+        // Serialize album lookup + creation so concurrent auto-saves never create duplicate albums.
+        guard await albumLock.acquire() else {
+            throw CancellationError()
+        }
         do {
+            try Task.checkCancellation()
+            let existingCollectionID = await Task.detached(priority: .userInitiated) { [weak self] in
+                self?.findUserAlbumIdentifier(titled: effectiveAlbumTitle)
+            }.value
+            try Task.checkCancellation()
+
             try await PHPhotoLibrary.shared().performChanges {
-                let albumChangeRequest: PHAssetCollectionChangeRequest?
-                if let existingCollectionID,
-                   let existingCollection = PHAssetCollection.fetchAssetCollections(
-                       withLocalIdentifiers: [existingCollectionID],
-                       options: nil
-                   ).firstObject {
-                    albumChangeRequest = PHAssetCollectionChangeRequest(for: existingCollection)
-                } else {
-                    albumChangeRequest = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(
-                        withTitle: effectiveAlbumTitle
-                    )
-                }
-
-                var itemsToAddToAlbum: [Any] = []
-                var addedAssetCount = 0
-                var addedMasterCount = 0
-                var syncedFavoriteCount = 0
-                var createdMasterIDs: [String] = []
-                createdMasterIDs.reserveCapacity(preparedMasters.count)
-
-                // 1. Add local-file picks as new assets without moving/mutating originals.
-                for pick in localPicks {
-                    let creationRequest = PHAssetCreationRequest.forAsset()
-                    let options = PHAssetResourceCreationOptions()
-                    options.originalFilename = pick.originalFilename
-                    options.shouldMoveFile = false
-                    creationRequest.addResource(with: .photo, fileURL: pick.fileURL, options: options)
-                    if let captureDate = pick.captureDate {
-                        creationRequest.creationDate = captureDate
+                    let albumChangeRequest: PHAssetCollectionChangeRequest?
+                    if let existingCollectionID,
+                       let existingCollection = PHAssetCollection.fetchAssetCollections(
+                           withLocalIdentifiers: [existingCollectionID],
+                           options: nil
+                       ).firstObject {
+                        albumChangeRequest = PHAssetCollectionChangeRequest(for: existingCollection)
+                    } else {
+                        albumChangeRequest = PHAssetCollectionChangeRequest.creationRequestForAssetCollection(
+                            withTitle: effectiveAlbumTitle
+                        )
                     }
-                    if let lat = pick.latitude, let lon = pick.longitude, lat.isFinite, lon.isFinite {
-                        creationRequest.location = CLLocation(latitude: lat, longitude: lon)
-                    }
-                    if let placeholder = creationRequest.placeholderForCreatedAsset {
+
+                    var itemsToAddToAlbum: [Any] = []
+                    var addedAssetCount = 0
+                    var addedMasterCount = 0
+                    var syncedFavoriteCount = 0
+                    var missingPlaceholderCount = 0
+                    var createdMasterIDs: [String] = []
+                    createdMasterIDs.reserveCapacity(preparedMasters.count)
+
+                    // 1. Add local-file picks as new assets without moving/mutating originals.
+                    for pick in localPicks {
+                        let creationRequest = PHAssetCreationRequest.forAsset()
+                        let options = PHAssetResourceCreationOptions()
+                        options.originalFilename = pick.originalFilename
+                        options.shouldMoveFile = false
+                        creationRequest.addResource(with: .photo, fileURL: pick.fileURL, options: options)
+                        if let captureDate = pick.captureDate {
+                            creationRequest.creationDate = captureDate
+                        }
+                        if let lat = pick.latitude, let lon = pick.longitude, lat.isFinite, lon.isFinite {
+                            creationRequest.location = CLLocation(latitude: lat, longitude: lon)
+                        }
+                        guard let placeholder = creationRequest.placeholderForCreatedAsset else {
+                            missingPlaceholderCount += 1
+                            continue
+                        }
                         itemsToAddToAlbum.append(placeholder)
-                    }
-                    addedAssetCount += 1
-                }
-
-                // 2. Link existing Apple Photos assets directly into the album (no iCloud duplication).
-                if !existingPhotoIDs.isEmpty {
-                    let fetched = PHAsset.fetchAssets(withLocalIdentifiers: existingPhotoIDs, options: nil)
-                    var assetsByID: [String: PHAsset] = [:]
-                    assetsByID.reserveCapacity(fetched.count)
-                    fetched.enumerateObjects { phAsset, _, _ in
-                        assetsByID[phAsset.localIdentifier] = phAsset
-                    }
-
-                    for localID in existingPhotoIDs {
-                        guard let phAsset = assetsByID[localID] else { continue }
-                        itemsToAddToAlbum.append(phAsset)
                         addedAssetCount += 1
-                        if syncFavorites {
-                            let assetChange = PHAssetChangeRequest(for: phAsset)
-                            assetChange.isFavorite = true
-                            syncedFavoriteCount += 1
+                    }
+
+                    // 2. Link existing Apple Photos assets directly into the album (no iCloud duplication).
+                    if !existingPhotoIDs.isEmpty {
+                        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: existingPhotoIDs, options: nil)
+                        var assetsByID: [String: PHAsset] = [:]
+                        assetsByID.reserveCapacity(fetched.count)
+                        fetched.enumerateObjects { phAsset, _, _ in
+                            assetsByID[phAsset.localIdentifier] = phAsset
+                        }
+
+                        for localID in existingPhotoIDs {
+                            guard let phAsset = assetsByID[localID] else { continue }
+                            itemsToAddToAlbum.append(phAsset)
+                            addedAssetCount += 1
+                            if syncFavorites {
+                                let assetChange = PHAssetChangeRequest(for: phAsset)
+                                assetChange.isFavorite = true
+                                syncedFavoriteCount += 1
+                            }
                         }
                     }
-                }
 
-                // 3. Import pre-encoded merged masters with embedded EXIF/IPTC/GPS metadata.
-                for master in preparedMasters {
-                    let creationRequest = PHAssetCreationRequest.forAsset()
-                    let options = PHAssetResourceCreationOptions()
-                    options.originalFilename = master.originalFilename
-                    options.shouldMoveFile = false
-                    creationRequest.addResource(with: .photo, fileURL: master.encodedFileURL, options: options)
-                    if let captureDate = master.captureDate {
-                        creationRequest.creationDate = captureDate
-                    }
-                    if let lat = master.latitude, let lon = master.longitude, lat.isFinite, lon.isFinite {
-                        creationRequest.location = CLLocation(latitude: lat, longitude: lon)
-                    }
-                    if let placeholder = creationRequest.placeholderForCreatedAsset {
+                    // 3. Import pre-encoded merged masters with embedded EXIF/IPTC/GPS metadata.
+                    for master in preparedMasters {
+                        let creationRequest = PHAssetCreationRequest.forAsset()
+                        let options = PHAssetResourceCreationOptions()
+                        options.originalFilename = master.originalFilename
+                        options.shouldMoveFile = false
+                        creationRequest.addResource(with: .photo, fileURL: master.encodedFileURL, options: options)
+                        if let captureDate = master.captureDate {
+                            creationRequest.creationDate = captureDate
+                        }
+                        if let lat = master.latitude, let lon = master.longitude, lat.isFinite, lon.isFinite {
+                            creationRequest.location = CLLocation(latitude: lat, longitude: lon)
+                        }
+                        guard let placeholder = creationRequest.placeholderForCreatedAsset else {
+                            missingPlaceholderCount += 1
+                            continue
+                        }
                         itemsToAddToAlbum.append(placeholder)
                         createdMasterIDs.append(placeholder.localIdentifier)
+                        addedMasterCount += 1
                     }
-                    addedMasterCount += 1
-                }
 
-                if !itemsToAddToAlbum.isEmpty {
-                    albumChangeRequest?.addAssets(itemsToAddToAlbum as NSArray)
-                }
+                    if !itemsToAddToAlbum.isEmpty {
+                        albumChangeRequest?.addAssets(itemsToAddToAlbum as NSArray)
+                    }
 
-                let finalCounts = TransactionCounts(
-                    addedAssets: addedAssetCount,
-                    addedMasters: addedMasterCount,
-                    syncedFavorites: syncedFavoriteCount
-                )
-                countsLock.withLock { state in
-                    state = finalCounts
-                }
-                let capturedMasterIDs = createdMasterIDs
-                createdMasterIDsLock.withLock { state in
-                    state = capturedMasterIDs
-                }
+                    let finalCounts = TransactionCounts(
+                        addedAssets: addedAssetCount,
+                        addedMasters: addedMasterCount,
+                        syncedFavorites: syncedFavoriteCount,
+                        missingPlaceholders: missingPlaceholderCount
+                    )
+                    countsLock.withLock { state in
+                        state = finalCounts
+                    }
+                    let capturedMasterIDs = createdMasterIDs
+                    createdMasterIDsLock.withLock { state in
+                        state = capturedMasterIDs
+                    }
             }
+            await albumLock.release()
         } catch {
-            throw LibraryExportError.photoKitOperationFailed(error.localizedDescription)
+            await albumLock.release()
+            throw Self.mapPhotoKitError(error)
+        }
+
+        let counts = countsLock.withLock { $0 }
+        if counts.missingPlaceholders > 0 {
+            throw LibraryExportError.photoKitOperationFailed(
+                "PhotoKit did not return a placeholder for \(counts.missingPlaceholders) exported item(s)."
+            )
         }
 
         onProgress(1.0)
-        let counts = countsLock.withLock { $0 }
         let createdIDs = createdMasterIDsLock.withLock { $0 }
         return ExportResult(
             exportedAssetCount: counts.addedAssets,
@@ -583,102 +720,40 @@ public final class PhotoKitLibraryExportService: LibraryExportService, @unchecke
         try Task.checkCancellation()
         try await ensurePhotoLibraryAuthorized()
 
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
-        guard let phAsset = fetched.firstObject else {
-            throw LibraryExportError.assetNotFound(localIdentifier)
-        }
+        let resourceBox = try await Task.detached(priority: .userInitiated) { () -> UncheckedSendableBox<PHAssetResource> in
+            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+            guard let phAsset = fetched.firstObject else {
+                throw LibraryExportError.assetNotFound(localIdentifier)
+            }
 
-        let resources = PHAssetResource.assetResources(for: phAsset)
-        let preferredResource = resources.first { res in
-            EXIFExtractor.isRAWIdentifier(utiString: res.uniformTypeIdentifier, filename: res.originalFilename)
-        } ?? resources.first { $0.type == .photo }
-            ?? resources.first { $0.type == .fullSizePhoto }
-            ?? resources.first
+            let resources = PHAssetResource.assetResources(for: phAsset)
+            // Respect rendered Apple Photos edits (`.fullSizePhoto`) before falling back to RAW / original `.photo`.
+            let preferredResource = resources.first { $0.type == .fullSizePhoto }
+                ?? resources.first { res in
+                    EXIFExtractor.isRAWIdentifier(utiString: res.uniformTypeIdentifier, filename: res.originalFilename)
+                }
+                ?? resources.first { $0.type == .photo }
+                ?? resources.first
 
-        guard let resource = preferredResource else {
-            throw LibraryExportError.assetNotFound("No exportable resource for \(localIdentifier)")
-        }
+            guard let resource = preferredResource else {
+                throw LibraryExportError.assetNotFound("No exportable resource for \(localIdentifier)")
+            }
+            return UncheckedSendableBox(value: resource)
+        }.value
 
+        let resource = resourceBox.value
         let candidateName = resource.originalFilename.isEmpty ? fallbackFilename : resource.originalFilename
         let destinationURL = collisionSafeURL(in: directoryURL, preferredFilename: candidateName)
 
-        fileManager.createFile(atPath: destinationURL.path, contents: nil)
-        let fileHandle: FileHandle
         do {
-            fileHandle = try FileHandle(forWritingTo: destinationURL)
+            try await PhotosLibraryService.streamResourceToFile(
+                resource,
+                destinationURL: destinationURL,
+                onProgress: nil
+            )
         } catch {
             try? fileManager.removeItem(at: destinationURL)
-            throw LibraryExportError.destinationCreationFailed(destinationURL, underlying: error.localizedDescription)
-        }
-
-        let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
-
-        struct StreamGate {
-            var resumed = false
-            var cancelled = false
-            var requestID: PHAssetResourceDataRequestID?
-            var writeError: Error?
-            var handleClosed = false
-        }
-        let gate = OSAllocatedUnfairLock(initialState: StreamGate())
-        let resourceManager = PHAssetResourceManager.default()
-
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let reqID = resourceManager.requestData(
-                    for: resource,
-                    options: options,
-                    dataReceivedHandler: { chunk in
-                        gate.withLock { state in
-                            guard !state.cancelled, !state.handleClosed, state.writeError == nil else { return }
-                            do {
-                                try fileHandle.write(contentsOf: chunk)
-                            } catch {
-                                state.writeError = error
-                            }
-                        }
-                    },
-                    completionHandler: { error in
-                        let outcome = gate.withLock { state -> (shouldResume: Bool, cancelled: Bool, writeErr: Error?) in
-                            if !state.handleClosed {
-                                try? fileHandle.close()
-                                state.handleClosed = true
-                            }
-                            guard !state.resumed else { return (false, state.cancelled, state.writeError) }
-                            state.resumed = true
-                            return (true, state.cancelled, state.writeError)
-                        }
-                        guard outcome.shouldResume else { return }
-
-                        if outcome.cancelled {
-                            try? FileManager.default.removeItem(at: destinationURL)
-                            continuation.resume(throwing: CancellationError())
-                        } else if let err = error ?? outcome.writeErr {
-                            try? FileManager.default.removeItem(at: destinationURL)
-                            continuation.resume(throwing: LibraryExportError.photoKitOperationFailed(err.localizedDescription))
-                        } else {
-                            continuation.resume()
-                        }
-                    }
-                )
-
-                let cancelImmediately = gate.withLock { state -> PHAssetResourceDataRequestID? in
-                    state.requestID = reqID
-                    return state.cancelled ? reqID : nil
-                }
-                if let cancelID = cancelImmediately {
-                    resourceManager.cancelDataRequest(cancelID)
-                }
-            }
-        } onCancel: {
-            let reqID = gate.withLock { state -> PHAssetResourceDataRequestID? in
-                state.cancelled = true
-                return state.requestID
-            }
-            if let reqID {
-                resourceManager.cancelDataRequest(reqID)
-            }
+            throw Self.mapPhotoKitError(error)
         }
 
         return destinationURL

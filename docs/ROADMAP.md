@@ -119,11 +119,13 @@ flowchart LR
 - [x] **Agent 4:** Opt-in `OnlineSpeciesProvider` (candidate-grounded BYO Vision-LLM with macOS Keychain API key + optional BYO Pl@ntNet v2 API for flora; EXIF-stripped `≤1024 px` subject crop; read-only iNaturalist `/v1/taxa` links).
 - [x] **Agent 6 & 7:** Quiet Species header in Info Inspector (`I`) with Top-3 popover & *"Apply to burst"*, sidebar *By Species* filter, **Sighting-counted Species Distribution card + taxonomic map pins in `Insights` (`⌘3`)**, and IPTC/XMP species export tags.
 
-### Phase 5 — Bi-Directional Apple Photos Write-Back & Production Polish (`✅ Completed — Local Release Bundle`)
+### Phase 5 — Bi-Directional Apple Photos Write-Back, Deep-Zoom Persistence & v0.2.0 Hardening (`✅ Completed — Local Release Bundle`)
 - [x] Read-only `PhotoKit` album browser with progressive iCloud download percentage and task cancellation.
-- [x] **Agent 5:** Bi-directional Apple Photos write-back (Picks → Photos Favorites, merged masters & species captions back to target albums without duplicating existing Photos assets).
-- [x] **Agent 7:** Full `⌘Z` / `⌘⇧Z` Undo/Redo stack across triage flags, group overrides, and species tags.
-- [x] **Wave 2:** VoiceOver & Reduced Motion support, Wave 2 **Gemini Carbon (High)** audit & remediation, and `-O` release `dist/Kestrel.app` packaging script.
+- [x] **Agent 5:** Bi-directional Apple Photos write-back (Favorites `♥` → Photos Favorites, merged masters & species captions back to target albums without duplicating existing Photos assets).
+- [x] **Agent 7:** Full `⌘Z` / `⌃Z` Undo & `⇧⌘Z` / `⌃Y` Redo stack (`O(k)` delta undo) across staged deletions, favorites, group overrides, and species tags.
+- [x] **Favorites + Staged Trash UX:** Retired legacy Pick/Reject UI in favor of Apple Photos Favorites (`F` / `.`), reversible Staged Trash (`⌫` → single `⇧⌘⌫` batch commit), and `Keep Only This` (`⌥⌫`).
+- [x] **Deep-Zoom & Persistent Artifacts:** `1,024 px` Display P3 `PanoramaTilePyramid` + 120 Hz `MetalTiledImageViewport`, persistent Focus Stack & Panorama artifacts (`MergedArtifacts/`, `1 GiB` LRU quota, `merged_masters` SQLite table), and `"Jump to Source Frames"` navigation.
+- [x] **v0.2.0 Audit Remediation & Security Hardening:** Single canonical `KestrelVerify` suite (`Tests/KestrelTests/` removed; `[PASS]`/`[SKIP]`/`[FAIL]` + `--require-gpu`/`--require-ane`; zero real `~/.Trash` or hardcoded user paths), HTTPS/redirect/model-name/secret-scrubbing hardening, `2 MB` manifest cap, `16,384 px` texture clamp, `⌥⌘F` Focus Peaking, `⌘+`/`⌘-` zoom, and `dist/model-pack/THIRD_PARTY_NOTICES.txt`.
 - [ ] Optional external Apple Developer ID notarization & `.dmg` distribution signing (requires paid Developer ID certificate).
 
 ---
@@ -157,8 +159,8 @@ Kestrel/
 │   │   ├── Workflows/       # Agent 7: 2-Up Compare, Stack/Pano HUDs, Export & Undo
 │   │   └── ...              # AppState, KestrelRootView, FilmstripView, InspectorView
 │   ├── KestrelApp/          # Composition root wiring KestrelServices.live
-│   └── KestrelVerify/       # Orthogonal CLI & Apple Silicon M2 GPU/ANE verification suite
-├── Tests/KestrelTests/
+│   └── KestrelVerify/       # Single canonical CLI, UI, GPU/ANE & scale verification suite
+├── dist/model-pack/         # Optional BioCLIP 2.5 ANE pack + THIRD_PARTY_NOTICES.txt
 ├── scripts/bundle-app.sh
 ├── assets/
 └── docs/

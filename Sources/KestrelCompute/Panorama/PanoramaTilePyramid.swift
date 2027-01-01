@@ -76,13 +76,16 @@ public enum PanoramaTilePyramid {
     ///   The written `PanoramaTilePyramidManifest` describing the complete pyramid.
     ///
     /// Throws:
-    ///   `PanoramaTilePyramidError` if source dimensions are invalid or directory/tile/manifest I/O fails.
+    ///   `CancellationError` if the enclosing task is cancelled, or `PanoramaTilePyramidError` if
+    ///   source dimensions are invalid or directory/tile/manifest I/O fails. Partial `tiles/`
+    ///   directories are removed automatically on error or cancellation.
     public static func buildPyramid(
         from source: CGImage,
         into directory: URL,
         tileSize: Int = 1_024,
         jpegQuality: Double = 0.92
     ) throws -> PanoramaTilePyramidManifest {
+        try Task.checkCancellation()
         let width = source.width
         let height = source.height
         guard width >= 1, height >= 1 else {
@@ -103,6 +106,7 @@ public enum PanoramaTilePyramid {
         )
 
         let fileManager = FileManager.default
+        let tilesRoot = directory.appendingPathComponent("tiles", isDirectory: true)
         let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(
             rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
@@ -112,132 +116,178 @@ public enum PanoramaTilePyramid {
             kCGImagePropertyColorModel: kCGImagePropertyColorModelRGB
         ] as CFDictionary
 
-        // Ensure level-0 tile directory exists and encode native 1:1 tiles directly from `source`.
-        let l0 = manifest.levelDimensions(level: 0)
-        try createTileDirectory(forLevel: 0, in: directory, fileManager: fileManager)
+        do {
+            // Ensure level-0 tile directory exists and encode native 1:1 tiles directly from `source`.
+            let l0 = manifest.levelDimensions(level: 0)
+            try createTileDirectory(forLevel: 0, in: directory, fileManager: fileManager)
 
-        for row in 0..<l0.rows {
-            for col in 0..<l0.cols {
-                try autoreleasepool {
-                    let x = col * resolvedTileSize
-                    let y = row * resolvedTileSize
-                    let tileW = min(l0.width - x, resolvedTileSize)
-                    let tileH = min(l0.height - y, resolvedTileSize)
-                    let cropRect = CGRect(x: x, y: y, width: tileW, height: tileH)
-
-                    guard let cropped = source.cropping(to: cropRect) else {
-                        throw PanoramaTilePyramidError.cropFailed(col: col, row: row)
-                    }
-                    guard let ctx = makeOpaqueTileContext(
-                        width: tileW,
-                        height: tileH,
-                        colorSpace: colorSpace,
-                        bitmapInfo: bitmapInfo,
-                        interpolationQuality: .none
-                    ) else {
-                        throw PanoramaTilePyramidError.contextCreationFailed(width: tileW, height: tileH)
-                    }
-
-                    ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: tileW, height: tileH))
-                    guard let tileImage = ctx.makeImage() else {
-                        throw PanoramaTilePyramidError.contextCreationFailed(width: tileW, height: tileH)
-                    }
-
-                    let tileURL = manifest.tileFileURL(in: directory, level: 0, col: col, row: row)
-                    try writeJPEG(tileImage, to: tileURL, properties: destinationProperties)
-                }
-            }
-        }
-
-        // Composite each coarser level L{k+1} from its 2x2 child tiles in L{k} to keep peak RAM bounded.
-        for level in 1..<levelCount {
-            let child = manifest.levelDimensions(level: level - 1)
-            let parent = manifest.levelDimensions(level: level)
-            try createTileDirectory(forLevel: level, in: directory, fileManager: fileManager)
-
-            for row in 0..<parent.rows {
-                for col in 0..<parent.cols {
+            for row in 0..<l0.rows {
+                for col in 0..<l0.cols {
+                    try Task.checkCancellation()
                     try autoreleasepool {
-                        let px0 = col * resolvedTileSize
-                        let px1 = min(parent.width, px0 + resolvedTileSize)
-                        let py0 = row * resolvedTileSize
-                        let py1 = min(parent.height, py0 + resolvedTileSize)
-                        let parentTileW = px1 - px0
-                        let parentTileH = py1 - py0
+                        let x = col * resolvedTileSize
+                        let y = row * resolvedTileSize
+                        let tileW = min(l0.width - x, resolvedTileSize)
+                        let tileH = min(l0.height - y, resolvedTileSize)
+                        let cropRect = CGRect(x: x, y: y, width: tileW, height: tileH)
 
+                        guard let cropped = source.cropping(to: cropRect) else {
+                            throw PanoramaTilePyramidError.cropFailed(col: col, row: row)
+                        }
                         guard let ctx = makeOpaqueTileContext(
-                            width: parentTileW,
-                            height: parentTileH,
+                            width: tileW,
+                            height: tileH,
                             colorSpace: colorSpace,
                             bitmapInfo: bitmapInfo,
-                            interpolationQuality: .high
+                            interpolationQuality: .none
                         ) else {
-                            throw PanoramaTilePyramidError.contextCreationFailed(width: parentTileW, height: parentTileH)
+                            throw PanoramaTilePyramidError.contextCreationFailed(width: tileW, height: tileH)
                         }
 
-                        let cColStart = max(0, (px0 * 2) / resolvedTileSize)
-                        let cColEnd = min(child.cols - 1, max(0, (px1 * 2 - 1) / resolvedTileSize))
-                        let cRowStart = max(0, (py0 * 2) / resolvedTileSize)
-                        let cRowEnd = min(child.rows - 1, max(0, (py1 * 2 - 1) / resolvedTileSize))
-
-                        for cRow in cRowStart...cRowEnd {
-                            for cCol in cColStart...cColEnd {
-                                let childURL = manifest.tileFileURL(in: directory, level: level - 1, col: cCol, row: cRow)
-                                guard let imgSource = CGImageSourceCreateWithURL(childURL as CFURL, uncachedSourceOptions),
-                                      let childImage = CGImageSourceCreateImageAtIndex(imgSource, 0, uncachedSourceOptions) else {
-                                    throw PanoramaTilePyramidError.tileReadFailed(childURL)
-                                }
-
-                                let cx0 = cCol * resolvedTileSize
-                                let cx1 = min(child.width, cx0 + resolvedTileSize)
-                                let cy0 = cRow * resolvedTileSize
-                                let cy1 = min(child.height, cy0 + resolvedTileSize)
-
-                                // Map exact 0.5x scale across interior boundaries while snapping the
-                                // rightmost/bottommost edge of odd-sized levels to fill the full pixel.
-                                let destX0 = Double(cx0) * 0.5 - Double(px0)
-                                let destX1 = (cx1 == child.width)
-                                    ? Double(parent.width - px0)
-                                    : (Double(cx1) * 0.5 - Double(px0))
-                                let destY0 = Double(cy0) * 0.5 - Double(py0)
-                                let destY1 = (cy1 == child.height)
-                                    ? Double(parent.height - py0)
-                                    : (Double(cy1) * 0.5 - Double(py0))
-
-                                // Convert top-left pixel coordinates into CGContext bottom-left coordinates.
-                                let destRect = CGRect(
-                                    x: destX0,
-                                    y: Double(parentTileH) - destY1,
-                                    width: max(0.5, destX1 - destX0),
-                                    height: max(0.5, destY1 - destY0)
-                                )
-                                ctx.draw(childImage, in: destRect)
-                            }
-                        }
-
+                        ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: tileW, height: tileH))
                         guard let tileImage = ctx.makeImage() else {
-                            throw PanoramaTilePyramidError.contextCreationFailed(width: parentTileW, height: parentTileH)
+                            throw PanoramaTilePyramidError.contextCreationFailed(width: tileW, height: tileH)
                         }
 
-                        let tileURL = manifest.tileFileURL(in: directory, level: level, col: col, row: row)
+                        let tileURL = manifest.tileFileURL(in: directory, level: 0, col: col, row: row)
                         try writeJPEG(tileImage, to: tileURL, properties: destinationProperties)
                     }
                 }
             }
-        }
 
-        // Write manifest.json atomically last so partial directories never appear complete.
-        let manifestURL = directory.appendingPathComponent("manifest.json", isDirectory: false)
-        do {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(manifest)
-            try data.write(to: manifestURL, options: .atomic)
+            // Composite each coarser level L{k+1} from its 2x2 child tiles in L{k} to keep peak RAM bounded.
+            for level in 1..<levelCount {
+                try Task.checkCancellation()
+                let child = manifest.levelDimensions(level: level - 1)
+                let parent = manifest.levelDimensions(level: level)
+                try createTileDirectory(forLevel: level, in: directory, fileManager: fileManager)
+
+                for row in 0..<parent.rows {
+                    for col in 0..<parent.cols {
+                        try Task.checkCancellation()
+                        try autoreleasepool {
+                            let px0 = col * resolvedTileSize
+                            let px1 = min(parent.width, px0 + resolvedTileSize)
+                            let py0 = row * resolvedTileSize
+                            let py1 = min(parent.height, py0 + resolvedTileSize)
+                            let parentTileW = px1 - px0
+                            let parentTileH = py1 - py0
+
+                            guard let ctx = makeOpaqueTileContext(
+                                width: parentTileW,
+                                height: parentTileH,
+                                colorSpace: colorSpace,
+                                bitmapInfo: bitmapInfo,
+                                interpolationQuality: .high
+                            ) else {
+                                throw PanoramaTilePyramidError.contextCreationFailed(width: parentTileW, height: parentTileH)
+                            }
+
+                            let cColStart = max(0, min(child.cols - 1, (px0 * 2) / resolvedTileSize))
+                            let cColEnd = max(cColStart, min(child.cols - 1, max(0, (px1 * 2 - 1) / resolvedTileSize)))
+                            let cRowStart = max(0, min(child.rows - 1, (py0 * 2) / resolvedTileSize))
+                            let cRowEnd = max(cRowStart, min(child.rows - 1, max(0, (py1 * 2 - 1) / resolvedTileSize)))
+
+                            for cRow in cRowStart...cRowEnd {
+                                for cCol in cColStart...cColEnd {
+                                    let childURL = manifest.tileFileURL(in: directory, level: level - 1, col: cCol, row: cRow)
+                                    guard let imgSource = CGImageSourceCreateWithURL(childURL as CFURL, uncachedSourceOptions),
+                                          let childImage = CGImageSourceCreateImageAtIndex(imgSource, 0, uncachedSourceOptions) else {
+                                        throw PanoramaTilePyramidError.tileReadFailed(childURL)
+                                    }
+
+                                    let cx0 = cCol * resolvedTileSize
+                                    let cx1 = min(child.width, cx0 + resolvedTileSize)
+                                    let cy0 = cRow * resolvedTileSize
+                                    let cy1 = min(child.height, cy0 + resolvedTileSize)
+
+                                    // Map exact 0.5x scale across interior boundaries while snapping the
+                                    // rightmost/bottommost edge of odd-sized levels to fill the full pixel.
+                                    let destX0 = Double(cx0) * 0.5 - Double(px0)
+                                    let destX1 = (cx1 == child.width)
+                                        ? Double(parent.width - px0)
+                                        : (Double(cx1) * 0.5 - Double(px0))
+                                    let destY0 = Double(cy0) * 0.5 - Double(py0)
+                                    let destY1 = (cy1 == child.height)
+                                        ? Double(parent.height - py0)
+                                        : (Double(cy1) * 0.5 - Double(py0))
+
+                                    // Convert top-left pixel coordinates into CGContext bottom-left coordinates.
+                                    let destRect = CGRect(
+                                        x: destX0,
+                                        y: Double(parentTileH) - destY1,
+                                        width: max(0.5, destX1 - destX0),
+                                        height: max(0.5, destY1 - destY0)
+                                    )
+                                    ctx.draw(childImage, in: destRect)
+                                }
+                            }
+
+                            guard let tileImage = ctx.makeImage() else {
+                                throw PanoramaTilePyramidError.contextCreationFailed(width: parentTileW, height: parentTileH)
+                            }
+
+                            let tileURL = manifest.tileFileURL(in: directory, level: level, col: col, row: row)
+                            try writeJPEG(tileImage, to: tileURL, properties: destinationProperties)
+                        }
+                    }
+                }
+            }
+
+            try Task.checkCancellation()
+
+            // Write manifest.json atomically last so partial directories never appear complete.
+            let manifestURL = directory.appendingPathComponent("manifest.json", isDirectory: false)
+            do {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(manifest)
+                try data.write(to: manifestURL, options: .atomic)
+            } catch {
+                throw PanoramaTilePyramidError.manifestWriteFailed(manifestURL, error.localizedDescription)
+            }
+
+            return manifest
         } catch {
-            throw PanoramaTilePyramidError.manifestWriteFailed(manifestURL, error.localizedDescription)
+            try? fileManager.removeItem(at: tilesRoot)
+            throw error
         }
+    }
 
-        return manifest
+    /// Asynchronously generates a deep-zoom Display P3 tile pyramid off `@MainActor`, propagating
+    /// structured task cancellation and cleaning up any partial `tiles/` directory on failure.
+    ///
+    /// Args:
+    ///   source: Full-resolution stitched panorama `CGImage`.
+    ///   directory: Destination root directory for `manifest.json` and `tiles/L<level>/<col>_<row>.jpg`.
+    ///   tileSize: Square tile edge size in pixels (clamped to `>= 128`, default `1_024`).
+    ///   jpegQuality: Lossy JPEG compression quality clamped to `[0.1, 1.0]` (default `0.92`).
+    ///
+    /// Returns:
+    ///   The written `PanoramaTilePyramidManifest` describing the complete pyramid.
+    ///
+    /// Throws:
+    ///   `CancellationError` if cancelled, or `PanoramaTilePyramidError` on invalid input or I/O failure.
+    public static func buildPyramidAsync(
+        from source: CGImage,
+        into directory: URL,
+        tileSize: Int = 1_024,
+        jpegQuality: Double = 0.92
+    ) async throws -> PanoramaTilePyramidManifest {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: .userInitiated) {
+            try buildPyramid(
+                from: source,
+                into: directory,
+                tileSize: tileSize,
+                jpegQuality: jpegQuality
+            )
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// Validates that `directory` contains a readable `manifest.json` along with root `L0` and overview tiles.
@@ -246,9 +296,14 @@ public enum PanoramaTilePyramid {
     ///   directory: Candidate tile pyramid root directory.
     ///
     /// Returns:
-    ///   `true` when `manifest.json` parses cleanly and both origin `L0` and coarsest overview tiles exist.
+    ///   `true` when `manifest.json` parses cleanly with positive geometry and both origin `L0`
+    ///   and coarsest overview tiles exist.
     public static func validate(directory: URL) -> Bool {
-        guard let manifest = PanoramaTilePyramidManifest.load(from: directory) else {
+        guard let manifest = PanoramaTilePyramidManifest.load(from: directory),
+              manifest.width > 0,
+              manifest.height > 0,
+              manifest.tileSize > 0,
+              manifest.levelCount > 0 else {
             return false
         }
         let fm = FileManager.default

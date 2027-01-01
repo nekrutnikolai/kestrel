@@ -20,6 +20,69 @@ import simd
 @MainActor
 enum KestrelUIExperienceChecks {
 
+    // MARK: - Isolated Test Helpers (Never touch real ~/.Trash or ~/Library/Application Support/Kestrel)
+
+    /// Test `LibraryExportService` redirecting local file deletions into a `tempDir`-scoped fake Trash
+    /// folder so `KestrelVerify` never touches the user's real macOS `~/.Trash`.
+    private struct TempTrashExportService: LibraryExportService {
+        let fakeTrashDirectory: URL
+
+        func export(
+            _ request: ExportRequest,
+            onProgress: @Sendable (Double) -> Void
+        ) async throws -> ExportResult {
+            onProgress(1.0)
+            return ExportResult(
+                exportedAssetCount: request.pickedAssets.count,
+                exportedMasterCount: request.mergedMasters.count,
+                destinationSummary: fakeTrashDirectory.path
+            )
+        }
+
+        func setApplePhotosFavorite(localIdentifier: String, isFavorite: Bool) async throws {
+            _ = (localIdentifier, isFavorite)
+        }
+
+        func deleteAssets(_ assets: [PhotoAsset]) async throws -> Int {
+            let fm = FileManager.default
+            try fm.createDirectory(at: fakeTrashDirectory, withIntermediateDirectories: true)
+            var count = 0
+            for asset in assets {
+                if case let .localFile(url) = asset.origin, fm.fileExists(atPath: url.path) {
+                    var dest = fakeTrashDirectory.appendingPathComponent(url.lastPathComponent)
+                    if fm.fileExists(atPath: dest.path) {
+                        dest = fakeTrashDirectory.appendingPathComponent("\(UUID().uuidString)_\(url.lastPathComponent)")
+                    }
+                    try fm.moveItem(at: url, to: dest)
+                    count += 1
+                } else {
+                    count += 1
+                }
+            }
+            return count
+        }
+    }
+
+    /// Creates a `KestrelAppState` isolated to `tempDir` for both SQLite `SidecarCatalog` and
+    /// `artifactRootDirectory` so tests never write to `~/Library/Application Support/Kestrel/`.
+    private static func makeIsolatedTestState(
+        tempDir: URL,
+        services: KestrelServices? = nil,
+        catalogFilename: String = "catalog.sqlite"
+    ) throws -> KestrelAppState {
+        let catalogURL = tempDir.appendingPathComponent(catalogFilename)
+        var resolvedServices = services ?? MockKestrelServices.make()
+        if services == nil {
+            resolvedServices.exporter = TempTrashExportService(
+                fakeTrashDirectory: tempDir.appendingPathComponent("FakeTrash", isDirectory: true)
+            )
+        }
+        resolvedServices.catalogProvider = { try SidecarCatalog(databaseURL: catalogURL) }
+        let state = KestrelAppState(services: resolvedServices)
+        state.artifactRootDirectory = tempDir.appendingPathComponent("merged-artifacts", isDirectory: true)
+        return state
+    }
+
     // MARK: - Check 1: Hosted Window Mount & Rapid Photo Transition Stability
 
     /// Verifies cold-launch onboarding, live `NSWindow` geometry propagation, and zero empty-state
@@ -527,7 +590,9 @@ enum KestrelUIExperienceChecks {
         }
 
         harness.state.workspaceMode = .gallery
-        workflow.panoramaProjection = .planar
+        var panoSettings = workflow.panoramaAdjustSettings(for: panoGroup.id)
+        panoSettings.projection = .planar
+        workflow.setPanoramaAdjustSettings(panoSettings, for: panoGroup.id)
         workflow.startPanoramaStitch(group: panoGroup, state: harness.state)
 
         try KestrelVerifyRunner.expect(
@@ -1014,6 +1079,7 @@ enum KestrelUIExperienceChecks {
         harness.state.panoramaResults["grp-pano"] = nativePanoResult
         harness.state.selectGroup(panoGroup)
         harness.state.workspaceMode = .loupe
+        await harness.pumpLayout(milliseconds: 20)
         workflow.panoramaBoundaryWarp = 0.35
         workflow.panoramaPreviewMode = .alignmentMap
         workflow.isPanoramaAdjustPopoverPresented = true
@@ -2000,9 +2066,11 @@ enum KestrelUIExperienceChecks {
 
         var services = MockKestrelServices.make()
         services.speciesID = MixedWildlifeMockSpeciesService()
-        services.exporter = PhotoKitLibraryExportService()
+        services.exporter = TempTrashExportService(
+            fakeTrashDirectory: tempDir.appendingPathComponent("FakeTrash", isDirectory: true)
+        )
 
-        let state = KestrelAppState(services: services)
+        let state = try makeIsolatedTestState(tempDir: tempDir, services: services)
         defer { state.cancelAllBackgroundTasks() }
         await state.bootstrap()
 
@@ -2026,18 +2094,6 @@ enum KestrelUIExperienceChecks {
         let f1URL = tempDir.appendingPathComponent(f1Name)
         let f2URL = tempDir.appendingPathComponent("KESTREL_TEST_\(uniqueTag)_2.JPG")
         let f3URL = tempDir.appendingPathComponent("BLDG_TEST_\(uniqueTag)_1.JPG")
-        defer {
-            var candidateTrashes: [URL] = [
-                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
-            ]
-            candidateTrashes.append(contentsOf: FileManager.default.urls(for: .trashDirectory, in: .userDomainMask))
-            if let envHome = ProcessInfo.processInfo.environment["HOME"] {
-                candidateTrashes.append(URL(fileURLWithPath: envHome, isDirectory: true).appendingPathComponent(".Trash", isDirectory: true))
-            }
-            for trashDir in candidateTrashes {
-                try? FileManager.default.removeItem(at: trashDir.appendingPathComponent(f1Name))
-            }
-        }
         for url in [f1URL, f2URL, f3URL] {
             try Data("jpeg-placeholder".utf8).write(to: url)
         }
@@ -2252,7 +2308,7 @@ enum KestrelUIExperienceChecks {
         )
 
         // 6. Verify real 4-part BioCLIP 2.5 Neural Engine + 36,059-species pack zero-copy link & inference when outside sandbox:
-        let realPackURL = URL(fileURLWithPath: "/Users/nekrutnikolai/git/kestrel/dist/model-pack", isDirectory: true)
+        let realPackURL = HardwareTelemetryProbe.resolveModelPackDirectory()
         var aneSummary = "pack=skipped-in-sandbox"
         if MTLCreateSystemDefaultDevice() != nil,
            FileManager.default.fileExists(atPath: realPackURL.appendingPathComponent("part0.mlmodelc").path) {
@@ -2273,10 +2329,10 @@ enum KestrelUIExperienceChecks {
                     "Blank gray non-wildlife square must return isWildlife == false, got \(blankPred.primary.commonName)"
                 )
 
-                // 6b. Real iNaturalist benchmark photo (when available on local machine) must classify to real species/family:
-                let samplePhotoURL = URL(fileURLWithPath: "/Users/nekrutnikolai/git/wildlife-id/data/val/413016217.jpg")
+                // 6b. Optional real wildlife benchmark photo (via KESTREL_SAMPLE_WILDLIFE_IMAGE env override):
                 var verdictSummary = "blankRejected=OK"
-                if let src = CGImageSourceCreateWithURL(samplePhotoURL as CFURL, nil),
+                if let samplePhotoURL = HardwareTelemetryProbe.resolveOptionalSampleWildlifeImageURL(),
+                   let src = CGImageSourceCreateWithURL(samplePhotoURL as CFURL, nil),
                    let realCG = CGImageSourceCreateImageAtIndex(src, 0, nil) {
                     let realPred = try await liveSpecies.identifySpecies(for: a2, preview: realCG, neighborAssets: [])
                     try KestrelVerifyRunner.expect(
@@ -2442,7 +2498,9 @@ enum KestrelUIExperienceChecks {
         var services = MockKestrelServices.make()
         services.photoSource = TabChurnResilientMockPhotoSource()
         services.speciesID = PacedMockSpeciesService(delayMilliseconds: 55)
-        services.exporter = PhotoKitLibraryExportService()
+        services.exporter = TempTrashExportService(
+            fakeTrashDirectory: tempDir.appendingPathComponent("FakeTrash", isDirectory: true)
+        )
         services.catalogProvider = {
             try SidecarCatalog(databaseURL: catalogURL)
         }
@@ -2660,6 +2718,7 @@ enum KestrelUIExperienceChecks {
                 && harness.state.wildlifeScanEstimatedSecondsRemaining == nil,
             "cancelWildlifeScan failed to reset scanning/popover/ETA state cleanly"
         )
+        // Intentional brief negative-assertion window confirming cancelled scan does not advance.
         try? await Task.sleep(for: .milliseconds(60))
         try KestrelVerifyRunner.expect(
             harness.state.wildlifeScanCompletedCount == completedAtCancel,
@@ -2889,20 +2948,6 @@ enum KestrelUIExperienceChecks {
         let trashTag = UUID().uuidString.prefix(8)
         let disposableFileName = "KESTREL_C20_DEL_\(trashTag).JPG"
         let disposableFileURL = tempDir.appendingPathComponent(disposableFileName)
-        defer {
-            var candidateTrashes: [URL] = [
-                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
-            ]
-            candidateTrashes.append(contentsOf: FileManager.default.urls(for: .trashDirectory, in: .userDomainMask))
-            if let envHome = ProcessInfo.processInfo.environment["HOME"] {
-                candidateTrashes.append(
-                    URL(fileURLWithPath: envHome, isDirectory: true).appendingPathComponent(".Trash", isDirectory: true)
-                )
-            }
-            for trashDir in candidateTrashes {
-                try? FileManager.default.removeItem(at: trashDir.appendingPathComponent(disposableFileName))
-            }
-        }
         try Data("jpeg-placeholder".utf8).write(to: disposableFileURL)
 
         let disposableAsset = PhotoAsset(
@@ -2964,22 +3009,6 @@ enum KestrelUIExperienceChecks {
             "KESTREL_C20_KEEP_\(trashTag)_2.JPG"
         ]
         let burstCullURLs = burstCullNames.map { tempDir.appendingPathComponent($0) }
-        defer {
-            var candidateTrashes: [URL] = [
-                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
-            ]
-            candidateTrashes.append(contentsOf: FileManager.default.urls(for: .trashDirectory, in: .userDomainMask))
-            if let envHome = ProcessInfo.processInfo.environment["HOME"] {
-                candidateTrashes.append(
-                    URL(fileURLWithPath: envHome, isDirectory: true).appendingPathComponent(".Trash", isDirectory: true)
-                )
-            }
-            for trashDir in candidateTrashes {
-                for name in burstCullNames {
-                    try? FileManager.default.removeItem(at: trashDir.appendingPathComponent(name))
-                }
-            }
-        }
         for url in burstCullURLs {
             try Data("jpeg-placeholder".utf8).write(to: url)
         }
@@ -3053,22 +3082,6 @@ enum KestrelUIExperienceChecks {
         let multiFSURLs = multiFSNames.map { tempDir.appendingPathComponent($0) }
         let multiGalNames = (1...4).map { "KESTREL_C20_MGAL_\(trashTag)_\($0).JPG" }
         let multiGalURLs = multiGalNames.map { tempDir.appendingPathComponent($0) }
-        defer {
-            var candidateTrashes: [URL] = [
-                FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash", isDirectory: true)
-            ]
-            candidateTrashes.append(contentsOf: FileManager.default.urls(for: .trashDirectory, in: .userDomainMask))
-            if let envHome = ProcessInfo.processInfo.environment["HOME"] {
-                candidateTrashes.append(
-                    URL(fileURLWithPath: envHome, isDirectory: true).appendingPathComponent(".Trash", isDirectory: true)
-                )
-            }
-            for trashDir in candidateTrashes {
-                for name in multiFSNames + multiGalNames {
-                    try? FileManager.default.removeItem(at: trashDir.appendingPathComponent(name))
-                }
-            }
-        }
         for url in multiFSURLs + multiGalURLs {
             try Data("jpeg-placeholder".utf8).write(to: url)
         }
@@ -3656,16 +3669,16 @@ enum KestrelUIExperienceChecks {
             "Expected concurrent Keep Only This on 5-frame B1 to cull 4 frames, got \(raceCulled)"
         )
 
-        // Wait 220 ms (plus headroom if under load) for delayed groupRefinementTask to publish all background chunks.
-        try await Task.sleep(for: .milliseconds(220))
-        let raceFinishDeadline = CFAbsoluteTimeGetCurrent() + 1.0
+        // Wait via bounded condition barrier for delayed groupRefinementTask to publish all background chunks.
+        let raceFinishDeadline = CFAbsoluteTimeGetCurrent() + 2.0
         while CFAbsoluteTimeGetCurrent() < raceFinishDeadline {
             if delayedGrouper.refinementFinishedCount >= 1 {
                 break
             }
+            await Task.yield()
             try await Task.sleep(for: .milliseconds(15))
         }
-        try await Task.sleep(for: .milliseconds(35))
+        await Task.yield()
         try KestrelVerifyRunner.expect(
             delayedGrouper.refinementFinishedCount >= 1,
             "Delayed groupRefinementTask did not finish within timeout"
@@ -4495,7 +4508,14 @@ enum KestrelUIExperienceChecks {
 
             pState.recordPersistedPanorama(persisted)
             pState.linkExportedMergedMasterIdentifier("km-exported-tiff-1", forGroupID: "g-pano-c20l")
-            try await Task.sleep(for: .milliseconds(60))
+            let persistDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+            while CFAbsoluteTimeGetCurrent() < persistDeadline {
+                if await persistCatalog.loadMergedMaster(exportedAssetID: "km-exported-tiff-1") != nil {
+                    break
+                }
+                await Task.yield()
+                try await Task.sleep(for: .milliseconds(10))
+            }
 
             let byExport = await persistCatalog.loadMergedMaster(exportedAssetID: "km-exported-tiff-1")
             let byGroup = await persistCatalog.loadMergedMaster(sourceGroupID: "g-pano-c20l", kind: .panorama)

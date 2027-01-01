@@ -3,58 +3,113 @@ import Foundation
 import KestrelCore
 import OSLog
 
-/// Actor holding the lazily loaded 4-part BioCLIP encoder and species embedding bank for the active model pack version.
+/// Actor holding the lazily loaded 4-part BioCLIP encoder and species embedding bank for the active model pack.
 ///
-/// Coalesces concurrent `resolveRuntime` calls via `inFlightLoad` so `bootstrap()` pre-warming and an
-/// immediate user click on `Identify` never invoke `MLComputePlan.load` / `MLModel(contentsOf:)` concurrently
-/// against Apple's `e5rt` Neural Engine bundle cache.
+/// Coalesces concurrent `resolveRuntime` calls via `inFlightLoad` keyed by `(version, directoryPath)` and
+/// a unique `UUID` token so `bootstrap()` pre-warming, invalidations, and immediate user clicks never race
+/// against Apple's `e5rt` Neural Engine bundle cache or serve a stale directory.
 private actor SpeciesRuntimeState {
-    private var loadedVersion: String?
+    private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "SpeciesRuntimeState")
+
+    struct CacheKey: Equatable, Sendable {
+        let version: String
+        let directoryPath: String
+    }
+
+    struct ResolvedRuntime: Sendable {
+        let encoder: BioCLIPNeuralEngineEncoder
+        let bank: SpeciesTaxonomyBank?
+        let bankLoadError: String?
+    }
+
+    private var loadedKey: CacheKey?
     private var encoder: BioCLIPNeuralEngineEncoder?
     private var taxonomyBank: SpeciesTaxonomyBank?
+    private var bankLoadError: String?
     private var inFlightLoad: (
-        version: String,
-        task: Task<(encoder: BioCLIPNeuralEngineEncoder, bank: SpeciesTaxonomyBank?), Error>
+        id: UUID,
+        key: CacheKey,
+        task: Task<ResolvedRuntime, Error>
     )?
 
     func invalidate() {
         inFlightLoad?.task.cancel()
         inFlightLoad = nil
-        loadedVersion = nil
+        loadedKey = nil
         encoder = nil
         taxonomyBank = nil
+        bankLoadError = nil
     }
 
     func resolveRuntime(
         for descriptor: InstalledModelPackDescriptor
-    ) async throws -> (encoder: BioCLIPNeuralEngineEncoder, bank: SpeciesTaxonomyBank?) {
-        if loadedVersion == descriptor.version, let existingEncoder = encoder {
-            return (existingEncoder, taxonomyBank)
+    ) async throws -> ResolvedRuntime {
+        let key = CacheKey(
+            version: descriptor.version,
+            directoryPath: descriptor.directoryURL.standardizedFileURL.path
+        )
+        if loadedKey == key, let existingEncoder = encoder {
+            return ResolvedRuntime(
+                encoder: existingEncoder,
+                bank: taxonomyBank,
+                bankLoadError: bankLoadError
+            )
         }
-        if let active = inFlightLoad, active.version == descriptor.version {
+        if let active = inFlightLoad, active.key == key {
             return try await active.task.value
         }
 
+        inFlightLoad?.task.cancel()
+        let loadID = UUID()
         let directoryURL = descriptor.directoryURL
-        let version = descriptor.version
-        let loadTask = Task<(encoder: BioCLIPNeuralEngineEncoder, bank: SpeciesTaxonomyBank?), Error> {
+        let loadTask = Task<ResolvedRuntime, Error> {
+            try Task.checkCancellation()
             let loadedEncoder = try await BioCLIPNeuralEngineEncoder.load(from: directoryURL)
-            let loadedBank = try? SpeciesTaxonomyBank.load(from: directoryURL)
-            return (loadedEncoder, loadedBank)
+            try Task.checkCancellation()
+
+            let loadedBank: SpeciesTaxonomyBank?
+            let loadErrorMessage: String?
+            do {
+                loadedBank = try SpeciesTaxonomyBank.load(from: directoryURL)
+                loadErrorMessage = nil
+            } catch {
+                let fm = FileManager.default
+                let desc = error.localizedDescription
+                let isMissingBankNotice = desc.contains("No species_bank.json or species_taxonomy.json found")
+                    && !fm.fileExists(atPath: directoryURL.appendingPathComponent("species_bank.json").path)
+                    && !fm.fileExists(atPath: directoryURL.appendingPathComponent("species_taxonomy.json").path)
+                if !isMissingBankNotice {
+                    Self.logger.error(
+                        "Failed loading species taxonomy bank from \(directoryURL.path, privacy: .public): \(desc, privacy: .public)"
+                    )
+                    loadErrorMessage = desc
+                } else {
+                    loadErrorMessage = nil
+                }
+                loadedBank = nil
+            }
+
+            try Task.checkCancellation()
+            return ResolvedRuntime(
+                encoder: loadedEncoder,
+                bank: loadedBank,
+                bankLoadError: loadErrorMessage
+            )
         }
-        inFlightLoad = (version: version, task: loadTask)
+        inFlightLoad = (id: loadID, key: key, task: loadTask)
 
         do {
             let resolved = try await loadTask.value
-            if inFlightLoad?.version == version {
+            if inFlightLoad?.id == loadID {
                 inFlightLoad = nil
-                self.loadedVersion = version
+                self.loadedKey = key
                 self.encoder = resolved.encoder
                 self.taxonomyBank = resolved.bank
+                self.bankLoadError = resolved.bankLoadError
             }
             return resolved
         } catch {
-            if inFlightLoad?.version == version {
+            if inFlightLoad?.id == loadID {
                 inFlightLoad = nil
             }
             throw error
@@ -106,7 +161,7 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         onlineCacheDirectoryURL: URL? = nil,
         keychainServiceName: String = SpeciesAPIKeyStore.defaultServiceName,
         visionLLMConfiguration: VisionLLMConfiguration = VisionLLMConfiguration(),
-        urlSession: URLSession = .shared,
+        urlSession: URLSession? = nil,
         onlineTransport: OnlineSpeciesVerifier.HTTPTransport? = nil
     ) {
         let store = SpeciesAPIKeyStore(serviceName: keychainServiceName)
@@ -230,10 +285,11 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
                 )
             }
 
-            let (encoder, optionalBank) = try await runtimeState.resolveRuntime(for: installedPack)
+            let runtime = try await runtimeState.resolveRuntime(for: installedPack)
             try Task.checkCancellation()
+            let encoder = runtime.encoder
 
-            guard let bank = optionalBank else {
+            guard let bank = runtime.bank else {
                 let combinedVision = cropExtractor.extractAllSignalsAndBoxes(in: preview)
                 try Task.checkCancellation()
                 let primaryTightBox = combinedVision.crops.compactMap(\.tightSubjectBox).first
@@ -242,12 +298,18 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
                     location: resolvedLocation,
                     subjectBoundingBox: primaryTightBox
                 )
+                let bankNote: String
+                if let bankError = runtime.bankLoadError {
+                    bankNote = "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but loading the species bank failed: \(bankError) Showing Tier-0 Apple Vision coarse group."
+                } else {
+                    bankNote = "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but no species taxonomy/embeddings bank file (`species_bank.json` or `species_taxonomy.json` + `species_embeddings.fp16`) was found in \(installedPack.directoryPath). Run `uv run docs/research/species-id/code/build_kestrel_pack.py \"\(installedPack.directoryPath)\"` to generate the offline species bank. Showing Tier-0 Apple Vision coarse group."
+                }
                 return SpeciesPrediction(
                     primary: fallback.primary,
                     alternatives: fallback.alternatives,
                     hasOverconfidenceWarning: false,
                     isOutOfRangeOrCaptiveWarning: false,
-                    diagnosticNote: "BioCLIP 2.5 encoder is loaded (\(installedPack.version)), but no species taxonomy/embeddings bank file (`species_bank.json` or `species_taxonomy.json` + `species_embeddings.fp16`) was found in \(installedPack.directoryPath). Run `uv run docs/research/species-id/code/build_kestrel_pack.py \"\(installedPack.directoryPath)\"` to generate the offline species bank. Showing Tier-0 Apple Vision coarse group.",
+                    diagnosticNote: bankNote,
                     isOnlineVerified: false,
                     subjectBoundingBox: fallback.subjectBoundingBox
                 )
@@ -257,32 +319,20 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
             try Task.checkCancellation()
             let encoderSummary = encoder.computeSummary
 
-            // 1-Crop Non-Wildlife Fast Gate: for obvious non-wildlife frames (no biological Vision hints
-            // and either strong non-wildlife labels or no detected subject boxes), encode ONLY the whole
-            // frame (`crops[0]`, ~68 ms) first. If negative prompts are within 0.05 of the best species,
-            // exit immediately without running crops `1..<N`; otherwise encode only the remaining crops.
+            // 1-Crop Non-Wildlife Fast Gate: only trigger when Vision finds NEITHER biological hints NOR
+            // any foreground/saliency subject boxes. If Vision detected a subject box (e.g. a distant small
+            // bird perched on a building or fence), never short-circuit on the full frame alone.
             let hasAnyBiologicalVisionHint = combinedVision.signals.labels.contains { item in
-                item.confidence >= 0.12 && (
-                    item.identifier.contains("animal") ||
-                    item.identifier.contains("bird") ||
-                    item.identifier.contains("mammal") ||
-                    item.identifier.contains("insect") ||
-                    item.identifier.contains("reptile") ||
-                    item.identifier.contains("amphibian") ||
-                    item.identifier.contains("fish") ||
-                    item.identifier.contains("wildlife") ||
-                    item.identifier.contains("plant") ||
-                    item.identifier.contains("flower") ||
-                    item.identifier.contains("tree") ||
-                    item.identifier.contains("flora") ||
-                    item.identifier.contains("fungus") ||
-                    item.identifier.contains("mushroom")
-                )
+                guard item.confidence >= 0.12 else { return false }
+                let id = item.identifier.lowercased()
+                return Self.birdRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
+                    || Self.plantRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
+                    || Self.faunaRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
+                    || Self.fungiRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
             }
 
-            let isFastNonWildlifeCandidate =
-                (combinedVision.signals.isLikelyNonWildlife && !hasAnyBiologicalVisionHint) ||
-                (combinedVision.foregroundBoxes.isEmpty && combinedVision.saliencyBoxes.isEmpty && !hasAnyBiologicalVisionHint)
+            let hasSubjectBoxes = !combinedVision.foregroundBoxes.isEmpty || !combinedVision.saliencyBoxes.isEmpty
+            let isFastNonWildlifeCandidate = !hasAnyBiologicalVisionHint && !hasSubjectBoxes
 
             let embeddings: [[Float]]
             if isFastNonWildlifeCandidate, let firstCrop = combinedVision.crops.first {
@@ -349,7 +399,11 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         apiKey: String,
         includeCoarseLocation: Bool
     ) async throws -> SpeciesPrediction {
-        let subjectCrop = extractPrimarySubjectCrop(from: crop)
+        let subjectCrop = resolveCropForOnlineVerification(
+            asset: asset,
+            inputImage: crop,
+            offlinePrediction: offlinePrediction
+        )
         return try await onlineVerifier.verifyOnline(
             asset: asset,
             crop: subjectCrop,
@@ -358,6 +412,49 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
             apiKey: apiKey,
             includeCoarseLocation: includeCoarseLocation
         )
+    }
+
+    /// Resolves the image crop sent to online verification without double-cropping an already-cropped input
+    /// and preferring `offlinePrediction.subjectBoundingBox` when available.
+    private func resolveCropForOnlineVerification(
+        asset: PhotoAsset,
+        inputImage: CGImage,
+        offlinePrediction: SpeciesPrediction
+    ) -> CGImage {
+        let inputW = Double(max(1, inputImage.width))
+        let inputH = Double(max(1, inputImage.height))
+        let inputAspect = inputW / inputH
+
+        // Detect whether the caller already passed a pre-cropped subject image instead of the full frame.
+        let appearsAlreadyCropped: Bool = {
+            if let pw = asset.metadata.pixelWidth, let ph = asset.metadata.pixelHeight, pw > 0, ph > 0 {
+                let fullAspect = Double(pw) / Double(ph)
+                let relDiff = abs(inputAspect - fullAspect) / max(inputAspect, fullAspect)
+                if relDiff > 0.15 {
+                    return true
+                }
+            }
+            return false
+        }()
+
+        if appearsAlreadyCropped {
+            return inputImage
+        }
+
+        // Honor the winning offline subject bounding box directly without re-running Vision.
+        if let box = offlinePrediction.subjectBoundingBox {
+            return SpeciesCropExtractor.cropSubject(from: inputImage, normalizedBox: box, margin: 0.12) ?? inputImage
+        }
+
+        // Avoid destructively center-cropping small/pre-cropped images when no subject box is detected.
+        guard max(inputImage.width, inputImage.height) > 384 else {
+            return inputImage
+        }
+        let crops = cropExtractor.extractMultiCrops(from: inputImage)
+        if let subject = crops.first(where: { $0.source == "foreground" || $0.source == "saliency" }) {
+            return subject.image
+        }
+        return inputImage
     }
 
     /// Loads the stored BYO API key for `provider` from macOS Keychain.
@@ -449,6 +546,10 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         "plant", "flower", "tree", "flora", "cactus", "succulent", "leaf", "foliage", "forest",
         "woods", "blossom", "bloom", "wildflower", "fern", "moss", "shrub", "herb", "grass",
         "vegetation", "conifer", "pine", "oak", "palm", "botanical"
+    ]
+
+    private static let fungiRollupFragments: [String] = [
+        "fungus", "fungi", "mushroom", "toadstool", "lichen"
     ]
 
     private static let faunaRollupFragments: [String] = [
@@ -561,5 +662,6 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
     /// (https://developer.apple.com/design/human-interface-guidelines).
     public func purgeIdleRuntime() async {
         await runtimeState.invalidate()
+        await onlineVerifier.evictMemoryCache()
     }
 }

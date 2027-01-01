@@ -1,3 +1,12 @@
+> [!NOTE]
+> **Status — Implemented:** The native Swift / Accelerate / Metal algorithmic upgrades researched in this document have been implemented in:
+> - [PanoramaTilePyramid.swift](file:///Users/nekrutnikolai/git/kestrel/Sources/KestrelCompute/Panorama/PanoramaTilePyramid.swift) (`1,024 px` Display P3 deep-zoom tile pyramids)
+> - [PanoramaAlignmentMapRenderer.swift](file:///Users/nekrutnikolai/git/kestrel/Sources/KestrelCompute/Panorama/PanoramaAlignmentMapRenderer.swift) (`Result | Alignment` seams & matched-features diagnostic viewer)
+> - [MetalPanoramaService.swift](file:///Users/nekrutnikolai/git/kestrel/Sources/KestrelCompute/Panorama/MetalPanoramaService.swift) (16-bit extended-linear Display P3, 3D $SO(3)$ bundle adjustment, radial vignette compensation, Graph-Cut seams, adaptive `Boundary Warp`, two-pass full-sensor column streaming)
+> - [MetalFocusStackService.swift](file:///Users/nekrutnikolai/git/kestrel/Sources/KestrelCompute/FocusStack/MetalFocusStackService.swift) (`Natural` Guided-Filter Depth Map & `Detailed` Extended-Linear Pyramid modes, MAD bokeh noise gate, symmetric running-max softmax, `1280 px` 6-DOF affine alignment)
+>
+> The tables below reflect the pre-upgrade baseline audit that motivated these implementations; see [ENGINEERING_LOG.md](ENGINEERING_LOG.md) §12.4–§12.23 for implementation and verification history.
+
 # Industry & Open-Source Panorama Stitching and Focus Stacking Study
 
 > [!IMPORTANT]

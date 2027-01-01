@@ -136,6 +136,56 @@ public protocol RAWDecoder: Sendable {
         metalContext: MetalContext,
         isInteractive: Bool
     ) async throws -> SendableTexture
+    /// Demosaics or decodes a local image URL on GPU with explicit interactive priority and mipmap control.
+    ///
+    /// Args:
+    ///   url: Local file URL of the RAW or standard image.
+    ///   maxDimension: Optional longest-edge cap in pixels (`nil` decodes full sensor resolution without mipmaps).
+    ///   metalContext: Shared Apple Silicon Metal and Display P3 Core Image context.
+    ///   isInteractive: `true` for interactive Loupe zoom/selection (LIFO preemption), `false` for background prefetches (FIFO).
+    ///   allowMipmaps: When `false`, skips mipmap allocation and blit generation even for working-resolution textures
+    ///     (saving ~33% GPU RAM for compute consumers such as focus stacking).
+    ///
+    /// Returns:
+    ///   A Display P3 `.bgr10a2Unorm` (with `.rgba16Float` fallback) `SendableTexture`.
+    ///
+    /// Throws:
+    ///   `RAWDecodeError` if demosaicing or GPU rendering fails, or `CancellationError` if cancelled.
+    func decodeGPU(
+        from url: URL,
+        maxDimension: Int?,
+        metalContext: MetalContext,
+        isInteractive: Bool,
+        allowMipmaps: Bool
+    ) async throws -> SendableTexture
+
+    /// Demosaics or decodes in-memory image bytes on GPU with explicit interactive priority and mipmap control.
+    ///
+    /// Args:
+    ///   data: Original RAW or standard image bytes.
+    ///   isRAW: Whether to invoke `CIRAWFilter`.
+    ///   identifierHint: Optional Uniform Type Identifier string aiding RAW container detection.
+    ///   orientation: Optional PhotoKit `CGImagePropertyOrientation` override.
+    ///   maxDimension: Optional longest-edge cap in pixels (`nil` decodes full sensor resolution without mipmaps).
+    ///   metalContext: Shared Apple Silicon Metal and Display P3 Core Image context.
+    ///   isInteractive: `true` for interactive Loupe zoom/selection (LIFO preemption), `false` for background prefetches (FIFO).
+    ///   allowMipmaps: When `false`, skips mipmap allocation and blit generation even for working-resolution textures.
+    ///
+    /// Returns:
+    ///   A Display P3 `.bgr10a2Unorm` (with `.rgba16Float` fallback) `SendableTexture`.
+    ///
+    /// Throws:
+    ///   `RAWDecodeError` if demosaicing or GPU rendering fails, or `CancellationError` if cancelled.
+    func decodeGPU(
+        from data: Data,
+        isRAW: Bool,
+        identifierHint: String?,
+        orientation: CGImagePropertyOrientation?,
+        maxDimension: Int?,
+        metalContext: MetalContext,
+        isInteractive: Bool,
+        allowMipmaps: Bool
+    ) async throws -> SendableTexture
 }
 
 /// Default Tier 1.5 fast Unified-Memory scrub texture helpers and priority-forwarding defaults for any `RAWDecoder`.
@@ -147,6 +197,37 @@ public extension RAWDecoder {
         isInteractive: Bool
     ) async throws -> SendableTexture {
         try await decodeGPU(from: url, maxDimension: maxDimension, metalContext: metalContext)
+    }
+
+    func decodeGPU(
+        from url: URL,
+        maxDimension: Int?,
+        metalContext: MetalContext,
+        isInteractive: Bool,
+        allowMipmaps: Bool
+    ) async throws -> SendableTexture {
+        _ = allowMipmaps
+        return try await decodeGPU(
+            from: url,
+            maxDimension: maxDimension,
+            metalContext: metalContext,
+            isInteractive: isInteractive
+        )
+    }
+
+    func decodeGPU(
+        from url: URL,
+        maxDimension: Int? = nil,
+        metalContext: MetalContext,
+        allowMipmaps: Bool
+    ) async throws -> SendableTexture {
+        try await decodeGPU(
+            from: url,
+            maxDimension: maxDimension,
+            metalContext: metalContext,
+            isInteractive: true,
+            allowMipmaps: allowMipmaps
+        )
     }
 
     func decodeGPU(
@@ -165,6 +246,49 @@ public extension RAWDecoder {
             orientation: orientation,
             maxDimension: maxDimension,
             metalContext: metalContext
+        )
+    }
+
+    func decodeGPU(
+        from data: Data,
+        isRAW: Bool,
+        identifierHint: String?,
+        orientation: CGImagePropertyOrientation?,
+        maxDimension: Int?,
+        metalContext: MetalContext,
+        isInteractive: Bool,
+        allowMipmaps: Bool
+    ) async throws -> SendableTexture {
+        _ = allowMipmaps
+        return try await decodeGPU(
+            from: data,
+            isRAW: isRAW,
+            identifierHint: identifierHint,
+            orientation: orientation,
+            maxDimension: maxDimension,
+            metalContext: metalContext,
+            isInteractive: isInteractive
+        )
+    }
+
+    func decodeGPU(
+        from data: Data,
+        isRAW: Bool,
+        identifierHint: String? = nil,
+        orientation: CGImagePropertyOrientation? = nil,
+        maxDimension: Int? = nil,
+        metalContext: MetalContext,
+        allowMipmaps: Bool
+    ) async throws -> SendableTexture {
+        try await decodeGPU(
+            from: data,
+            isRAW: isRAW,
+            identifierHint: identifierHint,
+            orientation: orientation,
+            maxDimension: maxDimension,
+            metalContext: metalContext,
+            isInteractive: true,
+            allowMipmaps: allowMipmaps
         )
     }
     /// Rasterizes a preview `CGImage` directly into Display P3 Unified Memory as a non-mipmapped `.bgra8Unorm` texture.
@@ -456,109 +580,16 @@ public struct AppleRAWDecoder: RAWDecoder {
     ///   `RAWDecodeError.unreadableSource` if `cgImage` has empty dimensions, or
     ///   `RAWDecodeError.textureAllocationFailed` if Metal buffer/texture allocation fails.
     public func uploadFastPreview(cgImage: CGImage, metalContext: MetalContext) throws -> SendableTexture {
-        let srcWidth = cgImage.width
-        let srcHeight = cgImage.height
-        guard srcWidth > 0, srcHeight > 0 else {
+        guard cgImage.width > 0, cgImage.height > 0 else {
             throw RAWDecodeError.unreadableSource
         }
-
-        let maxMetalDim = 16_384
-        let width: Int
-        let height: Int
-        if max(srcWidth, srcHeight) > maxMetalDim {
-            let scale = Double(maxMetalDim) / Double(max(srcWidth, srcHeight))
-            width = max(1, Int((Double(srcWidth) * scale).rounded()))
-            height = max(1, Int((Double(srcHeight) * scale).rounded()))
-        } else {
-            width = srcWidth
-            height = srcHeight
-        }
-
-        let device = metalContext.device
-        let linearAlign = device.minimumLinearTextureAlignment(for: .bgra8Unorm)
-        let bufferAlign = device.minimumTextureBufferAlignment(for: .bgra8Unorm)
-        let rowAlignment = max(64, max(linearAlign, bufferAlign))
-        let unalignedRowBytes = width * 4
-        let rowBytes = ((unalignedRowBytes + rowAlignment - 1) / rowAlignment) * rowAlignment
-        let imageBytes = rowBytes * height
-        let pageSize = max(4_096, Int(getpagesize()))
-        let alignedBufferLength = ((imageBytes + pageSize - 1) / pageSize) * pageSize
-
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm,
-            width: width,
-            height: height,
+        guard let texture = TextureUploadHelper.makeBGRA8Texture(
+            from: cgImage,
+            metalContext: metalContext,
+            interpolationQuality: .medium,
             mipmapped: false
-        )
-        desc.usage = .shaderRead
-        desc.storageMode = .shared
-
-        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-
-        if let sharedBuffer = device.makeBuffer(length: alignedBufferLength, options: .storageModeShared) {
-            let ptr = sharedBuffer.contents()
-            guard let ctx = CGContext(
-                data: ptr,
-                width: width,
-                height: height,
-                bitsPerComponent: 8,
-                bytesPerRow: rowBytes,
-                space: metalContext.displayP3ColorSpace,
-                bitmapInfo: bitmapInfo
-            ) else {
-                throw RAWDecodeError.textureAllocationFailed
-            }
-            ctx.interpolationQuality = .medium
-            ctx.setBlendMode(.copy)
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-            if let zeroCopyTexture = sharedBuffer.makeTexture(
-                descriptor: desc,
-                offset: 0,
-                bytesPerRow: rowBytes
-            ) {
-                return SendableTexture(zeroCopyTexture)
-            }
-
-            guard let texture = device.makeTexture(descriptor: desc) else {
-                throw RAWDecodeError.textureAllocationFailed
-            }
-            texture.replace(
-                region: MTLRegionMake2D(0, 0, width, height),
-                mipmapLevel: 0,
-                withBytes: ptr,
-                bytesPerRow: rowBytes
-            )
-            return SendableTexture(texture)
-        }
-
-        // Fallback Unified Memory upload if page-aligned MTLBuffer allocation is unavailable.
-        guard let texture = device.makeTexture(descriptor: desc) else {
+        ) else {
             throw RAWDecodeError.textureAllocationFailed
-        }
-        var staging = [UInt8](repeating: 0, count: imageBytes)
-        try staging.withUnsafeMutableBytes { rawBuf in
-            guard let baseAddress = rawBuf.baseAddress,
-                  let ctx = CGContext(
-                      data: baseAddress,
-                      width: width,
-                      height: height,
-                      bitsPerComponent: 8,
-                      bytesPerRow: rowBytes,
-                      space: metalContext.displayP3ColorSpace,
-                      bitmapInfo: bitmapInfo
-                  ) else {
-                throw RAWDecodeError.textureAllocationFailed
-            }
-            ctx.interpolationQuality = .medium
-            ctx.setBlendMode(.copy)
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-            texture.replace(
-                region: MTLRegionMake2D(0, 0, width, height),
-                mipmapLevel: 0,
-                withBytes: baseAddress,
-                bytesPerRow: rowBytes
-            )
         }
         return SendableTexture(texture)
     }
@@ -668,13 +699,45 @@ public struct AppleRAWDecoder: RAWDecoder {
         metalContext: MetalContext,
         isInteractive: Bool
     ) async throws -> SendableTexture {
+        try await decodeGPU(
+            from: url,
+            maxDimension: maxDimension,
+            metalContext: metalContext,
+            isInteractive: isInteractive,
+            allowMipmaps: true
+        )
+    }
+
+    /// Performs Tier 2 10-bit Display P3 GPU RAW demosaic (or direct image decode) from a file URL
+    /// with explicit interactive (LIFO) vs. background prefetch (FIFO) gate priority and mipmap control.
+    ///
+    /// Args:
+    ///   url: Local file URL of the RAW or standard image.
+    ///   maxDimension: Optional longest-edge cap in pixels (`nil` decodes full sensor resolution without mipmaps).
+    ///   metalContext: Shared Apple Silicon Metal and Display P3 Core Image context.
+    ///   isInteractive: `true` for interactive Loupe zoom/selection (LIFO), `false` for background prefetches (FIFO).
+    ///   allowMipmaps: When `false`, disables mipmap allocation/generation to save ~33% GPU RAM.
+    ///
+    /// Returns:
+    ///   A Display P3 `.bgr10a2Unorm` (with `.rgba16Float` fallback) `SendableTexture`.
+    ///
+    /// Throws:
+    ///   `RAWDecodeError` if reading, demosaicing, or Metal texture rendering fails, or `CancellationError` if cancelled.
+    public func decodeGPU(
+        from url: URL,
+        maxDimension: Int? = nil,
+        metalContext: MetalContext,
+        isInteractive: Bool,
+        allowMipmaps: Bool
+    ) async throws -> SendableTexture {
         try Task.checkCancellation()
         let isFullSensor = (maxDimension == nil || (maxDimension ?? 0) <= 0)
+        let wantMipmaps = allowMipmaps && !isFullSensor
         return try await Self.demosaicGate.withPermit(highPriority: isInteractive) {
             try Task.checkCancellation()
             let (box, shouldMipmap) = try await self.renderSourceToTextureAsync(
                 maxDimension: maxDimension,
-                mipmapped: !isFullSensor,
+                mipmapped: wantMipmaps,
                 metalContext: metalContext
             ) {
                 let isRAW = EXIFExtractor.isRAWURL(url)
@@ -765,13 +828,54 @@ public struct AppleRAWDecoder: RAWDecoder {
         metalContext: MetalContext,
         isInteractive: Bool
     ) async throws -> SendableTexture {
+        try await decodeGPU(
+            from: data,
+            isRAW: isRAW,
+            identifierHint: identifierHint,
+            orientation: orientation,
+            maxDimension: maxDimension,
+            metalContext: metalContext,
+            isInteractive: isInteractive,
+            allowMipmaps: true
+        )
+    }
+
+    /// Performs Tier 2 10-bit Display P3 GPU RAW demosaic from raw bytes with explicit interactive (LIFO)
+    /// vs. background prefetch (FIFO) gate priority and mipmap control.
+    ///
+    /// Args:
+    ///   data: Original RAW or standard image bytes.
+    ///   isRAW: Whether to invoke `CIRAWFilter`.
+    ///   identifierHint: Optional Uniform Type Identifier string for RAW format disambiguation.
+    ///   orientation: Optional PhotoKit `CGImagePropertyOrientation` to apply when container headers omit it.
+    ///   maxDimension: Optional longest-edge cap in pixels (`nil` decodes full sensor resolution without mipmaps).
+    ///   metalContext: Shared Apple Silicon Metal and Display P3 Core Image context.
+    ///   isInteractive: `true` for interactive Loupe zoom/selection (LIFO), `false` for background prefetches (FIFO).
+    ///   allowMipmaps: When `false`, disables mipmap allocation/generation to save ~33% GPU RAM.
+    ///
+    /// Returns:
+    ///   A Display P3 `.bgr10a2Unorm` (with `.rgba16Float` fallback) `SendableTexture`.
+    ///
+    /// Throws:
+    ///   `RAWDecodeError` if decoding or Metal texture rendering fails, or `CancellationError` if cancelled.
+    public func decodeGPU(
+        from data: Data,
+        isRAW: Bool,
+        identifierHint: String? = nil,
+        orientation: CGImagePropertyOrientation? = nil,
+        maxDimension: Int? = nil,
+        metalContext: MetalContext,
+        isInteractive: Bool,
+        allowMipmaps: Bool
+    ) async throws -> SendableTexture {
         try Task.checkCancellation()
         let isFullSensor = (maxDimension == nil || (maxDimension ?? 0) <= 0)
+        let wantMipmaps = allowMipmaps && !isFullSensor
         return try await Self.demosaicGate.withPermit(highPriority: isInteractive) {
             try Task.checkCancellation()
             let (box, shouldMipmap) = try await self.renderSourceToTextureAsync(
                 maxDimension: maxDimension,
-                mipmapped: !isFullSensor,
+                mipmapped: wantMipmaps,
                 metalContext: metalContext
             ) {
                 if isRAW {
@@ -781,9 +885,7 @@ public struct AppleRAWDecoder: RAWDecoder {
                         guard let output = rawFilter.outputImage else {
                             throw RAWDecodeError.demosaicFailed
                         }
-                        if let orientation, orientation != .up {
-                            return output.oriented(orientation)
-                        }
+                        // CIRAWFilter already applies embedded EXIF orientation; avoid double-rotating PhotoKit RAWs.
                         return output
                     } else if var direct = CIImage(
                         data: data,
@@ -819,9 +921,11 @@ public struct AppleRAWDecoder: RAWDecoder {
     /// Uploads an existing Tier 1 `CGImage` preview into a mipmapped Display P3 `.bgr10a2Unorm`
     /// (with `.rgba16Float` fallback) Metal texture on `MetalContext.decodeCommandQueue`.
     ///
-    /// Note: Preserves full mipmap generation (`mipmapLevelCount > 1`) for trilinear minification quality
-    /// and Check #9 LRU texture-budget verification. For sub-millisecond scrub transitions without mipmap
-    /// overhead, prefer `uploadFastPreview(cgImage:metalContext:)`.
+    /// Note: Serialized through `demosaicGate` so concurrent `CIContext` uploads never contend
+    /// with active Tier 2 RAW demosaic passes or `clearCoreImageCaches()`. Preserves full mipmap
+    /// generation (`mipmapLevelCount > 1`) for trilinear minification quality and Check #9 LRU
+    /// texture-budget verification. For sub-millisecond scrub transitions without mipmap overhead,
+    /// prefer `uploadFastPreview(cgImage:metalContext:)`.
     ///
     /// Args:
     ///   cgImage: Preview `CGImage` to upload.
@@ -833,18 +937,22 @@ public struct AppleRAWDecoder: RAWDecoder {
     /// Throws:
     ///   `RAWDecodeError` if GPU upload fails, or `CancellationError` if cancelled.
     public func upload(cgImage: CGImage, metalContext: MetalContext) async throws -> SendableTexture {
-        let (box, shouldMipmap) = try await renderSourceToTextureAsync(
-            maxDimension: nil,
-            mipmapped: true,
-            metalContext: metalContext
-        ) {
-            CIImage(cgImage: cgImage)
-        }
-        if shouldMipmap {
+        try Task.checkCancellation()
+        return try await Self.demosaicGate.withPermit(highPriority: true) {
             try Task.checkCancellation()
-            try await generateMipmapsAsync(for: box, metalContext: metalContext)
+            let (box, shouldMipmap) = try await self.renderSourceToTextureAsync(
+                maxDimension: nil,
+                mipmapped: true,
+                metalContext: metalContext
+            ) {
+                CIImage(cgImage: cgImage)
+            }
+            if shouldMipmap {
+                try Task.checkCancellation()
+                try await self.generateMipmapsAsync(for: box, metalContext: metalContext)
+            }
+            return box
         }
-        return box
     }
 
     /// Executes a synchronous throwing closure on a `.userInitiated` detached task while propagating
@@ -916,12 +1024,25 @@ public struct AppleRAWDecoder: RAWDecoder {
             }
             ciImage = nil
 
-            let origin = image.extent.origin
+            let initialExtent = image.extent
+            guard !initialExtent.isEmpty,
+                  !initialExtent.isNull,
+                  !initialExtent.isInfinite,
+                  initialExtent.origin.x.isFinite,
+                  initialExtent.origin.y.isFinite,
+                  initialExtent.width.isFinite,
+                  initialExtent.height.isFinite,
+                  initialExtent.width > 0,
+                  initialExtent.height > 0 else {
+                throw RAWDecodeError.unreadableSource
+            }
+
+            let origin = initialExtent.origin
             if origin != .zero {
                 image = image.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
             }
 
-            let maxMetalDim = 16_384
+            let maxMetalDim = TextureUploadHelper.maxMetalTextureDimension
             let clampedMaxDim: Int
             if let maxDim = maxDimension, maxDim > 0 {
                 clampedMaxDim = min(maxDim, maxMetalDim)
@@ -929,13 +1050,25 @@ public struct AppleRAWDecoder: RAWDecoder {
                 clampedMaxDim = maxMetalDim
             }
             let maxSide = max(image.extent.width, image.extent.height)
+            guard maxSide.isFinite, maxSide > 0 else {
+                throw RAWDecodeError.unreadableSource
+            }
             if maxSide > CGFloat(clampedMaxDim) {
                 let scale = CGFloat(clampedMaxDim) / maxSide
                 image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
 
-            let w = max(1, Int(image.extent.width.rounded()))
-            let h = max(1, Int(image.extent.height.rounded()))
+            let finalExtent = image.extent
+            guard !finalExtent.isEmpty,
+                  !finalExtent.isInfinite,
+                  finalExtent.width.isFinite,
+                  finalExtent.height.isFinite,
+                  finalExtent.width > 0,
+                  finalExtent.height > 0 else {
+                throw RAWDecodeError.unreadableSource
+            }
+            let w = max(1, min(maxMetalDim, Int(finalExtent.width.rounded())))
+            let h = max(1, min(maxMetalDim, Int(finalExtent.height.rounded())))
             return (image, w, h)
         }
         defer { preparedImage = nil }

@@ -16,7 +16,7 @@ import Vision
 /// 3. **Stage 3 (Coherent Sub-Episode Classification):** Splits visually/geometrically incoherent
 ///    boundaries and classifies coherent clusters into `.focusBracket`, `.panorama`, `.burst`, or `.single`.
 /// 4. **Stage 4 (Subject-Aware Burst Ranking):** Scores multi-frame `.burst` groups by combining
-///    `VisionAnalyzer.scoreSubjectSharpness` (`75%`), exposure clipping health (`15%`), and
+///    subject-masked `VisionAnalyzer.estimateSharpness` (`75%`), exposure clipping health (`15%`), and
 ///    framing/aesthetics (`10%`).
 public struct MultiSignalGroupingService: GroupingService, Sendable {
     public let configuration: GroupingConfiguration
@@ -118,7 +118,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
     /// Ranks all multi-frame `.burst` groups using subject-masked sharpness, exposure clipping health,
     /// and framing/aesthetics.
     ///
-    /// Combines `VisionAnalyzer.scoreSubjectSharpness` (`75%`), exposure clipping health (`15%`),
+    /// Combines subject-masked `VisionAnalyzer.estimateSharpness` (`75%`), exposure clipping health (`15%`),
     /// and framing/aesthetics (`10%`, using `CalculateImageAestheticsScoresRequest` on macOS 15+
     /// with center-weighted composition fallback) into a `0...100` composite score.
     ///
@@ -142,13 +142,16 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         var updatedGroups = groups
         var allScores: [String: Double] = [:]
 
-        let totalWeight = max(
-            1e-6,
-            configuration.burstSharpnessWeight + configuration.burstExposureWeight + configuration.burstAestheticsWeight
-        )
-        let wSharpness = configuration.burstSharpnessWeight / totalWeight
-        let wExposure = configuration.burstExposureWeight / totalWeight
-        let wAesthetics = configuration.burstAestheticsWeight / totalWeight
+        let rawSharpnessWeight = (configuration.burstSharpnessWeight.isFinite && configuration.burstSharpnessWeight >= 0)
+            ? configuration.burstSharpnessWeight : 0.75
+        let rawExposureWeight = (configuration.burstExposureWeight.isFinite && configuration.burstExposureWeight >= 0)
+            ? configuration.burstExposureWeight : 0.15
+        let rawAestheticsWeight = (configuration.burstAestheticsWeight.isFinite && configuration.burstAestheticsWeight >= 0)
+            ? configuration.burstAestheticsWeight : 0.10
+        let totalWeight = rawSharpnessWeight + rawExposureWeight + rawAestheticsWeight
+        let (wSharpness, wExposure, wAesthetics): (Double, Double, Double) = totalWeight > 1e-6
+            ? (rawSharpnessWeight / totalWeight, rawExposureWeight / totalWeight, rawAestheticsWeight / totalWeight)
+            : (0.75, 0.15, 0.10)
 
         for idx in updatedGroups.indices {
             guard updatedGroups[idx].kind == .burst, updatedGroups[idx].assetIDs.count > 1 else {
@@ -175,37 +178,48 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                 if Task.isCancelled { break }
 
                 let subjectBounds = signalExtractor.extractSubjectBounds(from: preview)
-                let rawSharpness: Double
-                if let bounds = subjectBounds {
+                let sharedGrayBuffer = VisionAnalyzer.makeAspectPreservingGrayscaleBuffer(from: preview, maxEdge: 512)
+                let paddedROI: CGRect? = subjectBounds.map { bounds in
                     let minX = max(0.0, bounds.minX - 0.03)
                     let minY = max(0.0, bounds.minY - 0.03)
                     let maxX = min(1.0, bounds.maxX + 0.03)
                     let maxY = min(1.0, bounds.maxY + 0.03)
-                    let paddedROI = CGRect(
+                    return CGRect(
                         x: minX,
                         y: minY,
                         width: max(0.01, maxX - minX),
                         height: max(0.01, maxY - minY)
                     )
-                    rawSharpness = visionAnalyzer.estimateSharpness(of: preview, roiNormalized: paddedROI)
-                } else {
-                    rawSharpness = visionAnalyzer.estimateSharpness(of: preview)
                 }
-                let exposureHealth = signalExtractor.computeExposureHealth(of: preview, subjectBounds: subjectBounds)
+
+                let rawSharpness: Double
+                let exposureHealth: Double
+                if let sharedGrayBuffer {
+                    rawSharpness = visionAnalyzer.estimateSharpness(from: sharedGrayBuffer, roiNormalized: paddedROI)
+                    exposureHealth = signalExtractor.computeExposureHealth(from: sharedGrayBuffer, subjectBounds: subjectBounds)
+                } else {
+                    rawSharpness = visionAnalyzer.estimateSharpness(of: preview, roiNormalized: paddedROI)
+                    exposureHealth = signalExtractor.computeExposureHealth(of: preview, subjectBounds: subjectBounds)
+                }
+
                 let framingAesthetics = await signalExtractor.computeFramingAndAestheticsScore(
                     of: preview,
+                    grayscaleBuffer: sharedGrayBuffer,
                     subjectBounds: subjectBounds
                 )
 
                 measured.append(
                     RawFrameMetrics(
                         assetID: member.id,
-                        rawSharpness: max(0.0, rawSharpness),
-                        exposureHealth: exposureHealth,
-                        framingAesthetics: framingAesthetics
+                        rawSharpness: rawSharpness.isFinite ? max(0.0, rawSharpness) : 0.0,
+                        exposureHealth: exposureHealth.isFinite ? max(0.0, min(1.0, exposureHealth)) : 0.5,
+                        framingAesthetics: framingAesthetics.isFinite ? max(0.0, min(1.0, framingAesthetics)) : 0.5
                     )
                 )
             }
+
+            // Do not commit partial or skewed relative scores when cancelled mid-burst.
+            if Task.isCancelled { break }
 
             if !measured.isEmpty {
                 let burstMaxSharpness = measured.map(\.rawSharpness).max() ?? 0.0
@@ -226,7 +240,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                         + wExposure * item.exposureHealth
                         + wAesthetics * item.framingAesthetics
                     )
-                    let clamped = max(0.0, min(100.0, composite))
+                    let clamped = composite.isFinite ? max(0.0, min(100.0, composite)) : 0.0
                     allScores[item.assetID] = clamped
 
                     if clamped > bestScore {
@@ -398,6 +412,9 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
     public func reclassifyGroup(_ group: PhotoGroup, to kind: GroupKind) -> PhotoGroup {
         var copy = group
         copy.kind = kind
+        if kind != .burst {
+            copy.recommendedAssetID = nil
+        }
         return copy
     }
 
@@ -457,28 +474,43 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         requireFocalMatchOnWideGap: Bool,
         rapidBurstGapSeconds: TimeInterval
     ) -> Bool {
+        // Explicit `.single` overrides must never be absorbed into multi-frame buckets.
+        if a.groupKindOverride == .single || b.groupKindOverride == .single {
+            return false
+        }
+        // Conflicting explicit user overrides must stay cleanly partitioned.
+        if let oa = a.groupKindOverride, let ob = b.groupKindOverride, oa != ob {
+            return false
+        }
+
         guard let da = a.metadata.captureDate, let db = b.metadata.captureDate else {
             return false
         }
         let gap = abs(db.timeIntervalSince(da))
-        guard gap <= maxGapSeconds else { return false }
+        let hasSharedOverride = a.groupKindOverride != nil && a.groupKindOverride == b.groupKindOverride
+        let effectiveMaxGap = hasSharedOverride
+            ? max(maxGapSeconds, configuration.maxEpisodeGapSeconds)
+            : maxGapSeconds
+        guard gap <= effectiveMaxGap else { return false }
 
         if let ma = normalizedCameraKey(a.metadata), let mb = normalizedCameraKey(b.metadata), ma != mb {
             return false
         }
 
-        switch (a.metadata.focalLengthMM, b.metadata.focalLengthMM) {
-        case let (fa?, fb?):
-            if abs(fa - fb) > configuration.focalLengthToleranceMM {
-                return false
+        if !hasSharedOverride {
+            switch (a.metadata.focalLengthMM, b.metadata.focalLengthMM) {
+            case let (fa?, fb?):
+                if abs(fa - fb) > configuration.focalLengthToleranceMM {
+                    return false
+                }
+            case (_?, nil), (nil, _?):
+                // Missing focal length on only one frame is allowed for rapid bursts, not wide episodes.
+                if requireFocalMatchOnWideGap && gap > rapidBurstGapSeconds {
+                    return false
+                }
+            case (nil, nil):
+                break
             }
-        case (_?, nil), (nil, _?):
-            // Missing focal length on only one frame is allowed for rapid bursts, not wide episodes.
-            if requireFocalMatchOnWideGap && gap > rapidBurstGapSeconds {
-                return false
-            }
-        case (nil, nil):
-            break
         }
 
         return true
@@ -498,11 +530,14 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
     private struct ConsecutiveEdgeSignals {
         let timeGap: TimeInterval
+        let timestampsQuantized: Bool
         let focalMatches: Bool
         let orientationMatches: Bool
         let featureDistance: Double?
         let translation: CGVector?
         let translationMagnitude: Double?
+        let isotropicTranslation: CGVector?
+        let isotropicMagnitude: Double?
         let overlapAgreement: Double?
         let focusShift: PairwiseFocusShiftMetrics?
         let previewLoadedBoth: Bool
@@ -548,6 +583,7 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
             if i > 0 {
                 let prevAsset = episode[i - 1]
                 let gap = timeGapSeconds(prevAsset, asset)
+                let quantized = areTimestampsWholeSecondQuantized(prevAsset, asset)
                 let focalOK = focalLengthsConsistent(prevAsset.metadata.focalLengthMM, asset.metadata.focalLengthMM)
                 let orientOK: Bool = {
                     if let pO = prevOrientation, let cO = currOrientation {
@@ -565,6 +601,8 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
                 var translation: CGVector?
                 var transMag: Double?
+                var isoTranslation: CGVector?
+                var isoMag: Double?
                 var overlapAgreement: Double?
                 if let pImg = prevImage, let cImg = currImage {
                     if let vec = signalExtractor.computeNormalizedTranslation(
@@ -575,6 +613,9 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                     ) {
                         translation = vec
                         transMag = hypot(vec.dx, vec.dy)
+                        let iso = isotropicVector(for: vec, asset: prevAsset, preview: pImg)
+                        isoTranslation = iso
+                        isoMag = hypot(iso.dx, iso.dy)
                         if let pBuf = prevBuffer, let cBuf = currBuffer {
                             overlapAgreement = signalExtractor.verifyOverlapAgreement(
                                 prevBuffer: pBuf,
@@ -595,11 +636,14 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                 edges.append(
                     ConsecutiveEdgeSignals(
                         timeGap: gap,
+                        timestampsQuantized: quantized,
                         focalMatches: focalOK,
                         orientationMatches: orientOK,
                         featureDistance: featureDist,
                         translation: translation,
                         translationMagnitude: transMag,
+                        isotropicTranslation: isoTranslation,
+                        isotropicMagnitude: isoMag,
                         overlapAgreement: overlapAgreement,
                         focusShift: focusShift,
                         previewLoadedBoth: prevImage != nil && currImage != nil
@@ -644,9 +688,16 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         var runStart = 0
 
         for i in 0..<edges.count {
+            let lhs = episode[i]
+            let rhs = episode[i + 1]
+            if shouldForceSplitByOverride(lhs, rhs) {
+                ranges.append(runStart..<(i + 1))
+                runStart = i + 1
+                continue
+            }
             let preserveUserOverride = hasSharedGroupKindOverride(
-                episode[i],
-                episode[i + 1],
+                lhs,
+                rhs,
                 timeGap: edges[i].timeGap,
                 maxBurstGapSeconds: maxBurstGapSeconds
             )
@@ -693,14 +744,18 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
     private func isPanoramaCandidateEdge(_ edge: ConsecutiveEdgeSignals) -> Bool {
         guard edge.focalMatches, edge.orientationMatches else { return false }
-        guard let mag = edge.translationMagnitude,
+        guard let mag = edge.isotropicMagnitude ?? edge.translationMagnitude,
               mag >= configuration.panoramaMinTranslation,
               mag <= configuration.panoramaMaxTranslation else {
             return false
         }
         if edge.timeGap.isFinite, edge.timeGap < .greatestFiniteMagnitude {
-            guard edge.timeGap >= configuration.panoramaMinStepDurationSeconds else {
-                return false
+            // Allow 0s steps when EXIF timestamps lack subsecond precision; range-level cadence check validates overall sweep speed.
+            let allowQuantizedZeroGap = edge.timestampsQuantized && edge.timeGap < 0.001
+            if !allowQuantizedZeroGap {
+                guard edge.timeGap >= configuration.panoramaMinStepDurationSeconds else {
+                    return false
+                }
             }
         }
         if let dist = edge.featureDistance, dist > configuration.panoramaMaxFeatureDistance {
@@ -744,6 +799,14 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
             return [(Array(episode[range]), .single)]
         }
 
+        // Honor uniform user overrides across the range before automatic classification or splitting.
+        if let uniformOverride = uniformGroupKindOverride(range, episode: episode) {
+            if uniformOverride == .single {
+                return range.map { ([episode[$0]], .single) }
+            }
+            return [(Array(episode[range]), uniformOverride)]
+        }
+
         // Direct whole-range classification first (the common case for clean shoots).
         if isFocusBracketRange(range, episode: episode, profiles: profiles, edges: edges) {
             return [(Array(episode[range]), .focusBracket)]
@@ -753,9 +816,8 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         }
 
         // Handle mixed coherent episodes (e.g., a 3-frame focus bracket or panorama sweep immediately
-        // adjacent to a burst at the same focal length) by peeling off high-confidence specialized runs,
-        // unless the entire range is uniformly locked by a user `groupKindOverride`.
-        if len >= 4 && !hasUniformGroupKindOverride(range, episode: episode) {
+        // adjacent to a burst at the same focal length) by peeling off high-confidence specialized runs.
+        if len >= 4 {
             if let splitResult = splitMixedSpecializedRuns(
                 range,
                 episode: episode,
@@ -824,20 +886,27 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
         let summary = signalExtractor.analyzeRunFocusShift(profiles: runProfiles)
 
+        let hasDistributionShift = summary.meanDistributionDelta >= configuration.focusShiftMinDistributionDelta
+            || summary.sequenceDistributionSpan >= configuration.focusShiftMinDistributionDelta * 1.45
+        let hasBidirectionalTradeoff = summary.bidirectionalPairCount >= max(1, (len - 1) / 2)
+            || summary.hasSequenceBidirectionalFlip
+        let hasSpatialProgression = summary.maxCentroidExcursion >= 0.08
+            || (summary.modulatedTileFraction >= 0.18 && summary.hasSequenceBidirectionalFlip)
+
         return summary.distinctWinningFrames >= min(3, len)
-            && summary.modulatedTileFraction >= 0.26
-            && summary.meanDistributionDelta >= configuration.focusShiftMinDistributionDelta
-            && summary.bidirectionalPairCount >= len - 1
-            && summary.maxCentroidExcursion >= 0.10
+            && summary.modulatedTileFraction >= 0.14
+            && hasDistributionShift
+            && hasBidirectionalTradeoff
+            && hasSpatialProgression
     }
 
     /// Determines whether `range` is an unambiguous `>= 3`-frame deliberate panorama sweep.
     ///
     /// Note:
     ///   Enforces Kestrel's burst-first policy: 2-frame pairs, telephoto sequences above
-    ///   `panoramaMaxFocalLengthMM` (e.g. `135–600 mm` wildlife panning), rapid continuous-drive
-    ///   shutter bursts, low-overlap moving-subject pans, and erratic diagonal drift all fall
-    ///   through to `.burst`.
+    ///   `panoramaMaxFocalLengthMM` in 35mm-equivalent focal length (e.g. `135–600 mm` wildlife panning),
+    ///   rapid continuous-drive shutter bursts, low-overlap moving-subject pans, and erratic diagonal drift
+    ///   all fall through to `.burst`.
     ///
     /// Args:
     ///   range: Candidate contiguous index range inside `episode`.
@@ -856,9 +925,9 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         guard len >= 3 else { return false }
         guard focalLengthsConsistentAcrossRange(range, episode: episode) else { return false }
 
-        // Telephoto guard: long wildlife lenses default to `.burst` rather than `.panorama`.
-        let focals = range.compactMap { episode[$0].metadata.focalLengthMM }
-        if focals.contains(where: { $0 > configuration.panoramaMaxFocalLengthMM }) {
+        // Telephoto guard: compare 35mm-equivalent focal length so APS-C / MFT telephoto lenses default to `.burst`.
+        let focals35mm = range.compactMap { episode[$0].metadata.resolved35mmFocalLengthMM }
+        if focals35mm.contains(where: { $0 > configuration.panoramaMaxFocalLengthMM }) {
             return false
         }
 
@@ -866,27 +935,40 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         vectors.reserveCapacity(len - 1)
         var finiteGaps: [TimeInterval] = []
         finiteGaps.reserveCapacity(len - 1)
+        var allQuantized = true
 
         for edgeIdx in range.lowerBound..<(range.upperBound - 1) {
             let edge = edges[edgeIdx]
-            guard isPanoramaCandidateEdge(edge), let vec = edge.translation else {
+            guard isPanoramaCandidateEdge(edge), let vec = edge.isotropicTranslation ?? edge.translation else {
                 return false
             }
             vectors.append(vec)
             if edge.timeGap.isFinite, edge.timeGap < .greatestFiniteMagnitude {
                 finiteGaps.append(edge.timeGap)
+                if !edge.timestampsQuantized {
+                    allQuantized = false
+                }
             }
         }
 
-        // Median cadence guard: require deliberate sweep pacing when capture timestamps exist.
+        // Median / average cadence guard: handle 1-second EXIF timestamp quantization cleanly while still
+        // rejecting rapid continuous-drive shutter bursts.
         if !finiteGaps.isEmpty {
-            let sortedGaps = finiteGaps.sorted()
-            let mid = sortedGaps.count / 2
-            let medianGap: TimeInterval = sortedGaps.count.isMultiple(of: 2)
-                ? 0.5 * (sortedGaps[mid - 1] + sortedGaps[mid])
-                : sortedGaps[mid]
-            guard medianGap >= configuration.panoramaMinMedianStepDurationSeconds else {
-                return false
+            if allQuantized {
+                let totalSpan = finiteGaps.reduce(0, +)
+                let avgGap = totalSpan / Double(finiteGaps.count)
+                guard avgGap >= configuration.panoramaMinMedianStepDurationSeconds else {
+                    return false
+                }
+            } else {
+                let sortedGaps = finiteGaps.sorted()
+                let mid = sortedGaps.count / 2
+                let medianGap: TimeInterval = sortedGaps.count.isMultiple(of: 2)
+                    ? 0.5 * (sortedGaps[mid - 1] + sortedGaps[mid])
+                    : sortedGaps[mid]
+                guard medianGap >= configuration.panoramaMinMedianStepDurationSeconds else {
+                    return false
+                }
             }
         }
 
@@ -941,12 +1023,20 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         var cursor = range.lowerBound
 
         while cursor < range.upperBound {
+            if episode[cursor].groupKindOverride == .single {
+                segments.append((cursor..<(cursor + 1), .single))
+                cursor += 1
+                continue
+            }
+
             // Try longest monotonic panorama run starting at cursor (min 3 frames).
             var panoEnd = cursor
-            while panoEnd + 1 < range.upperBound && isPanoramaCandidateEdge(edges[panoEnd]) {
+            while panoEnd + 1 < range.upperBound
+                && !shouldForceSplitByOverride(episode[panoEnd], episode[panoEnd + 1])
+                && isPanoramaCandidateEdge(edges[panoEnd]) {
                 if panoEnd > cursor,
-                   let vPrev = edges[panoEnd - 1].translation,
-                   let vCurr = edges[panoEnd].translation,
+                   let vPrev = edges[panoEnd - 1].isotropicTranslation ?? edges[panoEnd - 1].translation,
+                   let vCurr = edges[panoEnd].isotropicTranslation ?? edges[panoEnd].translation,
                    directionCosine(vPrev, vCurr) < configuration.panoramaMinDirectionCosine {
                     break
                 }
@@ -954,25 +1044,32 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
             }
             if (panoEnd - cursor + 1) >= 3,
                isPanoramaRange(cursor..<(panoEnd + 1), episode: episode, edges: edges) {
-                segments.append((cursor..<(panoEnd + 1), .panorama))
+                let candidateSlice = Array(episode[cursor..<(panoEnd + 1)])
+                let resolved = resolvedOverrideKind(for: candidateSlice, defaultKind: .panorama)
+                segments.append((cursor..<(panoEnd + 1), resolved))
                 cursor = panoEnd + 1
                 continue
             }
 
             // Try longest stationary focus-bracket run starting at cursor (min 3 frames).
             var focusEnd = cursor
-            while focusEnd + 1 < range.upperBound && isFocusBracketCandidateEdge(edges[focusEnd]) {
+            while focusEnd + 1 < range.upperBound
+                && !shouldForceSplitByOverride(episode[focusEnd], episode[focusEnd + 1])
+                && isFocusBracketCandidateEdge(edges[focusEnd]) {
                 focusEnd += 1
             }
             if (focusEnd - cursor + 1) >= 3,
                isFocusBracketRange(cursor..<(focusEnd + 1), episode: episode, profiles: profiles, edges: edges) {
-                segments.append((cursor..<(focusEnd + 1), .focusBracket))
+                let candidateSlice = Array(episode[cursor..<(focusEnd + 1)])
+                let resolved = resolvedOverrideKind(for: candidateSlice, defaultKind: .focusBracket)
+                segments.append((cursor..<(focusEnd + 1), resolved))
                 cursor = focusEnd + 1
                 continue
             }
 
             // Otherwise advance by one frame into a generic segment.
-            if let last = segments.last, last.1 == nil {
+            if let last = segments.last, last.1 == nil,
+               !shouldForceSplitByOverride(episode[cursor - 1], episode[cursor]) {
                 segments[segments.count - 1] = (last.0.lowerBound..<(cursor + 1), nil)
             } else {
                 segments.append((cursor..<(cursor + 1), nil))
@@ -1011,9 +1108,16 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         var result: [Range<Int>] = []
         var start = range.lowerBound
         for edgeIdx in range.lowerBound..<(range.upperBound - 1) {
+            let lhs = episode[edgeIdx]
+            let rhs = episode[edgeIdx + 1]
+            if shouldForceSplitByOverride(lhs, rhs) {
+                result.append(start..<(edgeIdx + 1))
+                start = edgeIdx + 1
+                continue
+            }
             let preserveUserOverride = hasSharedGroupKindOverride(
-                episode[edgeIdx],
-                episode[edgeIdx + 1],
+                lhs,
+                rhs,
                 timeGap: edges[edgeIdx].timeGap,
                 maxBurstGapSeconds: maxBurstGapSeconds
             )
@@ -1029,22 +1133,22 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
     // MARK: - Helpers
 
     /// Resolves the effective `GroupKind` for a cluster by honoring persisted `PhotoAsset.groupKindOverride`
-    /// values over automatic classification when present.
+    /// values over automatic classification when a strict majority of members agree.
     ///
     /// Args:
     ///   members: Ordered `PhotoAsset` members belonging to the candidate cluster.
     ///   defaultKind: Automatically classified `GroupKind` prior to applying user overrides.
     ///
     /// Returns:
-    ///   `.single` for 0–1 member clusters; the user-overridden `GroupKind` when all non-nil overrides
-    ///   agree or a winning override covers at least half of `members`; otherwise `defaultKind`.
+    ///   `.single` for 0–1 member clusters; the winning user-overridden `GroupKind` (including `.single`)
+    ///   when strictly more than half of `members` carry that override; otherwise `defaultKind`.
     private func resolvedOverrideKind(
         for members: [PhotoAsset],
         defaultKind: GroupKind
     ) -> GroupKind {
         guard members.count > 1 else { return .single }
 
-        let overrides = members.compactMap(\.groupKindOverride).filter { $0 != .single }
+        let overrides = members.compactMap(\.groupKindOverride)
         guard !overrides.isEmpty else { return defaultKind }
 
         var counts: [GroupKind: Int] = [:]
@@ -1052,18 +1156,24 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
             counts[kind, default: 0] += 1
         }
 
-        if counts.count == 1, let agreedKind = counts.keys.first {
-            return agreedKind
-        }
-
         let ranked = counts.sorted { $0.value > $1.value }
         if let top = ranked.first,
-           top.value * 2 >= members.count,
+           top.value * 2 > members.count,
            (ranked.count == 1 || top.value > ranked[1].value) {
             return top.key
         }
 
         return defaultKind
+    }
+
+    private func shouldForceSplitByOverride(_ lhs: PhotoAsset, _ rhs: PhotoAsset) -> Bool {
+        if lhs.groupKindOverride == .single || rhs.groupKindOverride == .single {
+            return true
+        }
+        if let lo = lhs.groupKindOverride, let ro = rhs.groupKindOverride, lo != ro {
+            return true
+        }
+        return false
     }
 
     /// Checks whether two consecutive assets share an identical non-nil user `groupKindOverride`
@@ -1092,27 +1202,48 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         return timeGap <= max(maxBurstGapSeconds, configuration.maxEpisodeGapSeconds)
     }
 
-    private func hasUniformGroupKindOverride(_ range: Range<Int>, episode: [PhotoAsset]) -> Bool {
+    private func uniformGroupKindOverride(_ range: Range<Int>, episode: [PhotoAsset]) -> GroupKind? {
         guard range.count > 1,
-              let firstOverride = episode[range.lowerBound].groupKindOverride,
-              firstOverride != .single else {
-            return false
+              let firstOverride = episode[range.lowerBound].groupKindOverride else {
+            return nil
         }
         for idx in (range.lowerBound + 1)..<range.upperBound {
             if episode[idx].groupKindOverride != firstOverride {
-                return false
+                return nil
             }
         }
-        return true
+        return firstOverride
     }
 
     private func materializeGroups(from clusters: [([PhotoAsset], GroupKind)]) -> [PhotoGroup] {
         var seenIDs = Set<String>()
-        return clusters.enumerated().compactMap { idx, entry in
+        var output: [PhotoGroup] = []
+        output.reserveCapacity(clusters.count)
+
+        for (idx, entry) in clusters.enumerated() {
             let (members, defaultKind) = entry
-            guard let first = members.first else { return nil }
+            guard let first = members.first else { continue }
 
             let kind = resolvedOverrideKind(for: members, defaultKind: defaultKind)
+
+            // If `.single` override won on a multi-frame cluster, emit each member as its own `.single` group.
+            if kind == .single && members.count > 1 {
+                for (subIdx, member) in members.enumerated() {
+                    let baseID = "group-\(member.id)"
+                    let uniqueID = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)-\(idx)-\(subIdx)"
+                    output.append(
+                        PhotoGroup(
+                            id: uniqueID,
+                            kind: .single,
+                            assetIDs: [member.id],
+                            recommendedAssetID: nil,
+                            startDate: member.metadata.captureDate,
+                            endDate: member.metadata.captureDate
+                        )
+                    )
+                }
+                continue
+            }
 
             let recommendedID: String?
             if kind == .burst && members.count > 1 {
@@ -1125,15 +1256,44 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
             let baseID = "group-\(first.id)"
             let uniqueID = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)-\(idx)"
 
-            return PhotoGroup(
-                id: uniqueID,
-                kind: kind,
-                assetIDs: members.map(\.id),
-                recommendedAssetID: recommendedID,
-                startDate: members.compactMap(\.metadata.captureDate).min(),
-                endDate: members.compactMap(\.metadata.captureDate).max()
+            output.append(
+                PhotoGroup(
+                    id: uniqueID,
+                    kind: kind,
+                    assetIDs: members.map(\.id),
+                    recommendedAssetID: recommendedID,
+                    startDate: members.compactMap(\.metadata.captureDate).min(),
+                    endDate: members.compactMap(\.metadata.captureDate).max()
+                )
             )
         }
+        return output
+    }
+
+    private func areTimestampsWholeSecondQuantized(_ a: PhotoAsset, _ b: PhotoAsset) -> Bool {
+        guard let da = a.metadata.captureDate, let db = b.metadata.captureDate else {
+            return false
+        }
+        let ta = da.timeIntervalSince1970
+        let tb = db.timeIntervalSince1970
+        return abs(ta - ta.rounded()) < 1e-3 && abs(tb - tb.rounded()) < 1e-3
+    }
+
+    private func isotropicVector(for normalized: CGVector, asset: PhotoAsset, preview: CGImage?) -> CGVector {
+        let w: Double
+        let h: Double
+        if let img = preview, img.width > 0, img.height > 0 {
+            w = Double(img.width)
+            h = Double(img.height)
+        } else if let pw = asset.metadata.pixelWidth, let ph = asset.metadata.pixelHeight, pw > 0, ph > 0 {
+            w = Double(pw)
+            h = Double(ph)
+        } else {
+            return normalized
+        }
+        let longest = max(w, h)
+        guard longest > 0 else { return normalized }
+        return CGVector(dx: normalized.dx * (w / longest), dy: normalized.dy * (h / longest))
     }
 
     private func timeGapSeconds(_ a: PhotoAsset, _ b: PhotoAsset) -> TimeInterval {

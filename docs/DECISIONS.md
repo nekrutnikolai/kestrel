@@ -63,8 +63,40 @@ Key design trade-offs captured upfront so future implementation sessions have cl
 
 ---
 
-## Open Questions for Before Phase 1 Coding
+## ADR-007: Favorites (`♥`) & Reversible Staged Trash Replacing Pick/Reject UX *(Implemented — v0.2.0)*
 
-1. **Primary camera body / RAW formats to test first:** Which camera(s) (e.g., Sony ARW, Canon CR3, Nikon NEF, Fujifilm RAF, OM/Olympus ORF) should be in the initial Phase 0 test suite?
-2. **Preferred master format sent to Apple Photos:** 10-bit HEIF (tiny, HDR-ready, great for iCloud) vs. 16-bit TIFF (maximum editability, large) vs. full-quality JPEG? (Plan: default to 10-bit HEIF or high-quality JPEG for Apple Photos with a 1-click setting for 16-bit TIFF.)
-3. **Initial Wildlife Species Model Pack *(Baseline Proven — see [SPECIES_ID_RESEARCH.md](SPECIES_ID_RESEARCH.md) & [species-id findings](research/species-id/README.md))*:** Use MIT-licensed **BioCLIP 2.5 Huge (FP16, 4-part ANE split)** as the **empirically proven baseline** (**93% species / 96% genus / 98% family** on 264 held-out wild photos, **14.8 crops/s** on M2 ANE), paired with a CC0/CC-BY GBIF H3 offline geo-prior (avoiding `iNat21` `CC-BY-NC-4.0` checkpoints and `SpeciesNet`'s narrow 2.5k-taxon camera-trap taxonomy). **BioCLIP 2 (`ViT-L/14`), W8A16 quantization, and `MDv6-mit-yolov9-c`** are candidate size-reduction optimizations that must pass the 264-photo benchmark before becoming a lighter default pack.
+- **Context:** Maintaining separate `Picked` vs. Apple Photos `Favorite` flags and `Rejected` vs. instant `Staged Trash` / `Keep Only This` (`⌥⌫`) duplicated controls across Sidebar, Loupe, Compare, Gallery, Insights, and Search.
+- **Decision:** Retire Pick/Reject UI and filter tokens in favor of Apple Photos–native **Favorites (`♥`, `F` / `.`)**, zero-popup **Staged Trash (`⌫` → single `⇧⌘⌫` PhotoKit confirmation)** backed by `staged_photo_deletions`, and **`Keep Only This` (`⌥⌫`)**. Retain the legacy `pick_state` SQLite column (touched only when explicitly updated, untouched by `.unchanged` `CatalogBatchWrite`) for backward compatibility with existing catalogs.
+- **Consequences:** Cleaner Apple Photos muscle memory, fewer toolbar/inspector controls, and `O(k)` delta Undo/Redo (`⌘Z`/`⌃Z`, `⇧⌘Z`/`⌃Y`).
+
+---
+
+## ADR-008: `KestrelVerify` as the Single Canonical Verification Suite *(Implemented — v0.2.0)*
+
+- **Context:** Maintaining a sparse separate `Tests/KestrelTests/` target alongside the comprehensive `KestrelVerify` executable caused drift and duplication.
+- **Decision:** Remove `Tests/KestrelTests/` and standardize on `KestrelVerify` as the sole canonical verification and hardware telemetry suite, with explicit `[PASS]` / `[SKIP]` / `[FAIL]` reporting and `--require-gpu` / `--require-ane` enforcement flags (failing non-zero on skips or CPU fallbacks when required).
+- **Consequences:** One source of truth covering core invariants, SQLite migrations, security guards, Metal rendering, BioCLIP ANE placement, hosted AppKit UI journeys, and 100k-photo scale telemetry.
+
+---
+
+## ADR-009: `1,024 px` Panorama Tile Pyramid & Persistent Merged-Master Artifacts *(Implemented — v0.2.0)*
+
+- **Context:** Single-texture GPU caps (`16,384 px` on Apple Silicon) and CoreAnimation `CALayer` limits made ultra-wide panoramas blurry or black when zoomed, and keeping diagnostic maps only in volatile RAM lost them on album switches and relaunches.
+- **Decision:** Build disk-backed `1,024 × 1,024` Display P3 `PanoramaTilePyramid` mip trees rendered through a 120 Hz `MetalTiledImageViewport` (`<= 128 MB` LRU tile cache), persist lightweight diagnostics (`alignment.png`, `coverage.png`, `preview.jpg`, `reference.jpg`) and tiles under `MergedArtifacts/` (`1 GiB` LRU disk quota), and link them via SQLite `merged_masters` with `COALESCE`-preserving UPSERTs so source groups and exported masters round-trip cleanly.
+- **Consequences:** True `1:1` native deep zoom on `40k+ px` panoramas, persistent diagnostics across relaunches, and `"Jump to Source Frames"` provenance navigation.
+
+---
+
+## ADR-010: Network, Manifest, Keychain & Cache Security Hardening *(Implemented — v0.2.0)*
+
+- **Context:** Opt-in online species verification, remote model-pack manifest downloads, and local artifact/trash paths require strict input validation and secret hygiene.
+- **Decision:** Enforce HTTPS-only endpoints, block HTTP redirects on authenticated requests, validate `geminiModel` identifiers against path traversal, scrub Pl@ntNet `api-key` parameters from logs and errors, cap remote model-pack manifest downloads at `2 MB`, clamp non-finite (`NaN`/overflow) API confidence values to `[0, 1]`, reject empty species names, and keep `KestrelVerify` completely isolated from `~/.Trash` and `~/Library/Application Support/Kestrel/`.
+- **Consequences:** Defense-in-depth for BYO API keys and untrusted remote responses without impacting offline workflows.
+
+---
+
+## Open Questions *(Resolved in Shipped v0.2.0)*
+
+1. **Primary camera body / RAW formats:** Verified across Sony `.ARW`, Canon `.CR2`/`.CR3`, and Fujifilm `.RAF` via native `CIRAWFilter` + APFS `clonefile` staging.
+2. **Preferred master format sent to Apple Photos:** Configurable (`10-bit HEIF`, `16-bit LZW TIFF`, `Full-Quality JPEG`); masters exceeding `16,384 px` automatically encode as lossless 16-bit LZW TIFF to bypass HEIC hardware dimension caps.
+3. **Initial Wildlife Species Model Pack *(Baseline Proven — see [SPECIES_ID_RESEARCH.md](SPECIES_ID_RESEARCH.md) & [species-id findings](research/species-id/README.md))*:** Shipped MIT-licensed **BioCLIP 2.5 Huge (FP16, 4-part ANE split)** with 36,059 taxa (`dist/model-pack/THIRD_PARTY_NOTICES.txt`), paired with a CC0/CC-BY GBIF offline geo-prior. **BioCLIP 2 (`ViT-L/14`), W8A16 quantization, and `MDv6-mit-yolov9-c`** remain candidate size-reduction optimizations pending benchmark validation.

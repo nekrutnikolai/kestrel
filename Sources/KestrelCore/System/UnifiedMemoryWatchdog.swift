@@ -33,11 +33,11 @@ public final class UnifiedMemoryWatchdog: @unchecked Sendable {
         var lastPurgeTime: TimeInterval = 0
         var lastPurgeBytes: UInt64 = 0
         var lastLogTime: TimeInterval = 0
+        var timer: DispatchSourceTimer?
     }
 
     private let onPressure: @Sendable (PressureLevel, UInt64) -> Void
     private let timerQueue = DispatchQueue(label: "com.nekrutnikolai.kestrel.mem-watchdog", qos: .utility)
-    private var timer: DispatchSourceTimer?
     private let stateLock = OSAllocatedUnfairLock(initialState: WatchdogState())
 
     /// Creates and starts a process-level Unified Memory watchdog.
@@ -67,19 +67,28 @@ public final class UnifiedMemoryWatchdog: @unchecked Sendable {
             source.setEventHandler { [weak self] in
                 self?.checkNow()
             }
-            self.timer = source
+            stateLock.withLock { $0.timer = source }
             source.resume()
         }
     }
 
     deinit {
-        timer?.cancel()
+        let activeTimer = stateLock.withLock { state -> DispatchSourceTimer? in
+            let current = state.timer
+            state.timer = nil
+            return current
+        }
+        activeTimer?.cancel()
     }
 
     /// Stops background polling cleanly during teardown.
     public func stop() {
-        timer?.cancel()
-        timer = nil
+        let activeTimer = stateLock.withLock { state -> DispatchSourceTimer? in
+            let current = state.timer
+            state.timer = nil
+            return current
+        }
+        activeTimer?.cancel()
     }
 
     /// Reads the process's exact `phys_footprint` in bytes (identical to Activity Monitor / Force Quit).

@@ -41,6 +41,64 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
     /// Pyramid overlap halo in pixels on each side of a tile (`2^5 = 32`; `96` px covers 6 levels cleanly).
     private let tilePadding: Int = 96
 
+    private struct TileSizeKey: Hashable {
+        let padW: Int
+        let padH: Int
+    }
+
+    /// Reusable set of 42 private pyramid working textures + shared 16-bit readback texture for one tile size.
+    private struct PooledTileTextures {
+        let levels: Int
+        let levelSizes: [(Int, Int)]
+        let frameGaussColor: [MTLTexture]
+        let frameGaussWeight: [MTLTexture]
+        let frameLapBand: [MTLTexture]
+        let accumColorA: [MTLTexture]
+        let accumColorB: [MTLTexture]
+        let accumWeightA: [MTLTexture]
+        let accumWeightB: [MTLTexture]
+        let outputTileTex: MTLTexture
+    }
+
+    /// Bounded LRU pool of per-tile pyramid textures released automatically on completion or deinit.
+    private final class TilePyramidPool: @unchecked Sendable {
+        private static let maxEntries: Int = 2
+        private var entries: [TileSizeKey: PooledTileTextures] = [:]
+        private var lruOrder: [TileSizeKey] = []
+
+        func acquire(
+            padW: Int,
+            padH: Int,
+            allocator: (Int, Int) throws -> PooledTileTextures
+        ) throws -> PooledTileTextures {
+            let key = TileSizeKey(padW: padW, padH: padH)
+            if let existing = entries[key] {
+                if let idx = lruOrder.firstIndex(of: key) {
+                    lruOrder.remove(at: idx)
+                }
+                lruOrder.append(key)
+                return existing
+            }
+            while lruOrder.count >= Self.maxEntries {
+                let oldest = lruOrder.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+            let created = try allocator(padW, padH)
+            entries[key] = created
+            lruOrder.append(key)
+            return created
+        }
+
+        func releaseAll() {
+            entries.removeAll(keepingCapacity: false)
+            lruOrder.removeAll(keepingCapacity: false)
+        }
+
+        deinit {
+            releaseAll()
+        }
+    }
+
     /// Compiles all panorama compute pipelines on the provided Metal device.
     ///
     /// Args:
@@ -143,6 +201,15 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         var outputRGBA16 = [UInt16](repeating: 0, count: outW * outH * 4)
         var coverageMask = [UInt8](repeating: 0, count: outW * outH)
 
+        // Reuse the 42 private pyramid textures + output readback texture across tiles of matching
+        // dimensions, releasing all pooled GPU memory immediately on completion, error, or cancellation.
+        let pyramidPool = TilePyramidPool()
+        defer {
+            pyramidPool.releaseAll()
+            uploadedFrames.removeAll(keepingCapacity: false)
+            uploadLRU.removeAll(keepingCapacity: false)
+        }
+
         let tilesX = max(1, (outW + innerTileSize - 1) / innerTileSize)
         let tilesY = max(1, (outH + innerTileSize - 1) / innerTileSize)
         let totalTiles = tilesX * tilesY
@@ -198,7 +265,8 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                         frameTextures: frameTextures,
                         layout: layout,
                         seamMap: seamMap,
-                        seamTex: seamTex
+                        seamTex: seamTex,
+                        pyramidPool: pyramidPool
                     )
 
                     // Copy unpadded inner region into final 16-bit output buffer and exact coverage mask.
@@ -244,16 +312,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         )
     }
 
-    private func renderSingleTile(
-        padX0: Int,
-        padY0: Int,
-        padW: Int,
-        padH: Int,
-        frameTextures: [(PanoramaFrameGeometry, MTLTexture)],
-        layout: PanoramaCanvasLayout,
-        seamMap: PanoramaSeamMap,
-        seamTex: MTLTexture
-    ) async throws -> [UInt16] {
+    private func makePooledTileTextures(padW: Int, padH: Int) throws -> PooledTileTextures {
         // 6-level Burt-Adelson Laplacian pyramid while keeping coarsest >= 8 px (2x wider smooth sky transitions).
         let minDim = min(padW, padH)
         var levels = 1
@@ -272,7 +331,6 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             lh = max(1, (lh + 1) / 2)
         }
 
-        // Allocate per-tile pyramid working textures (private GPU memory) + ping-pong accumulators.
         var frameGaussColor: [MTLTexture] = []
         var frameGaussWeight: [MTLTexture] = []
         var frameLapBand: [MTLTexture] = []
@@ -291,7 +349,6 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
             accumWeightB.append(try makePrivateTexture(width: w, height: h, format: .r16Float))
         }
 
-        // Shared 16-bit readback texture for final gamma-encoded Display P3 RGBA16Unorm tile.
         let outDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Unorm,
             width: padW,
@@ -303,6 +360,45 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
         guard let outputTileTex = device.makeTexture(descriptor: outDesc) else {
             throw PanoramaError.renderFailed("Unable to allocate shared 16-bit output tile texture.")
         }
+
+        return PooledTileTextures(
+            levels: levels,
+            levelSizes: levelSizes,
+            frameGaussColor: frameGaussColor,
+            frameGaussWeight: frameGaussWeight,
+            frameLapBand: frameLapBand,
+            accumColorA: accumColorA,
+            accumColorB: accumColorB,
+            accumWeightA: accumWeightA,
+            accumWeightB: accumWeightB,
+            outputTileTex: outputTileTex
+        )
+    }
+
+    private func renderSingleTile(
+        padX0: Int,
+        padY0: Int,
+        padW: Int,
+        padH: Int,
+        frameTextures: [(PanoramaFrameGeometry, MTLTexture)],
+        layout: PanoramaCanvasLayout,
+        seamMap: PanoramaSeamMap,
+        seamTex: MTLTexture,
+        pyramidPool: TilePyramidPool
+    ) async throws -> [UInt16] {
+        let pooled = try pyramidPool.acquire(padW: padW, padH: padH) { w, h in
+            try self.makePooledTileTextures(padW: w, padH: h)
+        }
+        let levels = pooled.levels
+        let levelSizes = pooled.levelSizes
+        let frameGaussColor = pooled.frameGaussColor
+        let frameGaussWeight = pooled.frameGaussWeight
+        let frameLapBand = pooled.frameLapBand
+        let accumColorA = pooled.accumColorA
+        let accumColorB = pooled.accumColorB
+        let accumWeightA = pooled.accumWeightA
+        let accumWeightB = pooled.accumWeightB
+        let outputTileTex = pooled.outputTileTex
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
               let encoder = commandBuffer.makeComputeCommandEncoder() else {
@@ -564,8 +660,28 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
     /// Uses a zero-copy `MTLBuffer`-backed linear texture on Apple Silicon Unified Memory when
     /// supported, cutting transient 40 MP frame upload RAM in half before falling back cleanly.
     private func uploadCGImageAsRGBA16Texture(_ cgImage: CGImage) throws -> MTLTexture {
-        let w = cgImage.width
-        let h = cgImage.height
+        let srcW = cgImage.width
+        let srcH = cgImage.height
+        guard srcW > 0, srcH > 0 else {
+            throw PanoramaError.renderFailed("Source panorama frame has invalid dimensions (\(srcW) × \(srcH)).")
+        }
+
+        // Clamp to Metal's 16,384 px 2D texture limit so oversized frames never crash texture allocation.
+        let maxMetalDim = TextureUploadHelper.maxMetalTextureDimension
+        let w: Int
+        let h: Int
+        let scaled: Bool
+        if max(srcW, srcH) > maxMetalDim {
+            let scale = Double(maxMetalDim) / Double(max(srcW, srcH))
+            w = max(1, min(maxMetalDim, Int((Double(srcW) * scale).rounded())))
+            h = max(1, min(maxMetalDim, Int((Double(srcH) * scale).rounded())))
+            scaled = true
+        } else {
+            w = srcW
+            h = srcH
+            scaled = false
+        }
+
         let colorSpace = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo(
             rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
@@ -605,6 +721,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                 ) else {
                     return false
                 }
+                ctx.interpolationQuality = scaled ? .high : .none
                 ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
                 return true
             }
@@ -629,6 +746,7 @@ internal final class MetalPanoramaTileBlender: @unchecked Sendable {
                       ) else {
                     return false
                 }
+                ctx.interpolationQuality = scaled ? .high : .none
                 ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
                 return true
             }

@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 import ImageIO
 import KestrelCore
+import OSLog
 import Security
 import UniformTypeIdentifiers
 
@@ -54,7 +55,8 @@ public struct SpeciesAPIKeyStore: Sendable {
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true
         ]
 
         let updateAttributes: [String: Any] = [
@@ -110,6 +112,7 @@ public struct SpeciesAPIKeyStore: Sendable {
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
@@ -147,7 +150,8 @@ public struct SpeciesAPIKeyStore: Sendable {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true
         ]
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
@@ -358,7 +362,9 @@ public struct VisionLLMConfiguration: Hashable, Sendable {
 ///   and **Pl@ntNet v2 REST API** for flora.
 /// - Caches verified results locally by SHA-256 crop hash so repeated checks require zero network traffic.
 public actor OnlineSpeciesVerifier {
-    /// Pluggable async HTTP transport closure for testability (defaults to `URLSession.shared.data(for:)`).
+    private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "OnlineSpeciesVerifier")
+
+    /// Pluggable async HTTP transport closure for testability (defaults to hardened redirect-blocking `URLSession`).
     public typealias HTTPTransport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
 
     private let keyStore: SpeciesAPIKeyStore
@@ -373,13 +379,13 @@ public actor OnlineSpeciesVerifier {
     ///   keyStore: Keychain store used as fallback when `apiKey` parameter is empty.
     ///   llmConfig: Endpoint and model settings for OpenAI-compatible / Gemini Vision-LLM calls.
     ///   cacheDirectoryURL: Optional directory for persisting SHA-256 cached results (defaults to `~/Library/Application Support/Kestrel/SpeciesOnlineCache`).
-    ///   urlSession: `URLSession` used for outbound HTTPS requests when `transport` is omitted.
+    ///   urlSession: Optional `URLSession` used for outbound HTTPS requests when `transport` is omitted (defaults to a hardened ephemeral session with timeouts).
     ///   transport: Optional custom HTTP transport closure for offline/unit testing.
     public init(
         keyStore: SpeciesAPIKeyStore = SpeciesAPIKeyStore(),
         llmConfig: VisionLLMConfiguration = VisionLLMConfiguration(),
         cacheDirectoryURL: URL? = nil,
-        urlSession: URLSession = .shared,
+        urlSession: URLSession? = nil,
         transport: HTTPTransport? = nil
     ) {
         self.keyStore = keyStore
@@ -394,8 +400,17 @@ public actor OnlineSpeciesVerifier {
                 .appendingPathComponent("Kestrel", isDirectory: true)
                 .appendingPathComponent("SpeciesOnlineCache", isDirectory: true)
         }
+        let resolvedSession = urlSession ?? SpeciesNetworkSecurity.makeHardenedSession(
+            requestTimeout: 30,
+            resourceTimeout: 60
+        )
         self.transport = transport ?? { request in
-            try await urlSession.data(for: request)
+            let redirectGuard = SpeciesNetworkSecurity.RedirectBlockingDelegate()
+            let (data, response) = try await resolvedSession.data(for: request, delegate: redirectGuard)
+            if let blocked = redirectGuard.blockedRedirectReason {
+                throw SpeciesIDError.networkFailure(blocked)
+            }
+            return (data, response)
         }
     }
 
@@ -487,6 +502,11 @@ public actor OnlineSpeciesVerifier {
         }
     }
 
+    /// Evicts only the in-memory verification cache under memory pressure while retaining on-disk SHA-256 entries.
+    public func evictMemoryCache() {
+        memoryCache.removeAll()
+    }
+
     // MARK: - Vision-LLM (OpenAI-Compatible & Google Gemini REST)
 
     private func verifyWithVisionLLM(
@@ -550,6 +570,8 @@ public actor OnlineSpeciesVerifier {
         base64JPEG: String,
         apiKey: String
     ) async throws -> String {
+        try SpeciesNetworkSecurity.validateHTTPSURL(llmConfig.openAICompatibleEndpoint)
+
         var request = URLRequest(url: llmConfig.openAICompatibleEndpoint)
         request.httpMethod = "POST"
         request.timeoutInterval = 45
@@ -578,8 +600,8 @@ public actor OnlineSpeciesVerifier {
         ]
 
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await transport(request)
-        try validateHTTPResponse(response, data: data, providerName: "Vision-LLM")
+        let (data, response) = try await performRequest(request, providerName: "Vision-LLM", apiKey: apiKey)
+        try validateHTTPResponse(response, data: data, providerName: "Vision-LLM", apiKey: apiKey)
 
         struct OpenAIResponse: Decodable {
             struct Choice: Decodable {
@@ -603,11 +625,13 @@ public actor OnlineSpeciesVerifier {
         base64JPEG: String,
         apiKey: String
     ) async throws -> String {
+        let model = try Self.validateGeminiModelName(llmConfig.geminiModel)
         guard let url = URL(
-            string: "https://generativelanguage.googleapis.com/v1beta/models/\(llmConfig.geminiModel):generateContent"
+            string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent"
         ) else {
-            throw SpeciesIDError.networkFailure("Invalid Gemini endpoint URL for model '\(llmConfig.geminiModel)'.")
+            throw SpeciesIDError.networkFailure("Invalid Gemini endpoint URL for model '\(model)'.")
         }
+        try SpeciesNetworkSecurity.validateHTTPSURL(url)
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
@@ -636,8 +660,8 @@ public actor OnlineSpeciesVerifier {
         ]
 
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
-        let (data, response) = try await transport(request)
-        try validateHTTPResponse(response, data: data, providerName: "Gemini Vision-LLM")
+        let (data, response) = try await performRequest(request, providerName: "Gemini Vision-LLM", apiKey: apiKey)
+        try validateHTTPResponse(response, data: data, providerName: "Gemini Vision-LLM", apiKey: apiKey)
 
         struct GeminiResponse: Decodable {
             struct Candidate: Decodable {
@@ -695,33 +719,44 @@ public actor OnlineSpeciesVerifier {
             throw SpeciesIDError.invalidOnlineResponse("Failed to parse Vision-LLM JSON verdict: \(error.localizedDescription)")
         }
 
+        let commonName = verdict.commonName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scientificName = verdict.scientificName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !commonName.isEmpty, !scientificName.isEmpty else {
+            throw SpeciesIDError.invalidOnlineResponse("Vision-LLM returned an empty species commonName or scientificName.")
+        }
+
         let primaryRank = TaxonomicRank(rawValue: (verdict.rank ?? "species").lowercased()) ?? .species
-        let primaryConfidence = max(0.0, min(1.0, verdict.confidence ?? fallback.primary.confidence))
-        let primaryGroup = verdict.taxonomicGroup ?? fallback.primary.taxonomicGroup
+        let primaryConfidence = Self.clampedConfidence(verdict.confidence, fallback: fallback.primary.confidence)
+        let primaryGroup = verdict.taxonomicGroup?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            ?? fallback.primary.taxonomicGroup
+        let matchedLocalObs = Self.matchingLocalObservationCount(forScientificName: scientificName, in: fallback)
 
         let primary = SpeciesCandidate(
-            commonName: verdict.commonName,
-            scientificName: verdict.scientificName,
+            commonName: commonName,
+            scientificName: scientificName,
             taxonomicGroup: primaryGroup,
             rank: primaryRank,
             confidence: primaryConfidence,
-            localObservationCount: fallback.primary.localObservationCount
+            localObservationCount: matchedLocalObs
         )
 
-        let alternatives = (verdict.alternatives ?? []).prefix(3).map { alt in
-            SpeciesCandidate(
-                commonName: alt.commonName,
-                scientificName: alt.scientificName,
-                taxonomicGroup: alt.taxonomicGroup ?? primaryGroup,
+        let alternatives = (verdict.alternatives ?? []).compactMap { alt -> SpeciesCandidate? in
+            let altCommon = alt.commonName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let altSci = alt.scientificName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !altCommon.isEmpty, !altSci.isEmpty else { return nil }
+            return SpeciesCandidate(
+                commonName: altCommon,
+                scientificName: altSci,
+                taxonomicGroup: alt.taxonomicGroup?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? primaryGroup,
                 rank: TaxonomicRank(rawValue: (alt.rank ?? "species").lowercased()) ?? .species,
-                confidence: max(0.0, min(1.0, alt.confidence ?? 0.0)),
-                localObservationCount: nil
+                confidence: Self.clampedConfidence(alt.confidence, fallback: 0.0),
+                localObservationCount: Self.matchingLocalObservationCount(forScientificName: altSci, in: fallback)
             )
-        }
+        }.prefix(3)
 
         return SpeciesPrediction(
             primary: primary,
-            alternatives: alternatives,
+            alternatives: Array(alternatives),
             hasOverconfidenceWarning: false,
             isOutOfRangeOrCaptiveWarning: verdict.isOutOfRangeOrCaptiveWarning ?? fallback.isOutOfRangeOrCaptiveWarning,
             diagnosticNote: verdict.diagnosticNote ?? "Verified online via candidate-grounded Vision-LLM.",
@@ -747,6 +782,7 @@ public actor OnlineSpeciesVerifier {
         guard let url = components?.url else {
             throw SpeciesIDError.networkFailure("Could not construct Pl@ntNet v2 URL.")
         }
+        try SpeciesNetworkSecurity.validateHTTPSURL(url)
 
         let boundary = "KestrelPlantNet-\(UUID().uuidString)"
         var body = Data()
@@ -770,8 +806,8 @@ public actor OnlineSpeciesVerifier {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
 
-        let (data, response) = try await transport(request)
-        try validateHTTPResponse(response, data: data, providerName: "Pl@ntNet v2")
+        let (data, response) = try await performRequest(request, providerName: "Pl@ntNet v2", apiKey: apiKey)
+        try validateHTTPResponse(response, data: data, providerName: "Pl@ntNet v2", apiKey: apiKey)
 
         struct PlantNetResponse: Decodable {
             struct TaxonRef: Decodable {
@@ -802,53 +838,61 @@ public actor OnlineSpeciesVerifier {
             throw SpeciesIDError.invalidOnlineResponse("Pl@ntNet v2 returned no plant matches.")
         }
 
-        let topCommon = top.species.commonNames?.first ?? top.species.scientificNameWithoutAuthor
+        let topSci = top.species.scientificNameWithoutAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !topSci.isEmpty else {
+            throw SpeciesIDError.invalidOnlineResponse("Pl@ntNet v2 returned an empty scientific name.")
+        }
+        let topScore = Self.clampedConfidence(top.score, fallback: 0.0)
+        let topCommon = top.species.commonNames?.first?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? topSci
         let primary: SpeciesCandidate
         let note: String
 
-        if top.score >= SpeciesFusionClassifier.rollUpConfidenceThreshold {
+        if topScore >= SpeciesFusionClassifier.rollUpConfidenceThreshold {
             primary = SpeciesCandidate(
                 commonName: topCommon,
-                scientificName: top.species.scientificNameWithoutAuthor,
+                scientificName: topSci,
                 taxonomicGroup: "Plants",
                 rank: .species,
-                confidence: min(1.0, max(0.0, top.score)),
-                localObservationCount: nil
+                confidence: topScore,
+                localObservationCount: Self.matchingLocalObservationCount(forScientificName: topSci, in: offlinePrediction)
             )
-            note = String(format: "Verified flora via Pl@ntNet v2 (score %.0f%%).", top.score * 100.0)
-        } else if let genus = top.species.genus?.scientificNameWithoutAuthor, !genus.isEmpty {
+            note = String(format: "Verified flora via Pl@ntNet v2 (score %.0f%%).", topScore * 100.0)
+        } else if let genus = top.species.genus?.scientificNameWithoutAuthor?.trimmingCharacters(in: .whitespacesAndNewlines), !genus.isEmpty {
             let genusScore = decoded.results
                 .filter { $0.species.genus?.scientificNameWithoutAuthor == genus }
-                .reduce(0.0) { $0 + $1.score }
+                .reduce(0.0) { $0 + Self.clampedConfidence($1.score, fallback: 0.0) }
             primary = SpeciesCandidate(
                 commonName: "\(genus) (Genus)",
                 scientificName: genus,
                 taxonomicGroup: "Plants",
                 rank: .genus,
-                confidence: min(1.0, max(top.score, genusScore)),
+                confidence: Self.clampedConfidence(max(topScore, genusScore), fallback: topScore),
                 localObservationCount: nil
             )
-            note = String(format: "Pl@ntNet v2 top species (%@) scored %.0f%% (<70%%); rolled back to genus %@.", top.species.scientificNameWithoutAuthor, top.score * 100.0, genus)
+            note = String(format: "Pl@ntNet v2 top species (%@) scored %.0f%% (<70%%); rolled back to genus %@.", topSci, topScore * 100.0, genus)
         } else {
             primary = SpeciesCandidate(
                 commonName: topCommon,
-                scientificName: top.species.scientificNameWithoutAuthor,
+                scientificName: topSci,
                 taxonomicGroup: "Plants",
                 rank: .species,
-                confidence: min(1.0, max(0.0, top.score)),
-                localObservationCount: nil
+                confidence: topScore,
+                localObservationCount: Self.matchingLocalObservationCount(forScientificName: topSci, in: offlinePrediction)
             )
-            note = String(format: "Pl@ntNet v2 best match scored %.0f%%.", top.score * 100.0)
+            note = String(format: "Pl@ntNet v2 best match scored %.0f%%.", topScore * 100.0)
         }
 
-        let alternatives = decoded.results.dropFirst().prefix(3).map { match in
-            SpeciesCandidate(
-                commonName: match.species.commonNames?.first ?? match.species.scientificNameWithoutAuthor,
-                scientificName: match.species.scientificNameWithoutAuthor,
+        let alternatives = decoded.results.dropFirst().prefix(3).compactMap { match -> SpeciesCandidate? in
+            let altSci = match.species.scientificNameWithoutAuthor.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !altSci.isEmpty else { return nil }
+            let altCommon = match.species.commonNames?.first?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? altSci
+            return SpeciesCandidate(
+                commonName: altCommon,
+                scientificName: altSci,
                 taxonomicGroup: "Plants",
                 rank: .species,
-                confidence: min(1.0, max(0.0, match.score)),
-                localObservationCount: nil
+                confidence: Self.clampedConfidence(match.score, fallback: 0.0),
+                localObservationCount: Self.matchingLocalObservationCount(forScientificName: altSci, in: offlinePrediction)
             )
         }
 
@@ -870,19 +914,132 @@ public actor OnlineSpeciesVerifier {
         if !trimmed.isEmpty {
             return trimmed
         }
-        if let stored = try? keyStore.readAPIKey(for: provider),
-           !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            if let stored = try keyStore.readAPIKey(for: provider),
+               !stored.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return stored.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        } catch {
+            Self.logger.error(
+                "Keychain lookup failed for \(provider.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            throw error
         }
         throw SpeciesIDError.missingAPIKey(provider: provider.rawValue)
     }
 
-    private func validateHTTPResponse(_ response: URLResponse, data: Data, providerName: String) throws {
+    private func performRequest(
+        _ request: URLRequest,
+        providerName: String,
+        apiKey: String
+    ) async throws -> (Data, URLResponse) {
+        do {
+            return try await transport(request)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let speciesError as SpeciesIDError {
+            switch speciesError {
+            case .networkFailure(let reason):
+                let scrubbed = Self.scrubSecrets(reason, apiKey: apiKey)
+                Self.logger.error("\(providerName, privacy: .public) request failed: \(scrubbed, privacy: .public)")
+                throw SpeciesIDError.networkFailure(scrubbed)
+            default:
+                throw speciesError
+            }
+        } catch let urlError as URLError {
+            let scrubbedDesc = Self.scrubSecrets(urlError.localizedDescription, apiKey: apiKey)
+            let scrubbedFailingURL = urlError.failingURL.map { Self.scrubSecrets($0.absoluteString, apiKey: apiKey) }
+            let detail = scrubbedFailingURL.map { "\(scrubbedDesc) (\($0))" } ?? scrubbedDesc
+            Self.logger.error("\(providerName, privacy: .public) URLError (\(urlError.code.rawValue)): \(detail, privacy: .public)")
+            throw SpeciesIDError.networkFailure("\(providerName) request failed: \(scrubbedDesc)")
+        } catch {
+            let scrubbed = Self.scrubSecrets(error.localizedDescription, apiKey: apiKey)
+            Self.logger.error("\(providerName, privacy: .public) transport error: \(scrubbed, privacy: .public)")
+            throw SpeciesIDError.networkFailure("\(providerName) request failed: \(scrubbed)")
+        }
+    }
+
+    private func validateHTTPResponse(
+        _ response: URLResponse,
+        data: Data,
+        providerName: String,
+        apiKey: String
+    ) throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200...299).contains(http.statusCode) else {
-            let bodySnippet = String(data: data.prefix(300), encoding: .utf8) ?? ""
-            throw SpeciesIDError.networkFailure("\(providerName) returned HTTP \(http.statusCode): \(bodySnippet)")
+            switch http.statusCode {
+            case 401:
+                throw SpeciesIDError.networkFailure(
+                    "\(providerName) rejected the API key (HTTP 401 Unauthorized). Check your key in Settings → Wildlife ID & Privacy."
+                )
+            case 403:
+                throw SpeciesIDError.networkFailure(
+                    "\(providerName) denied access (HTTP 403 Forbidden). Verify your API key permissions or account quota."
+                )
+            case 429:
+                throw SpeciesIDError.networkFailure(
+                    "\(providerName) rate limit exceeded (HTTP 429 Too Many Requests). Please wait a moment and try again."
+                )
+            default:
+                let rawSnippet = String(data: data.prefix(300), encoding: .utf8) ?? ""
+                let scrubbedSnippet = Self.scrubSecrets(rawSnippet, apiKey: apiKey)
+                throw SpeciesIDError.networkFailure("\(providerName) returned HTTP \(http.statusCode): \(scrubbedSnippet)")
+            }
         }
+    }
+
+    private static func validateGeminiModelName(_ raw: String) throws -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed != ".",
+              trimmed != "..",
+              !trimmed.contains(".."),
+              trimmed.range(of: "^[A-Za-z0-9._-]+$", options: .regularExpression) != nil else {
+            throw SpeciesIDError.networkFailure("Invalid Gemini model identifier '\(raw)'.")
+        }
+        return trimmed
+    }
+
+    private static func clampedConfidence(_ value: Double?, fallback: Double = 0.0) -> Double {
+        let raw = value ?? fallback
+        guard raw.isFinite else {
+            return fallback.isFinite ? max(0.0, min(1.0, fallback)) : 0.0
+        }
+        return max(0.0, min(1.0, raw))
+    }
+
+    private static func matchingLocalObservationCount(
+        forScientificName scientificName: String,
+        in fallback: SpeciesPrediction
+    ) -> Int? {
+        if TaxonNameNormalizer.areEquivalent(scientificName, fallback.primary.scientificName) {
+            return fallback.primary.localObservationCount
+        }
+        for alt in fallback.alternatives {
+            if TaxonNameNormalizer.areEquivalent(scientificName, alt.scientificName) {
+                return alt.localObservationCount
+            }
+        }
+        return nil
+    }
+
+    private static func scrubSecrets(_ text: String, apiKey: String) -> String {
+        var result = text
+        // Scrub Pl@ntNet query-string api-key=... parameters regardless of key formatting.
+        result = result.replacingOccurrences(
+            of: #"(?i)(api-key=)[^&\s"'<>)]+"#,
+            with: "$1REDACTED",
+            options: .regularExpression
+        )
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedKey.isEmpty {
+            result = result.replacingOccurrences(of: trimmedKey, with: "REDACTED")
+            if let encoded = trimmedKey.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+               encoded != trimmedKey {
+                result = result.replacingOccurrences(of: encoded, with: "REDACTED")
+            }
+        }
+        return result
     }
 
     private func makeCacheKey(
@@ -933,5 +1090,11 @@ public actor OnlineSpeciesVerifier {
             trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return trimmed
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? {
+        isEmpty ? nil : self
     }
 }

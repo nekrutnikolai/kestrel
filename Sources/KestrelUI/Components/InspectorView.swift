@@ -610,7 +610,6 @@ final class InspectorSpeciesController {
             batchWrites.append(
                 CatalogBatchWrite(
                     assetID: asset.id,
-                    pickState: asset.pickState,
                     speciesUpdate: .set(snap.label),
                     familyUpdate: .set(snap.family),
                     wildlifeScannedUpdate: .set(snap.scanned),
@@ -1190,7 +1189,12 @@ public struct InspectorView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
-            .help("Move selected photo to Trash (⌫)")
+            .disabled(state.workspaceMode == .insights)
+            .help(
+                state.workspaceMode == .insights
+                    ? "Switch to Gallery or Loupe to delete photos"
+                    : "Move selected photo to Trash (⌫)"
+            )
             .accessibilityLabel("Move photo to Trash")
         }
     }
@@ -1253,6 +1257,10 @@ public struct InspectorView: View {
             }
             Slider(value: $state.exposureEV, in: -2.0...2.0, step: 0.1)
                 .accessibilityLabel("Exposure preview offset")
+                .accessibilityValue(String(format: "%+.1f EV", state.exposureEV))
+                .accessibilityAction(named: "Reset Exposure") {
+                    state.exposureEV = 0
+                }
         }
     }
 

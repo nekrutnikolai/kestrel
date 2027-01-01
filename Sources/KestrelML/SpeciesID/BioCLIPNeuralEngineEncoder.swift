@@ -67,7 +67,7 @@ public struct BioCLIPComputeSummary: Hashable, Codable, Sendable {
 /// Note:
 ///   Core ML `MLMultiArray` buffers on Apple Silicon frequently contain row/plane alignment
 ///   padding (`arr.strides` larger than tightly packed row-major strides). Never assume
-///   `MLMultiArray.dataPointer` is contiguous (`docs/research/species-id/code/neural_engine.py:78-83`).
+///   `MLMultiArray` storage is contiguous (`docs/research/species-id/code/neural_engine.py:78-83`).
 public enum MLMultiArrayStrideUtility {
     /// Copies a tightly packed row-major `[Float]` buffer into a Core ML `MLMultiArray`, honoring `array.strides`.
     ///
@@ -81,7 +81,7 @@ public enum MLMultiArrayStrideUtility {
     ///   `SpeciesIDError.invalidEmbeddingOutput` if element counts do not match or data type is unsupported.
     public static func copyContiguousFloats(_ source: [Float], into array: MLMultiArray) throws {
         let shape = array.shape.map(\.intValue)
-        let strides = array.strides.map(\.intValue)
+        let fallbackStrides = array.strides.map(\.intValue)
         let elementCount = shape.reduce(1, *)
         guard !shape.isEmpty, elementCount == source.count else {
             throw SpeciesIDError.invalidEmbeddingOutput(
@@ -89,63 +89,75 @@ public enum MLMultiArrayStrideUtility {
             )
         }
 
-        let isContiguous = isContiguousRowMajor(shape: shape, strides: strides)
         let rank = shape.count
 
         switch array.dataType {
         case .float32:
-            let dst = array.dataPointer.assumingMemoryBound(to: Float.self)
-            if isContiguous {
-                source.withUnsafeBufferPointer { srcPtr in
-                    guard let src = srcPtr.baseAddress else { return }
-                    dst.update(from: src, count: elementCount)
+            try array.withUnsafeMutableBytes { dstRaw, actualStrides in
+                guard let rawBase = dstRaw.baseAddress else {
+                    throw SpeciesIDError.invalidEmbeddingOutput("MLMultiArray mutable buffer has nil base address.")
                 }
-            } else {
-                var coords = [Int](repeating: 0, count: rank)
-                for flatIndex in 0..<elementCount {
-                    var offset = 0
-                    for d in 0..<rank {
-                        offset += coords[d] * strides[d]
+                let strides = actualStrides.count == rank ? actualStrides : fallbackStrides
+                let isContiguous = isContiguousRowMajor(shape: shape, strides: strides)
+                let dst = rawBase.assumingMemoryBound(to: Float.self)
+                if isContiguous {
+                    source.withUnsafeBufferPointer { srcPtr in
+                        guard let src = srcPtr.baseAddress else { return }
+                        dst.update(from: src, count: elementCount)
                     }
-                    dst[offset] = source[flatIndex]
-                    advance(&coords, shape: shape)
+                } else {
+                    var coords = [Int](repeating: 0, count: rank)
+                    for flatIndex in 0..<elementCount {
+                        var offset = 0
+                        for d in 0..<rank {
+                            offset += coords[d] * strides[d]
+                        }
+                        dst[offset] = source[flatIndex]
+                        advance(&coords, shape: shape)
+                    }
                 }
             }
         case .float16:
-            if isContiguous {
-                let rawDst = array.dataPointer
-                let convError: vImage_Error = source.withUnsafeBytes { srcRaw in
-                    guard let srcBase = srcRaw.baseAddress else { return kvImageNullPointerArgument }
-                    var srcBuffer = vImage_Buffer(
-                        data: UnsafeMutableRawPointer(mutating: srcBase),
-                        height: 1,
-                        width: vImagePixelCount(elementCount),
-                        rowBytes: elementCount * MemoryLayout<Float>.stride
-                    )
-                    var dstBuffer = vImage_Buffer(
-                        data: rawDst,
-                        height: 1,
-                        width: vImagePixelCount(elementCount),
-                        rowBytes: elementCount * MemoryLayout<Float16>.stride
-                    )
-                    return vImageConvert_PlanarFtoPlanar16F(&srcBuffer, &dstBuffer, 0)
+            try array.withUnsafeMutableBytes { dstRaw, actualStrides in
+                guard let rawBase = dstRaw.baseAddress else {
+                    throw SpeciesIDError.invalidEmbeddingOutput("MLMultiArray mutable buffer has nil base address.")
                 }
-                if convError != kvImageNoError {
-                    let dst = rawDst.assumingMemoryBound(to: Float16.self)
+                let strides = actualStrides.count == rank ? actualStrides : fallbackStrides
+                let isContiguous = isContiguousRowMajor(shape: shape, strides: strides)
+                if isContiguous {
+                    let convError: vImage_Error = source.withUnsafeBytes { srcRaw in
+                        guard let srcBase = srcRaw.baseAddress else { return kvImageNullPointerArgument }
+                        var srcBuffer = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: srcBase),
+                            height: 1,
+                            width: vImagePixelCount(elementCount),
+                            rowBytes: elementCount * MemoryLayout<Float>.stride
+                        )
+                        var dstBuffer = vImage_Buffer(
+                            data: rawBase,
+                            height: 1,
+                            width: vImagePixelCount(elementCount),
+                            rowBytes: elementCount * MemoryLayout<Float16>.stride
+                        )
+                        return vImageConvert_PlanarFtoPlanar16F(&srcBuffer, &dstBuffer, 0)
+                    }
+                    if convError != kvImageNoError {
+                        let dst = rawBase.assumingMemoryBound(to: Float16.self)
+                        for flatIndex in 0..<elementCount {
+                            dst[flatIndex] = Float16(source[flatIndex])
+                        }
+                    }
+                } else {
+                    let dst = rawBase.assumingMemoryBound(to: Float16.self)
+                    var coords = [Int](repeating: 0, count: rank)
                     for flatIndex in 0..<elementCount {
-                        dst[flatIndex] = Float16(source[flatIndex])
+                        var offset = 0
+                        for d in 0..<rank {
+                            offset += coords[d] * strides[d]
+                        }
+                        dst[offset] = Float16(source[flatIndex])
+                        advance(&coords, shape: shape)
                     }
-                }
-            } else {
-                let dst = array.dataPointer.assumingMemoryBound(to: Float16.self)
-                var coords = [Int](repeating: 0, count: rank)
-                for flatIndex in 0..<elementCount {
-                    var offset = 0
-                    for d in 0..<rank {
-                        offset += coords[d] * strides[d]
-                    }
-                    dst[offset] = Float16(source[flatIndex])
-                    advance(&coords, shape: shape)
                 }
             }
         default:
@@ -178,58 +190,67 @@ public enum MLMultiArrayStrideUtility {
 
         switch array.dataType {
         case .float32:
-            let src = array.dataPointer.assumingMemoryBound(to: Float.self)
-            if isContiguous {
-                result.withUnsafeMutableBufferPointer { dstPtr in
-                    guard let dst = dstPtr.baseAddress else { return }
-                    dst.update(from: src, count: elementCount)
+            try array.withUnsafeBytes { srcRaw in
+                guard let rawBase = srcRaw.baseAddress else {
+                    throw SpeciesIDError.invalidEmbeddingOutput("MLMultiArray buffer has nil base address.")
                 }
-            } else {
-                var coords = [Int](repeating: 0, count: rank)
-                for flatIndex in 0..<elementCount {
-                    var offset = 0
-                    for d in 0..<rank {
-                        offset += coords[d] * strides[d]
+                let src = rawBase.assumingMemoryBound(to: Float.self)
+                if isContiguous {
+                    result.withUnsafeMutableBufferPointer { dstPtr in
+                        guard let dst = dstPtr.baseAddress else { return }
+                        dst.update(from: src, count: elementCount)
                     }
-                    result[flatIndex] = src[offset]
-                    advance(&coords, shape: shape)
+                } else {
+                    var coords = [Int](repeating: 0, count: rank)
+                    for flatIndex in 0..<elementCount {
+                        var offset = 0
+                        for d in 0..<rank {
+                            offset += coords[d] * strides[d]
+                        }
+                        result[flatIndex] = src[offset]
+                        advance(&coords, shape: shape)
+                    }
                 }
             }
         case .float16:
-            if isContiguous {
-                let rawSrc = array.dataPointer
-                let convError: vImage_Error = result.withUnsafeMutableBytes { dstRaw in
-                    guard let dstBase = dstRaw.baseAddress else { return kvImageNullPointerArgument }
-                    var srcBuffer = vImage_Buffer(
-                        data: rawSrc,
-                        height: 1,
-                        width: vImagePixelCount(elementCount),
-                        rowBytes: elementCount * MemoryLayout<Float16>.stride
-                    )
-                    var dstBuffer = vImage_Buffer(
-                        data: dstBase,
-                        height: 1,
-                        width: vImagePixelCount(elementCount),
-                        rowBytes: elementCount * MemoryLayout<Float>.stride
-                    )
-                    return vImageConvert_Planar16FtoPlanarF(&srcBuffer, &dstBuffer, 0)
+            try array.withUnsafeBytes { srcRaw in
+                guard let rawBase = srcRaw.baseAddress else {
+                    throw SpeciesIDError.invalidEmbeddingOutput("MLMultiArray buffer has nil base address.")
                 }
-                if convError != kvImageNoError {
-                    let src = rawSrc.assumingMemoryBound(to: Float16.self)
+                if isContiguous {
+                    let convError: vImage_Error = result.withUnsafeMutableBytes { dstRaw in
+                        guard let dstBase = dstRaw.baseAddress else { return kvImageNullPointerArgument }
+                        var srcBuffer = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: rawBase),
+                            height: 1,
+                            width: vImagePixelCount(elementCount),
+                            rowBytes: elementCount * MemoryLayout<Float16>.stride
+                        )
+                        var dstBuffer = vImage_Buffer(
+                            data: dstBase,
+                            height: 1,
+                            width: vImagePixelCount(elementCount),
+                            rowBytes: elementCount * MemoryLayout<Float>.stride
+                        )
+                        return vImageConvert_Planar16FtoPlanarF(&srcBuffer, &dstBuffer, 0)
+                    }
+                    if convError != kvImageNoError {
+                        let src = rawBase.assumingMemoryBound(to: Float16.self)
+                        for flatIndex in 0..<elementCount {
+                            result[flatIndex] = Float(src[flatIndex])
+                        }
+                    }
+                } else {
+                    let src = rawBase.assumingMemoryBound(to: Float16.self)
+                    var coords = [Int](repeating: 0, count: rank)
                     for flatIndex in 0..<elementCount {
-                        result[flatIndex] = Float(src[flatIndex])
+                        var offset = 0
+                        for d in 0..<rank {
+                            offset += coords[d] * strides[d]
+                        }
+                        result[flatIndex] = Float(src[offset])
+                        advance(&coords, shape: shape)
                     }
-                }
-            } else {
-                let src = array.dataPointer.assumingMemoryBound(to: Float16.self)
-                var coords = [Int](repeating: 0, count: rank)
-                for flatIndex in 0..<elementCount {
-                    var offset = 0
-                    for d in 0..<rank {
-                        offset += coords[d] * strides[d]
-                    }
-                    result[flatIndex] = Float(src[offset])
-                    advance(&coords, shape: shape)
                 }
             }
         default:
@@ -359,6 +380,7 @@ public actor BioCLIPNeuralEngineEncoder {
     ///   `SpeciesIDError.missingModelPart` if any part directory is missing, or
     ///   `SpeciesIDError.modelLoadFailed` if Core ML cannot load a part.
     public static func load(from directoryURL: URL) async throws -> BioCLIPNeuralEngineEncoder {
+        try Task.checkCancellation()
         let partURLs = try resolvePartURLs(in: directoryURL)
         let aneConfig = MLModelConfiguration()
         aneConfig.computeUnits = .cpuAndNeuralEngine
@@ -370,6 +392,7 @@ public actor BioCLIPNeuralEngineEncoder {
         var aneLoadError: Error?
 
         for (index, url) in partURLs.enumerated() {
+            try Task.checkCancellation()
             do {
                 let model = try MLModel(contentsOf: url, configuration: aneConfig)
                 loadedParts.append(model)
@@ -377,37 +400,23 @@ public actor BioCLIPNeuralEngineEncoder {
                 aneLoadError = error
                 break
             }
+            try Task.checkCancellation()
             let report = await inspectANEPlacement(at: url, partIndex: index, configuration: aneConfig)
             reports.append(report)
         }
 
-        let measuredReports = reports.filter { $0.totalOperations > 0 }
-        let totalOps = measuredReports.reduce(0) { $0 + $1.totalOperations }
-        let totalANEOps = measuredReports.reduce(0) { $0 + $1.neuralEngineOperations }
-        let overallFraction = totalOps > 0 ? Double(totalANEOps) / Double(totalOps) : 0.0
-        let minPartFraction = measuredReports.map(\.aneOpFraction).min() ?? 0.0
+        let summary = summarizeComputeReports(reports, aneLoadError: aneLoadError)
 
-        // Only reload with `.cpuAndGPU` if `.cpuAndNeuralEngine` loading threw OR measured `MLComputePlan`
-        // parts (`totalOperations > 0`) report `minPartFraction < 0.95`.
-        let demotedBelowThreshold = !measuredReports.isEmpty && minPartFraction < minimumANEFraction
-        let needsGPUFallback = (aneLoadError != nil) || demotedBelowThreshold
-        var diagnosticMessage: String?
-
-        if needsGPUFallback {
+        if summary.usedGPUFallback {
             let gpuConfig = MLModelConfiguration()
             gpuConfig.computeUnits = .cpuAndGPU
-            let msg: String
-            if let aneLoadError {
-                msg = "ANE MLModel load failed (\(aneLoadError.localizedDescription)); falling back cleanly to .cpuAndGPU."
-            } else {
-                let pct = Int((minPartFraction * 100.0).rounded())
-                msg = "Core ML scheduled only \(pct)% of ops on Apple Neural Engine (threshold 95%); falling back cleanly to .cpuAndGPU."
+            if let msg = summary.diagnosticMessage {
+                logger.warning("\(msg, privacy: .public)")
             }
-            logger.warning("\(msg, privacy: .public)")
-            diagnosticMessage = msg
 
             loadedParts.removeAll(keepingCapacity: true)
             for (index, url) in partURLs.enumerated() {
+                try Task.checkCancellation()
                 do {
                     let model = try MLModel(contentsOf: url, configuration: gpuConfig)
                     loadedParts.append(model)
@@ -416,14 +425,6 @@ public actor BioCLIPNeuralEngineEncoder {
                 }
             }
         }
-
-        let summary = BioCLIPComputeSummary(
-            partReports: reports,
-            overallANEFraction: overallFraction,
-            minimumPartANEFraction: minPartFraction,
-            usedGPUFallback: needsGPUFallback,
-            diagnosticMessage: diagnosticMessage
-        )
 
         return BioCLIPNeuralEngineEncoder(
             modelDirectoryURL: directoryURL,
@@ -434,6 +435,8 @@ public actor BioCLIPNeuralEngineEncoder {
 
     /// Inspects `MLComputePlan` across `part0.mlmodelc` ... `part3.mlmodelc` without retaining loaded `MLModel`s.
     ///
+    /// Uses identical `measuredReports` (`totalOperations > 0`) threshold semantics as `load(from:)`.
+    ///
     /// Args:
     ///   directoryURL: Directory containing compiled `part0.mlmodelc` ... `part3.mlmodelc`.
     ///
@@ -443,6 +446,7 @@ public actor BioCLIPNeuralEngineEncoder {
     /// Throws:
     ///   `SpeciesIDError.missingModelPart` if any part is missing.
     public static func inspectComputeSummary(in directoryURL: URL) async throws -> BioCLIPComputeSummary {
+        try Task.checkCancellation()
         let partURLs = try resolvePartURLs(in: directoryURL)
         let aneConfig = MLModelConfiguration()
         aneConfig.computeUnits = .cpuAndNeuralEngine
@@ -450,24 +454,44 @@ public actor BioCLIPNeuralEngineEncoder {
         var reports: [ANEPartComputeReport] = []
         reports.reserveCapacity(partCount)
         for (index, url) in partURLs.enumerated() {
+            try Task.checkCancellation()
             reports.append(await inspectANEPlacement(at: url, partIndex: index, configuration: aneConfig))
         }
 
-        let totalOps = reports.reduce(0) { $0 + $1.totalOperations }
-        let totalANEOps = reports.reduce(0) { $0 + $1.neuralEngineOperations }
+        return summarizeComputeReports(reports, aneLoadError: nil)
+    }
+
+    private nonisolated static func summarizeComputeReports(
+        _ reports: [ANEPartComputeReport],
+        aneLoadError: Error?
+    ) -> BioCLIPComputeSummary {
+        let measuredReports = reports.filter { $0.totalOperations > 0 }
+        let totalOps = measuredReports.reduce(0) { $0 + $1.totalOperations }
+        let totalANEOps = measuredReports.reduce(0) { $0 + $1.neuralEngineOperations }
         let overallFraction = totalOps > 0 ? Double(totalANEOps) / Double(totalOps) : 0.0
-        let minPartFraction = reports.map(\.aneOpFraction).min() ?? 0.0
-        let needsGPUFallback = minPartFraction < minimumANEFraction
-        let diagnostic: String? = needsGPUFallback
-            ? "Core ML scheduled only \(Int((minPartFraction * 100.0).rounded()))% of ops on ANE (<95%); GPU fallback will be used."
-            : nil
+        let minPartFraction = measuredReports.map(\.aneOpFraction).min() ?? 0.0
+
+        // Only trigger `.cpuAndGPU` fallback if `.cpuAndNeuralEngine` loading threw OR measured
+        // `MLComputePlan` parts (`totalOperations > 0`) report `minPartFraction < 0.95`.
+        let demotedBelowThreshold = !measuredReports.isEmpty && minPartFraction < minimumANEFraction
+        let needsGPUFallback = (aneLoadError != nil) || demotedBelowThreshold
+
+        let diagnosticMessage: String?
+        if let aneLoadError {
+            diagnosticMessage = "ANE MLModel load failed (\(aneLoadError.localizedDescription)); falling back cleanly to .cpuAndGPU."
+        } else if demotedBelowThreshold {
+            let pct = Int((minPartFraction * 100.0).rounded())
+            diagnosticMessage = "Core ML scheduled only \(pct)% of ops on Apple Neural Engine (threshold 95%); falling back cleanly to .cpuAndGPU."
+        } else {
+            diagnosticMessage = nil
+        }
 
         return BioCLIPComputeSummary(
             partReports: reports,
             overallANEFraction: overallFraction,
             minimumPartANEFraction: minPartFraction,
             usedGPUFallback: needsGPUFallback,
-            diagnosticMessage: diagnostic
+            diagnosticMessage: diagnosticMessage
         )
     }
 

@@ -207,6 +207,40 @@
   - Updated `exportedPanoramaMasterControls` (`ContextualGroupWorkflowHUD.swift`) so pre-existing exports without a recorded `alignment.png` show a clean resolution pill without a broken Alignment toggle.
 - **Verification:** Extended `KestrelVerify` Check #20L to verify automatic one-time `buildTilePyramid` generation and SQLite reuse on an unlinked `18,432 × 1,024` panorama asset.
 
+### 12.23 — Full-Codebase Audit Remediation (Waves 0–2)
+- **Source:** `[Agent Audit]` (Comprehensive 6-agent Tier 1 codebase, security, UX, compute, ML, and verification audit across `KestrelCore`, `KestrelCompute`, `KestrelML`, `KestrelPhotos`, `KestrelUI`, `KestrelApp`, `KestrelVerify`, packaging scripts, and docs).
+- **Key Findings & Wave 0–2 Remediations:**
+  - **Persistence & API Safety (`KestrelCore`, `KestrelUI`):** Removed ambiguous `pickState:` parameter from `CatalogBatchWrite` in favor of `pickStateUpdate: CatalogFieldUpdate<PickState> = .unchanged` so legacy `pick_state` rows stay untouched unless explicitly changed. Updated `SidecarCatalog.saveMergedMasterRecord` to `ON CONFLICT(master_id) DO UPDATE` with `COALESCE` so partial updates preserve non-null `exported_asset_id` and artifact paths; added `loadMergedMaster(containingAnySourceAssetIDs:kind:)`. Added `coverageMapURL`, `displayPreviewURL`, `referencePreviewURL`, and `withPersistedArtifacts(...)` to `FocusStackResult`, plus `recordPersistedMergedMaster(_:exportedAssetID:)`, `hydrateLinkedMergedMaster(forGroupID:kind:)`, and `jumpToSourceFrames(for:)` / `jumpToSourceFrames(forExportedAssetID:)` on `KestrelAppState`.
+  - **Security & Network Hardening (`KestrelML`):** Enforced HTTPS-only endpoints, redirect blocking on authenticated requests, `geminiModel` identifier validation (preventing path injection), Pl@ntNet `api-key` scrubbing from `URLError`/HTTP error logs and messages, `NaN`/out-of-range confidence clamping to `[0, 1]`, empty species rejection, and a `2 MB` remote model-pack manifest download cap (`SpeciesModelPackManager.maxManifestBytes`).
+  - **Image & Compute Robustness (`KestrelCompute`, `KestrelPhotos`):** Clamped single-texture uploads to `16,384 px`, prevented opaque RGB inputs from gaining needless RGBA alpha bloat in `MasterImageEncoder`, preserved `focalLength35mmEquivalent` and EXIF timezone offsets across TIFF/JPEG exports, and hardened `MetalTiledImageViewport` against invalid/zero-tileSize manifests and odd dimensions. Extracted shared compute helpers (`ComputeSharedHelpers.swift`) and viewport base class (`BaseInteractiveMTKView.swift`).
+  - **UX & Shortcuts (`KestrelUI`, `scripts/`):** Bumped app version to **`0.2.0`**, rebound **Focus Peaking** from `⌃⌘F` to **`⌥⌘F`**, implemented **`⌘+` / `⌘-`** zoom shortcuts alongside `Space`/`Z` (`Fit ↔ 1:1`) and `G` (`Gallery ↔ Loupe`).
+  - **Verification Rigor & Packaging Hygiene (`KestrelVerify`, `LICENSE`, `README.md`, `dist/model-pack/`):** Deleted redundant `Tests/KestrelTests/` so `KestrelVerify` is the single canonical suite. Eliminated all real `~/.Trash` moves/deletes in Checks #5, #20F, #20F2, and #20F3 via `tempDir`-scoped `TempTrashExportService`; added `makeIsolatedTestState(tempDir:)` isolating `SidecarCatalog` and `artifactRootDirectory` away from `~/Library/Application Support/Kestrel/`; removed hardcoded `/Users/nekrutnikolai/...` paths in favor of `#filePath` / env resolution; added explicit `[SKIP]` counter/output plus `--require-gpu` and `--require-ane` CLI flags failing non-zero on skips or CPU fallbacks; replaced unconditional pre-wait fixed sleeps with bounded condition loops; and added 6 new regression checks (legacy v0 SQLite migration + `merged_masters` UPSERT preservation, `MasterImageEncoder` opaque RGB & EXIF 35mm/TZ round-trip, `OnlineSpeciesVerifier` validation/clamping/secret-scrubbing, `PanoramaTilePyramid` orientation + odd-dimension multi-tile readback, `MetalTiledImageViewport` odd-dimension/corrupt-manifest draw guard, and Focus Stack hydration + `jumpToSourceFrames(for:)`). Added `dist/model-pack/THIRD_PARTY_NOTICES.txt`, updated `LICENSE` §5, and fixed `README.md` (`build_kestrel_pack.py dist/model-pack` positional argument).
+  - **Follow-Up Note (Wave 2B):** `MergedMasterArtifactStore.persistFocusStackArtifacts(...)` was not yet present in `MergedMasterArtifactStore.swift` when Wave 2B ran, so the new Focus Stack hydration regression test writes `preview.jpg`, `coverage.png`, and `reference.jpg` directly inside `tempDir`; Wave 3 can optionally switch it to `persistFocusStackArtifacts(...)` once landed.
+- **Current Constants Summary:**
+
+| Constant / Setting | Value | Location / Notes |
+| --- | --- | --- |
+| App Version | `0.2.0` | `scripts/bundle-app.sh` |
+| Focus Peaking Shortcut | `⌥⌘F` | Rebound from `⌃⌘F` |
+| Zoom Shortcuts | `⌘+` / `⌘-` (`Space`/`Z` Fit ↔ 1:1) | `G` toggles Gallery ↔ Loupe |
+| Panorama Tile Pyramid | `1,024 px` | `PanoramaTilePyramid.defaultTileSize` |
+| Metal Single-Texture Clamp | `16,384 px` | `RAWDecoder` & `MasterImageEncoder.maxHEICDimension` |
+| Merged Artifact Disk Quota | `1 GiB` | `MergedMasterArtifactStore.maxDiskCacheBytes` |
+| Remote Manifest Download Cap | `2 MB` (`2 × 1,024 × 1,024 B`) | `SpeciesModelPackManager.maxManifestBytes` |
+| Min Subject Box Area | `0.0025` (`5% × 5%`) | `SpeciesCropExtractor.minimumSubjectBoxArea` / `VisionAnalyzer` |
+
+- **Verification & Wave 3 Benchmark Numbers (Apple M2, Release `-O`, `--require-gpu --require-ane`):**
+  - `KestrelVerify`: **`28 passed, 0 skipped, 0 failed`** (zero `@State` macros, zero forbidden backend imports in `KestrelUI`, zero real `~/.Trash` mutations, zero hardcoded `/Users/nekrutnikolai/` paths).
+  - **2 real issues caught and fixed during Wave 3 before promotion:**
+    1. `PanoramaRegistration.swift`: Tightened the Vision coarse-grid skip threshold from `NCC >= 0.70` to `NCC >= 0.92 && overlap >= 0.14` after synthetic 3-frame panorama stitching in Check #17 regressed to `227×127` (fixing it also improved 4-frame and 12-frame tele valid widths to `362×126` and `564×93`).
+    2. `KestrelVerifyRunner.swift` & `KestrelUIExperienceChecks.swift`: Switched odd-dimension pyramid quadrant fills to explicit Display P3 `CGColor`s (fixing sRGB→P3 green shift) and updated Check #17 to set per-group `setPanoramaAdjustSettings` and settle `.onChange(of: state.selectedGroupID)` before toggling the Adjust popover.
+  - **100,000-Photo Scale & Hardware Telemetry:**
+    - Memory: `baseline=340.6 MB -> 100k loaded=434.3 MB` (**`Δmem = +93.7 MB < 300 MB`**), indexed 100,000 assets / 33,334 groups in **`287 ms`**.
+    - Scrub (`60× 30 Hz`): **`p50 = 0.07 ms`**, `p95 = 0.12 ms`, **`p99 = 1.60 ms`**, `max = 3.70 ms`, `syncCacheHits = 60/60`, `rapidTier2Decodes = 0`.
+    - Search (100k): chips `10.88 ms`, `"bird"` `10.84 ms`, `"plant"` `9.22 ms`, `"bird 600mm"` `10.60 ms` (all `< 80 ms`).
+    - GPU (Apple M2): Tier-1.5 `.bgra8Unorm` upload `11.70 ms`, `MTLCommandBuffer` shader `2.960 ms`, `VRAM = 27.0 / 18186 MB`.
+    - ANE: **`MLComputePlan = 100.0% ANE`**, wildlife **`186.0 ms/photo`** (`5.38 photos/sec`, CPU `23.4 ms`, down from `258.8 ms/photo`), non-wildlife fast gate `105.8 ms/photo`, coarse scene tags `7.98 ms`.
+
 ---
 
 ## Sprint 11 (`ee5077d`, 2026-12-31) — Zero-Popup Staged Apple Photos Trash, Cursor-Anchored Zoom & Zero-Copy APFS RAW Staging

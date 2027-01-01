@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreImage
 import Foundation
+import ImageIO
 import KestrelCompute
 import KestrelCore
 import KestrelML
@@ -41,8 +42,8 @@ enum LiveServicesFactory {
                 switch asset.origin {
                 case let .localFile(url):
                     if asset.metadata.isRAW || EXIFExtractor.isRAWURL(url) {
-                        return try await Self.decodeRAWURLTo16BitCGImage(
-                            url: url,
+                        return try await Self.decodeRAWTo16BitCGImage(
+                            source: .fileURL(url),
                             targetMax: targetMax,
                             metalContext: metalContext,
                             rawDecoder: rawDecoder
@@ -62,18 +63,16 @@ enum LiveServicesFactory {
                     }
                     switch payload {
                     case let .rawFile(tempURL, _, _, _):
-                        return try await Self.decodeRAWURLTo16BitCGImage(
-                            url: tempURL,
+                        return try await Self.decodeRAWTo16BitCGImage(
+                            source: .fileURL(tempURL),
                             targetMax: targetMax,
                             metalContext: metalContext,
                             rawDecoder: rawDecoder
                         )
                     case let .imageData(data, _, isRAW, uti, orientation, _):
                         if isRAW {
-                            return try await Self.decodeRAWDataTo16BitCGImage(
-                                data: data,
-                                identifierHint: uti,
-                                orientation: orientation,
+                            return try await Self.decodeRAWTo16BitCGImage(
+                                source: .data(data, identifierHint: uti, orientation: orientation),
                                 targetMax: targetMax,
                                 metalContext: metalContext,
                                 rawDecoder: rawDecoder
@@ -128,60 +127,16 @@ enum LiveServicesFactory {
         return (services, viewport)
     }
 
-    /// Demosaics a local camera RAW URL via `CIRAWFilter` into a 16-bit Display P3 `CGImage`,
-    /// falling back to `AppleRAWDecoder.decodePreview` only if `CIRAWFilter` cannot open the format.
-    ///
-    /// Args:
-    ///   url: Local RAW file URL (original file or temporary PhotoKit streamed file).
-    ///   targetMax: Longest-edge working pixel cap used to compute `CIRAWFilter.scaleFactor`.
-    ///   metalContext: Optional shared `MetalContext` providing GPU `CIContext` and Display P3 color space.
-    ///   rawDecoder: Fallback preview decoder if `CIRAWFilter` fails.
-    ///
-    /// Returns:
-    ///   Orientation-corrected 16-bit Display P3 `CGImage` (or fallback preview `CGImage`).
-    private static func decodeRAWURLTo16BitCGImage(
-        url: URL,
-        targetMax: Int,
-        metalContext: MetalContext?,
-        rawDecoder: AppleRAWDecoder
-    ) async throws -> CGImage {
-        try Task.checkCancellation()
-        let rendered: CGImage? = try await Task.detached(priority: .userInitiated) {
-            try autoreleasepool {
-                try Task.checkCancellation()
-                guard let rawFilter = CIRAWFilter(imageURL: url) else { return nil }
-                return Self.renderRAWFilterTo16BitCGImage(
-                    rawFilter,
-                    orientation: nil,
-                    targetMax: targetMax,
-                    metalContext: metalContext
-                )
-            }
-        }.value
-
-        if let rendered {
-            return rendered
-        }
-        return try await rawDecoder.decodePreview(from: url, maxPixelSize: targetMax > 0 ? targetMax : 16_384)
+    fileprivate enum RAWSource: Sendable {
+        case fileURL(URL)
+        case data(Data, identifierHint: String?, orientation: CGImagePropertyOrientation)
     }
 
-    /// Demosaics in-memory camera RAW bytes via `CIRAWFilter` into a 16-bit Display P3 `CGImage`,
-    /// falling back to `AppleRAWDecoder.decodePreview` only if `CIRAWFilter` cannot open the payload.
-    ///
-    /// Args:
-    ///   data: Original RAW payload bytes.
-    ///   identifierHint: Optional Uniform Type Identifier string assisting RAW format detection.
-    ///   orientation: Display orientation reported by PhotoKit.
-    ///   targetMax: Longest-edge working pixel cap used to compute `CIRAWFilter.scaleFactor`.
-    ///   metalContext: Optional shared `MetalContext` providing GPU `CIContext` and Display P3 color space.
-    ///   rawDecoder: Fallback preview decoder if `CIRAWFilter` fails.
-    ///
-    /// Returns:
-    ///   Orientation-corrected 16-bit Display P3 `CGImage` (or fallback preview `CGImage`).
-    private static func decodeRAWDataTo16BitCGImage(
-        data: Data,
-        identifierHint: String?,
-        orientation: CGImagePropertyOrientation,
+    /// Demosaics a local camera RAW URL or in-memory RAW payload via `CIRAWFilter` into a 16-bit
+    /// Display P3 `CGImage`, falling back to `AppleRAWDecoder.decodePreview` only if `CIRAWFilter`
+    /// cannot open the format.
+    fileprivate static func decodeRAWTo16BitCGImage(
+        source: RAWSource,
         targetMax: Int,
         metalContext: MetalContext?,
         rawDecoder: AppleRAWDecoder
@@ -190,7 +145,17 @@ enum LiveServicesFactory {
         let rendered: CGImage? = try await Task.detached(priority: .userInitiated) {
             try autoreleasepool {
                 try Task.checkCancellation()
-                guard let rawFilter = CIRAWFilter(imageData: data, identifierHint: identifierHint) else { return nil }
+                let rawFilter: CIRAWFilter?
+                let orientation: CGImagePropertyOrientation?
+                switch source {
+                case let .fileURL(url):
+                    rawFilter = CIRAWFilter(imageURL: url)
+                    orientation = nil
+                case let .data(data, identifierHint, dataOrientation):
+                    rawFilter = CIRAWFilter(imageData: data, identifierHint: identifierHint)
+                    orientation = dataOrientation
+                }
+                guard let rawFilter else { return nil }
                 return Self.renderRAWFilterTo16BitCGImage(
                     rawFilter,
                     orientation: orientation,
@@ -203,7 +168,13 @@ enum LiveServicesFactory {
         if let rendered {
             return rendered
         }
-        return try await rawDecoder.decodePreview(from: data, maxPixelSize: targetMax > 0 ? targetMax : 16_384)
+        let fallbackMax = targetMax > 0 ? targetMax : 16_384
+        switch source {
+        case let .fileURL(url):
+            return try await rawDecoder.decodePreview(from: url, maxPixelSize: fallbackMax)
+        case let .data(data, _, _):
+            return try await rawDecoder.decodePreview(from: data, maxPixelSize: fallbackMax)
+        }
     }
 
     private static func renderRAWFilterTo16BitCGImage(
@@ -500,22 +471,109 @@ struct LivePhotoSourceAdapter: PhotoSourceService {
     }
 }
 
+/// Thread-safe reference-counted in-flight `Task` coalescer cancelling the underlying task only
+/// when the final waiter cancels.
+private final class RefCountedTaskCoalescer<Value: Sendable, Metadata: Sendable>: @unchecked Sendable {
+    private struct Entry {
+        let task: Task<Value, Error>
+        var metadata: Metadata
+        var waiters: Int
+    }
+
+    private let lock = OSAllocatedUnfairLock<[String: Entry]>(initialState: [:])
+
+    func run(
+        key: String,
+        canJoin: @escaping @Sendable (Metadata) -> Bool = { _ in true },
+        initialMetadata: Metadata,
+        operation: @escaping @Sendable () async throws -> Value
+    ) async throws -> (value: Value, joinedMetadata: Metadata?) {
+        let (task, joinedMetadata): (Task<Value, Error>, Metadata?) = lock.withLock { entries in
+            if var existing = entries[key], !existing.task.isCancelled, canJoin(existing.metadata) {
+                existing.waiters += 1
+                entries[key] = existing
+                return (existing.task, existing.metadata)
+            }
+            let created = Task<Value, Error> {
+                try await operation()
+            }
+            entries[key] = Entry(task: created, metadata: initialMetadata, waiters: 1)
+            return (created, nil)
+        }
+
+        let didRelease = OSAllocatedUnfairLock(initialState: false)
+        let releaseWaiter: @Sendable (Bool) -> Void = { [weak self] cancelIfLast in
+            let claimed = didRelease.withLock { released -> Bool in
+                if released { return false }
+                released = true
+                return true
+            }
+            guard claimed, let self else { return }
+            let shouldCancel = self.lock.withLock { entries -> Bool in
+                guard var entry = entries[key], entry.task == task else { return false }
+                entry.waiters -= 1
+                if entry.waiters <= 0 {
+                    entries.removeValue(forKey: key)
+                    return cancelIfLast
+                }
+                entries[key] = entry
+                return false
+            }
+            if shouldCancel {
+                task.cancel()
+            }
+        }
+
+        do {
+            let value = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                releaseWaiter(true)
+            }
+            releaseWaiter(false)
+            return (value, joinedMetadata)
+        } catch {
+            releaseWaiter(false)
+            throw error
+        }
+    }
+
+    func cancelAll() {
+        let tasks = lock.withLock { entries -> [Task<Value, Error>] in
+            let all = entries.values.map(\.task)
+            entries.removeAll()
+            return all
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+}
+
 /// Bridges `AppleRAWDecoder` + `TextureCache` + `PhotosLibraryService` into `ImageRenderService`.
 final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
+    private struct ScrubRequestMetadata: Sendable {
+        let allowNetworkAccess: Bool
+        let targetMax: Int
+    }
+
+    private struct DecodeOutput: @unchecked Sendable {
+        let frame: RenderedFrame
+        let updatedMetadata: EXIFMetadata?
+        let resolvedFilename: String?
+    }
+
     let metalContext: MetalContext?
     let rawDecoder: AppleRAWDecoder
     let photosService: PhotosLibraryService
     let textureCache: TextureCache
     private let prefetchTasks = OSAllocatedUnfairLock<[String: Task<Void, Never>]>(initialState: [:])
-    private let inFlightScrubTasks = OSAllocatedUnfairLock<[String: Task<RenderedFrame, Error>]>(initialState: [:])
-    private let inFlightDecodeTasks = OSAllocatedUnfairLock<
-        [String: Task<(frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?), Error>]
-    >(initialState: [:])
-    private let inFlightScrubNetworkFlags = OSAllocatedUnfairLock<[Task<RenderedFrame, Error>: Bool]>(initialState: [:])
-    private let inFlightScrubWaiterCounts = OSAllocatedUnfairLock<[Task<RenderedFrame, Error>: Int]>(initialState: [:])
-    private let inFlightDecodeWaiterCounts = OSAllocatedUnfairLock<
-        [Task<(frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?), Error>: Int]
-    >(initialState: [:])
+    private let scrubCoalescer = RefCountedTaskCoalescer<RenderedFrame, ScrubRequestMetadata>()
+    private let decodeCoalescer = RefCountedTaskCoalescer<DecodeOutput, Bool>()
+
+    private static func scrubCacheKey(for assetID: String) -> String {
+        "\(assetID)#scrub"
+    }
 
     /// Creates a live Metal-backed image rendering and directional neighbor prefetch adapter.
     ///
@@ -574,7 +632,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         let candidates: [(key: String, tier: FrameQualityTier)] = [
             ("\(asset.id)#full", .fullSensor),
             ("\(asset.id)#4k", .working4K),
-            ("\(asset.id)#scrub", .fastScrub)
+            (Self.scrubCacheKey(for: asset.id), .fastScrub)
         ]
 
         for candidate in candidates where candidate.tier >= minimumTier {
@@ -679,83 +737,40 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
 
         try Task.checkCancellation()
-        let scrubKey: String
-        if targetMax >= 2560 {
-            scrubKey = "\(asset.id)#scrub-hi"
-        } else if targetMax >= 1920 {
-            scrubKey = "\(asset.id)#scrub-2k"
-        } else {
-            scrubKey = "\(asset.id)#scrub"
-        }
-
-        let (task, joinedLocalOnlyTask): (Task<RenderedFrame, Error>, Bool) = inFlightScrubTasks.withLock { tasks in
-            if let existing = tasks[scrubKey], !existing.isCancelled {
-                let existingAllowsNetwork = inFlightScrubNetworkFlags.withLock { $0[existing] ?? true }
-                inFlightScrubWaiterCounts.withLock { $0[existing, default: 0] += 1 }
-                return (existing, allowNetworkAccess && !existingAllowsNetwork)
-            }
-            let created = Task<RenderedFrame, Error> { [weak self] in
-                guard let self else { throw CancellationError() }
-                return try await self.performScrubPreviewDecode(
-                    for: asset,
-                    targetMax: targetMax,
-                    allowNetworkAccess: allowNetworkAccess
-                )
-            }
-            tasks[scrubKey] = created
-            inFlightScrubNetworkFlags.withLock { $0[created] = allowNetworkAccess }
-            inFlightScrubWaiterCounts.withLock { $0[created] = 1 }
-            return (created, false)
-        }
-
-        let didRelease = OSAllocatedUnfairLock(initialState: false)
-        let releaseWaiter: @Sendable (Bool) -> Void = { [weak self] cancelIfLast in
-            let claimed = didRelease.withLock { released -> Bool in
-                if released { return false }
-                released = true
-                return true
-            }
-            guard claimed, let self else { return }
-            let shouldCancel = self.inFlightScrubTasks.withLock { tasks -> Bool in
-                let remaining = self.inFlightScrubWaiterCounts.withLock { counts -> Int in
-                    let next = (counts[task] ?? 1) - 1
-                    if next <= 0 {
-                        counts.removeValue(forKey: task)
-                        return 0
-                    }
-                    counts[task] = next
-                    return next
-                }
-                if remaining == 0 {
-                    if tasks[scrubKey] == task {
-                        tasks.removeValue(forKey: scrubKey)
-                    }
-                    _ = self.inFlightScrubNetworkFlags.withLock { $0.removeValue(forKey: task) }
-                    return cancelIfLast
-                }
-                return false
-            }
-            if shouldCancel {
-                task.cancel()
-            }
-        }
+        // Unified `#scrub` key across cache lookup, insert, prefetch, and coalescer.
+        let scrubKey = Self.scrubCacheKey(for: asset.id)
+        let joinedLocalOnly = OSAllocatedUnfairLock(initialState: false)
 
         do {
-            let frame = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                releaseWaiter(true)
-            }
-            releaseWaiter(false)
-            return frame
+            let result = try await scrubCoalescer.run(
+                key: scrubKey,
+                canJoin: { existing in
+                    guard existing.targetMax >= targetMax else { return false }
+                    if allowNetworkAccess && !existing.allowNetworkAccess {
+                        joinedLocalOnly.withLock { $0 = true }
+                    }
+                    return true
+                },
+                initialMetadata: ScrubRequestMetadata(
+                    allowNetworkAccess: allowNetworkAccess,
+                    targetMax: targetMax
+                ),
+                operation: { [weak self] in
+                    guard let self else { throw CancellationError() }
+                    return try await self.performScrubPreviewDecode(
+                        for: asset,
+                        targetMax: targetMax,
+                        allowNetworkAccess: allowNetworkAccess
+                    )
+                }
+            )
+            return result.value
         } catch is CancellationError {
-            releaseWaiter(false)
             throw CancellationError()
         } catch {
-            releaseWaiter(false)
             // If an interactive caller (`allowNetworkAccess: true`) joined a local-only prefetch task
             // that failed due to an uncached iCloud thumbnail, retry immediately with network access permitted.
-            if joinedLocalOnlyTask, !Task.isCancelled {
+            if joinedLocalOnly.withLock({ $0 }), !Task.isCancelled {
                 return try await performScrubPreviewDecode(
                     for: asset,
                     targetMax: targetMax,
@@ -786,7 +801,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
     }
 
     private func insertScrubTextureIfUpgrading(_ tex: SendableTexture, for assetID: String) {
-        let key = "\(assetID)#scrub"
+        let key = Self.scrubCacheKey(for: assetID)
         if let existing = textureCache.texture(for: key),
            max(existing.width, existing.height) > max(tex.width, tex.height) {
             return
@@ -980,16 +995,12 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
 
         try Task.checkCancellation()
 
-        typealias DecodeOutput = (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?)
-
-        let task: Task<DecodeOutput, Error> = inFlightDecodeTasks.withLock { tasks in
-            if let existing = tasks[cacheKey], !existing.isCancelled {
-                inFlightDecodeWaiterCounts.withLock { $0[existing, default: 0] += 1 }
-                return existing
-            }
-            let created = Task<DecodeOutput, Error> { [weak self] in
+        let result = try await decodeCoalescer.run(
+            key: cacheKey,
+            initialMetadata: fullSensor,
+            operation: { [weak self] in
                 guard let self else { throw CancellationError() }
-                return try await self.performFullDecodeFrame(
+                let out = try await self.performFullDecodeFrame(
                     for: asset,
                     fullSensor: fullSensor,
                     resolvedTier: resolvedTier,
@@ -997,55 +1008,14 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
                     isInteractive: isInteractive,
                     onDownloadProgress: onDownloadProgress
                 )
+                return DecodeOutput(
+                    frame: out.frame,
+                    updatedMetadata: out.updatedMetadata,
+                    resolvedFilename: out.resolvedFilename
+                )
             }
-            tasks[cacheKey] = created
-            inFlightDecodeWaiterCounts.withLock { $0[created] = 1 }
-            return created
-        }
-
-        let didRelease = OSAllocatedUnfairLock(initialState: false)
-        let releaseWaiter: @Sendable (Bool) -> Void = { [weak self] cancelIfLast in
-            let claimed = didRelease.withLock { released -> Bool in
-                if released { return false }
-                released = true
-                return true
-            }
-            guard claimed, let self else { return }
-            let shouldCancel = self.inFlightDecodeTasks.withLock { tasks -> Bool in
-                let remaining = self.inFlightDecodeWaiterCounts.withLock { counts -> Int in
-                    let next = (counts[task] ?? 1) - 1
-                    if next <= 0 {
-                        counts.removeValue(forKey: task)
-                        return 0
-                    }
-                    counts[task] = next
-                    return next
-                }
-                if remaining == 0 {
-                    if tasks[cacheKey] == task {
-                        tasks.removeValue(forKey: cacheKey)
-                    }
-                    return cancelIfLast
-                }
-                return false
-            }
-            if shouldCancel {
-                task.cancel()
-            }
-        }
-
-        do {
-            let output = try await withTaskCancellationHandler {
-                try await task.value
-            } onCancel: {
-                releaseWaiter(true)
-            }
-            releaseWaiter(false)
-            return output
-        } catch {
-            releaseWaiter(false)
-            throw error
-        }
+        )
+        return (result.value.frame, result.value.updatedMetadata, result.value.resolvedFilename)
     }
 
     private func performFullDecodeFrame(
@@ -1198,7 +1168,7 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
 
             for (index, neighbor) in windowNeighbors.enumerated() {
                 if cachedFrame(for: neighbor, minimumTier: .fastScrub) == nil {
-                    let scrubKey = "\(neighbor.id)#scrub"
+                    let scrubKey = Self.scrubCacheKey(for: neighbor.id)
                     if tasks[scrubKey] == nil {
                         let priority: TaskPriority = index < 2 ? .userInitiated : .utility
                         tasks[scrubKey] = Task.detached(priority: priority) { [weak self] in
@@ -1239,75 +1209,207 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
     /// Builds a disk-backed deep-zoom `1024 px` Display P3 tile pyramid directly from a full-resolution
     /// ultra-wide asset (such as pre-existing `> 8,192 px` panoramas stored in `"Kestrel Masters"` or local folders).
     ///
-    /// Runs off `@MainActor` inside an `autoreleasepool` with uncached `ImageIO` reads so `16,384 px`
-    /// single-texture Metal limits never block true `1:1` zoom.
+    /// Runs off `@MainActor` inside an `autoreleasepool` with uncached `ImageIO` reads (and routes RAW
+    /// assets through `CIRAWFilter` at native resolution while applying EXIF orientation) so `16,384 px`
+    /// single-texture Metal limits never block true `1:1` zoom. Removes partial `tiles/` and `manifest.json`
+    /// if generation fails or is cancelled.
     ///
     /// Args:
-    ///   asset: Target ultra-wide non-RAW `PhotoAsset`.
+    ///   asset: Target ultra-wide `PhotoAsset`.
     ///   directory: Destination directory where `manifest.json` and `tiles/L<k>/` are written.
     ///
     /// Returns:
     ///   The generated `PanoramaTilePyramidManifest`, or `nil` if the image fits within `8,192 px`.
     func buildTilePyramid(for asset: PhotoAsset, into directory: URL) async throws -> PanoramaTilePyramidManifest? {
         try Task.checkCancellation()
-        switch asset.origin {
-        case let .localFile(url):
-            return try await Task.detached(priority: .userInitiated) {
-                try Self.buildTilePyramidFromFileURL(url, into: directory)
-            }.value
-        case let .photoLibrary(localID):
-            let payload = try await photosService.loadOriginalPayload(
-                localIdentifier: localID,
-                preferRenderedEdits: true
-            )
-            defer {
-                if case let .rawFile(tempURL, _, _, _) = payload {
-                    try? FileManager.default.removeItem(at: tempURL)
+        do {
+            switch asset.origin {
+            case let .localFile(url):
+                if asset.metadata.isRAW || EXIFExtractor.isRAWURL(url) {
+                    let rawImage = try await LiveServicesFactory.decodeRAWTo16BitCGImage(
+                        source: .fileURL(url),
+                        targetMax: 0,
+                        metalContext: metalContext,
+                        rawDecoder: rawDecoder
+                    )
+                    return try await Self.buildTilePyramidFromCGImage(rawImage, into: directory)
+                }
+                return try await Task.detached(priority: .userInitiated) { [metalContext] in
+                    try Self.buildTilePyramidFromImageSource(
+                        url: url,
+                        data: nil,
+                        overrideOrientation: nil,
+                        metalContext: metalContext,
+                        into: directory
+                    )
+                }.value
+            case let .photoLibrary(localID):
+                let payload = try await photosService.loadOriginalPayload(
+                    localIdentifier: localID,
+                    preferRenderedEdits: true
+                )
+                defer {
+                    if case let .rawFile(tempURL, _, _, _) = payload {
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
+                }
+                switch payload {
+                case let .rawFile(tempURL, _, _, _):
+                    let rawImage = try await LiveServicesFactory.decodeRAWTo16BitCGImage(
+                        source: .fileURL(tempURL),
+                        targetMax: 0,
+                        metalContext: metalContext,
+                        rawDecoder: rawDecoder
+                    )
+                    return try await Self.buildTilePyramidFromCGImage(rawImage, into: directory)
+                case let .imageData(data, _, isRAW, uti, orientation, _):
+                    if isRAW {
+                        let rawImage = try await LiveServicesFactory.decodeRAWTo16BitCGImage(
+                            source: .data(data, identifierHint: uti, orientation: orientation),
+                            targetMax: 0,
+                            metalContext: metalContext,
+                            rawDecoder: rawDecoder
+                        )
+                        return try await Self.buildTilePyramidFromCGImage(rawImage, into: directory)
+                    }
+                    return try await Task.detached(priority: .userInitiated) { [metalContext] in
+                        try Self.buildTilePyramidFromImageSource(
+                            url: nil,
+                            data: data,
+                            overrideOrientation: orientation,
+                            metalContext: metalContext,
+                            into: directory
+                        )
+                    }.value
                 }
             }
-            switch payload {
-            case let .rawFile(tempURL, _, _, _):
-                return try await Task.detached(priority: .userInitiated) {
-                    try Self.buildTilePyramidFromFileURL(tempURL, into: directory)
-                }.value
-            case let .imageData(data, _, _, _, _, _):
-                return try await Task.detached(priority: .userInitiated) {
-                    try Self.buildTilePyramidFromData(data, into: directory)
-                }.value
-            }
+        } catch {
+            Self.cleanupPartialPyramid(in: directory)
+            throw error
         }
     }
 
-    private static func buildTilePyramidFromFileURL(_ url: URL, into directory: URL) throws -> PanoramaTilePyramidManifest? {
+    private static func buildTilePyramidFromCGImage(
+        _ fullImage: CGImage,
+        into directory: URL
+    ) async throws -> PanoramaTilePyramidManifest? {
+        try Task.checkCancellation()
+        guard max(fullImage.width, fullImage.height) > 8_192 else {
+            return nil
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            try autoreleasepool {
+                try Task.checkCancellation()
+                return try PanoramaTilePyramid.buildPyramid(
+                    from: fullImage,
+                    into: directory,
+                    tileSize: 1_024,
+                    jpegQuality: 0.92
+                )
+            }
+        }.value
+    }
+
+    private static func buildTilePyramidFromImageSource(
+        url: URL?,
+        data: Data?,
+        overrideOrientation: CGImagePropertyOrientation?,
+        metalContext: MetalContext?,
+        into directory: URL
+    ) throws -> PanoramaTilePyramidManifest? {
         try autoreleasepool {
             try Task.checkCancellation()
             let options = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
-                  let fullImage = CGImageSourceCreateImageAtIndex(source, 0, options) else {
+            let source: CGImageSource?
+            if let url {
+                source = CGImageSourceCreateWithURL(url as CFURL, options)
+            } else if let data {
+                source = CGImageSourceCreateWithData(data as CFData, options)
+            } else {
+                source = nil
+            }
+            guard let source else { return nil }
+
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any]
+            if let w = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+               let h = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+               max(w, h) <= 8_192 {
                 return nil
             }
-            guard max(fullImage.width, fullImage.height) > 8_192 else {
-                return nil
+
+            let rawOrientationValue = (props?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
+            let exifOrientation = rawOrientationValue.flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up
+            let resolvedOrientation: CGImagePropertyOrientation
+            if let overrideOrientation, overrideOrientation != .up {
+                resolvedOrientation = overrideOrientation
+            } else {
+                resolvedOrientation = exifOrientation
             }
+
             try Task.checkCancellation()
-            return try PanoramaTilePyramid.buildPyramid(from: fullImage, into: directory, tileSize: 1_024, jpegQuality: 0.92)
+            guard let decodedImage = CGImageSourceCreateImageAtIndex(source, 0, options) else {
+                return nil
+            }
+            guard max(decodedImage.width, decodedImage.height) > 8_192 else {
+                return nil
+            }
+
+            let orientedImage = applyOrientation(
+                resolvedOrientation,
+                to: decodedImage,
+                metalContext: metalContext
+            )
+            try Task.checkCancellation()
+            return try PanoramaTilePyramid.buildPyramid(
+                from: orientedImage,
+                into: directory,
+                tileSize: 1_024,
+                jpegQuality: 0.92
+            )
         }
     }
 
-    private static func buildTilePyramidFromData(_ data: Data, into directory: URL) throws -> PanoramaTilePyramidManifest? {
-        try autoreleasepool {
-            try Task.checkCancellation()
-            let options = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithData(data as CFData, options),
-                  let fullImage = CGImageSourceCreateImageAtIndex(source, 0, options) else {
-                return nil
-            }
-            guard max(fullImage.width, fullImage.height) > 8_192 else {
-                return nil
-            }
-            try Task.checkCancellation()
-            return try PanoramaTilePyramid.buildPyramid(from: fullImage, into: directory, tileSize: 1_024, jpegQuality: 0.92)
+    private static func applyOrientation(
+        _ orientation: CGImagePropertyOrientation,
+        to image: CGImage,
+        metalContext: MetalContext?
+    ) -> CGImage {
+        guard orientation != .up else { return image }
+        var ciImage = CIImage(cgImage: image).oriented(orientation)
+        let origin = ciImage.extent.origin
+        if origin != .zero {
+            ciImage = ciImage.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
         }
+        let displayP3 = metalContext?.displayP3ColorSpace
+            ?? CGColorSpace(name: CGColorSpace.displayP3)
+            ?? CGColorSpaceCreateDeviceRGB()
+        let ciContext = metalContext?.ciContext ?? CIContext(options: [
+            .workingColorSpace: displayP3,
+            .outputColorSpace: displayP3,
+            .cacheIntermediates: false
+        ])
+        let format: CIFormat = image.bitsPerComponent > 8 ? .RGBA16 : .RGBA8
+        let oriented = ciContext.createCGImage(
+            ciImage,
+            from: ciImage.extent.integral,
+            format: format,
+            colorSpace: displayP3,
+            deferred: false
+        )
+        if let metalContext {
+            metalContext.clearCoreImageCaches()
+        } else {
+            ciContext.clearCaches()
+        }
+        return oriented ?? image
+    }
+
+    private static func cleanupPartialPyramid(in directory: URL) {
+        let fm = FileManager.default
+        let tilesDir = directory.appendingPathComponent("tiles", isDirectory: true)
+        let manifestURL = directory.appendingPathComponent("manifest.json")
+        try? fm.removeItem(at: tilesDir)
+        try? fm.removeItem(at: manifestURL)
     }
 
     /// Preempts speculative background neighbor prefetches for assets other than `assetID` so interactive
@@ -1374,28 +1476,8 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
 
     private func cancelAllInFlightWork() {
         cancelPrefetchWork()
-
-        let activeScrub = inFlightScrubTasks.withLock { tasks -> [Task<RenderedFrame, Error>] in
-            let all = Array(tasks.values)
-            tasks.removeAll()
-            inFlightScrubNetworkFlags.withLock { $0.removeAll() }
-            inFlightScrubWaiterCounts.withLock { $0.removeAll() }
-            return all
-        }
-        for task in activeScrub {
-            task.cancel()
-        }
-
-        let activeDecodes = inFlightDecodeTasks.withLock { tasks
-            -> [Task<(frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?), Error>] in
-            let all = Array(tasks.values)
-            tasks.removeAll()
-            inFlightDecodeWaiterCounts.withLock { $0.removeAll() }
-            return all
-        }
-        for task in activeDecodes {
-            task.cancel()
-        }
+        scrubCoalescer.cancelAll()
+        decodeCoalescer.cancelAll()
     }
 
     private func finishPrefetchTask(forKey key: String) {

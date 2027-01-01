@@ -110,6 +110,8 @@ public enum XMPSidecarWriter {
         creatorTool: String = "Kestrel"
     ) -> String {
         let uniqueKeywords = normalizedKeywords(speciesLabel: nil, additionalKeywords: keywords)
+            .map(stripIllegalXMLCharacters)
+            .filter { !$0.isEmpty }
         var lines: [String] = [
             "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>",
             "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
@@ -120,20 +122,26 @@ public enum XMPSidecarWriter {
             "      xmp:CreatorTool=\"\(escapeXML(creatorTool))\">"
         ]
 
-        if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            lines.append("      <dc:title>")
-            lines.append("        <rdf:Alt>")
-            lines.append("          <rdf:li xml:lang=\"x-default\">\(escapeXML(title))</rdf:li>")
-            lines.append("        </rdf:Alt>")
-            lines.append("      </dc:title>")
+        if let rawTitle = title {
+            let cleanTitle = stripIllegalXMLCharacters(rawTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanTitle.isEmpty {
+                lines.append("      <dc:title>")
+                lines.append("        <rdf:Alt>")
+                lines.append("          <rdf:li xml:lang=\"x-default\">\(escapeXML(cleanTitle))</rdf:li>")
+                lines.append("        </rdf:Alt>")
+                lines.append("      </dc:title>")
+            }
         }
 
-        if let caption = caption?.trimmingCharacters(in: .whitespacesAndNewlines), !caption.isEmpty {
-            lines.append("      <dc:description>")
-            lines.append("        <rdf:Alt>")
-            lines.append("          <rdf:li xml:lang=\"x-default\">\(escapeXML(caption))</rdf:li>")
-            lines.append("        </rdf:Alt>")
-            lines.append("      </dc:description>")
+        if let rawCaption = caption {
+            let cleanCaption = stripIllegalXMLCharacters(rawCaption).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanCaption.isEmpty {
+                lines.append("      <dc:description>")
+                lines.append("        <rdf:Alt>")
+                lines.append("          <rdf:li xml:lang=\"x-default\">\(escapeXML(cleanCaption))</rdf:li>")
+                lines.append("        </rdf:Alt>")
+                lines.append("      </dc:description>")
+            }
         }
 
         if !uniqueKeywords.isEmpty {
@@ -153,8 +161,25 @@ public enum XMPSidecarWriter {
         return lines.joined(separator: "\n") + "\n"
     }
 
+    /// Strips control characters illegal in XML 1.0 (preserving `\t`, `\n`, `\r`).
+    private static func stripIllegalXMLCharacters(_ value: String) -> String {
+        var filtered = String.UnicodeScalarView()
+        filtered.reserveCapacity(value.unicodeScalars.count)
+        for scalar in value.unicodeScalars {
+            let v = scalar.value
+            if v == 0x09 || v == 0x0A || v == 0x0D {
+                filtered.append(scalar)
+            } else if v <= 0x1F || v == 0xFFFE || v == 0xFFFF {
+                continue
+            } else {
+                filtered.append(scalar)
+            }
+        }
+        return String(filtered)
+    }
+
     private static func escapeXML(_ value: String) -> String {
-        var escaped = value
+        var escaped = stripIllegalXMLCharacters(value)
         escaped = escaped.replacingOccurrences(of: "&", with: "&amp;")
         escaped = escaped.replacingOccurrences(of: "<", with: "&lt;")
         escaped = escaped.replacingOccurrences(of: ">", with: "&gt;")

@@ -286,24 +286,24 @@ private enum KestrelHelpCatalog {
                     summary: "Zoom right into a bird's eye or macro facet with zero viewport drift.",
                     bullets: [
                         "Trackpad pinch or ⌥ / ⌘ + scroll wheel zooms anchored to your cursor.",
-                        "Double-click or press ⌥⌘1 to toggle crisp 1:1 pixel inspection.",
+                        "Double-click or press Space, Z, or ⌥⌘1 to toggle crisp 1:1 pixel inspection.",
                         "Press ⌘0 to return to Fit; pan with two-finger trackpad scroll or click-drag."
                     ],
-                    shortcuts: ["⌥⌘1", "⌘0", "⌘+", "⌘-"]
+                    shortcuts: ["Space", "Z", "⌥⌘1", "⌘0", "⌘+", "⌘-"]
                 ),
                 HelpFeatureCardModel(
                     id: "loupe.peaking",
                     icon: "scope",
                     accent: .purple,
                     title: "Sobel Focus Peaking",
-                    badge: "⌃⌘F",
+                    badge: "⌥⌘F",
                     summary: "Overlay real-time edge-gradient highlights directly on the GPU canvas to verify critical focus.",
                     bullets: [
-                        "Toggle Focus Peaking instantly with ⌃⌘F.",
+                        "Toggle Focus Peaking instantly with ⌥⌘F.",
                         "Highlights peak micro-contrast planes across eyes, feathers, and macro edges.",
                         "Runs live on the GPU without modifying your image."
                     ],
-                    shortcuts: ["⌃⌘F"]
+                    shortcuts: ["⌥⌘F"]
                 ),
                 HelpFeatureCardModel(
                     id: "loupe.compare",
@@ -329,7 +329,7 @@ private enum KestrelHelpCatalog {
                     accent: .purple,
                     title: "Natural vs. Detailed Fusion",
                     badge: "2 Metal Engines",
-                    summary: "Pick the fusion algorithm tailored to your macro subject and background texture.",
+                    summary: "Choose the fusion algorithm tailored to your macro subject and background texture.",
                     bullets: [
                         "Natural (Guided-Filter Depth Surface): best for clean macro subjects against smooth bokeh with zero background noise buildup.",
                         "Detailed (Multi-Scale Linear Pyramid): sharpest choice for intersecting bristles, legs, feathers, or twigs."
@@ -619,8 +619,8 @@ private enum KestrelHelpCatalog {
             icon: "square.grid.3x3",
             relevantModes: [.gallery, .loupe, .insights],
             rows: [
-                HelpShortcutRowModel(id: "nav.gallery", keys: ["⌘", "1"], title: "Gallery Mode (or G)", detail: "Browse groups and burst stacks"),
-                HelpShortcutRowModel(id: "nav.loupe", keys: ["⌘", "2"], title: "Loupe Mode (or Space / Return)", detail: "Inspect active photo at full resolution"),
+                HelpShortcutRowModel(id: "nav.gallery", keys: ["⌘", "1"], title: "Gallery Mode (G toggles Gallery ↔ Loupe)", detail: "Browse groups and burst stacks"),
+                HelpShortcutRowModel(id: "nav.loupe", keys: ["⌘", "2"], title: "Loupe Mode (or Return)", detail: "Inspect active photo at full resolution"),
                 HelpShortcutRowModel(id: "nav.insights", keys: ["⌘", "3"], title: "Insights Mode", detail: "View optical EXIF, lens, and species charts"),
                 HelpShortcutRowModel(id: "nav.arrows", keys: ["←", "→"], title: "Previous / Next Photo", detail: "Sub-20 ms scrub across frames and groups"),
                 HelpShortcutRowModel(id: "nav.inspector", keys: ["I"], title: "Toggle Info Inspector (or ⌥⌘I)", detail: "EXIF optics, species ID, and bounding box")
@@ -646,11 +646,11 @@ private enum KestrelHelpCatalog {
             icon: "plus.magnifyingglass",
             relevantModes: [.loupe],
             rows: [
-                HelpShortcutRowModel(id: "zoom.100", keys: ["⌥", "⌘", "1"], title: "Toggle 1:1 Full-Sensor RAW", detail: "Or double-click canvas at cursor"),
+                HelpShortcutRowModel(id: "zoom.100", keys: ["Space", "Z"], title: "Toggle Fit ↔ 1:1 RAW (or ⌥⌘1)", detail: "Or double-click canvas at cursor"),
                 HelpShortcutRowModel(id: "zoom.fit", keys: ["⌘", "0"], title: "Zoom to Fit", detail: "Reset zoom and pan offset"),
                 HelpShortcutRowModel(id: "zoom.step", keys: ["⌘+", "⌘-"], title: "Zoom In / Out", detail: "Also trackpad pinch or ⌥/⌘ + scroll"),
                 HelpShortcutRowModel(id: "zoom.compare", keys: ["C"], title: "Toggle Locked 2-Up Compare (or ⌥⌘C)", detail: "Synced zoom & pan across Anchor & Candidate"),
-                HelpShortcutRowModel(id: "zoom.peaking", keys: ["⌃", "⌘", "F"], title: "Toggle Sobel Focus Peaking", detail: "Real-time GPU sharpness overlay"),
+                HelpShortcutRowModel(id: "zoom.peaking", keys: ["⌥", "⌘", "F"], title: "Toggle Sobel Focus Peaking", detail: "Real-time GPU sharpness overlay"),
                 HelpShortcutRowModel(id: "zoom.esc", keys: ["Esc"], title: "Exit Compare / Return to Gallery", detail: "Clears compare mode or modal overlays")
             ]
         ),
@@ -676,8 +676,8 @@ private enum KestrelHelpCatalog {
             icon: "square.grid.3x3",
             relevantModes: [.gallery, .loupe, .insights],
             rows: [
-                HelpShortcutRowModel(id: "cn.1", keys: ["⌘", "1"], title: "Gallery View (or G)", detail: nil),
-                HelpShortcutRowModel(id: "cn.2", keys: ["⌘", "2"], title: "Loupe View (or Space)", detail: nil),
+                HelpShortcutRowModel(id: "cn.1", keys: ["⌘", "1"], title: "Gallery View (G: Gallery ↔ Loupe)", detail: nil),
+                HelpShortcutRowModel(id: "cn.2", keys: ["⌘", "2"], title: "Loupe View (or Return)", detail: nil),
                 HelpShortcutRowModel(id: "cn.3", keys: ["⌘", "3"], title: "Insights View", detail: nil),
                 HelpShortcutRowModel(id: "cn.lr", keys: ["←", "→"], title: "Previous / Next Frame", detail: nil),
                 HelpShortcutRowModel(id: "cn.i", keys: ["I"], title: "Info Inspector (⌥⌘I)", detail: nil)
@@ -706,11 +706,11 @@ private enum KestrelHelpCatalog {
             icon: "plus.magnifyingglass",
             relevantModes: [.loupe],
             rows: [
-                HelpShortcutRowModel(id: "cl.11", keys: ["⌥", "⌘", "1"], title: "Toggle 1:1 RAW (Double-Click)", detail: nil),
+                HelpShortcutRowModel(id: "cl.11", keys: ["Space", "Z"], title: "Fit ↔ 1:1 RAW (⌥⌘1 / Double-Click)", detail: nil),
                 HelpShortcutRowModel(id: "cl.fit", keys: ["⌘", "0"], title: "Zoom to Fit", detail: nil),
                 HelpShortcutRowModel(id: "cl.pm", keys: ["⌘+", "⌘-"], title: "Zoom In / Out · Pinch", detail: nil),
                 HelpShortcutRowModel(id: "cl.cmp", keys: ["C"], title: "Locked 2-Up Compare (⌥⌘C)", detail: nil),
-                HelpShortcutRowModel(id: "cl.fp", keys: ["⌃", "⌘", "F"], title: "Sobel Focus Peaking", detail: nil),
+                HelpShortcutRowModel(id: "cl.fp", keys: ["⌥", "⌘", "F"], title: "Sobel Focus Peaking", detail: nil),
                 HelpShortcutRowModel(id: "cl.esc", keys: ["Esc"], title: "Exit Compare / Close Overlay", detail: nil)
             ]
         ),

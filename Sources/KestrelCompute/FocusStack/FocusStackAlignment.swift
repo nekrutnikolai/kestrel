@@ -76,6 +76,13 @@ public struct FocusStackAlignmentTransform: Sendable, Equatable {
 /// Compact downscaled representation of a single slice used for memory-bounded
 /// pairwise alignment (~1.6–4 MB per active buffer, so peak alignment RAM stays `O(1)`).
 internal struct AlignmentProxy: Sendable {
+    /// Single downsampled grayscale pyramid level cached across alignment stages.
+    struct GrayLevel: Sendable {
+        let width: Int
+        let height: Int
+        let pixels: [Float]
+    }
+
     let width: Int
     let height: Int
     let fullWidth: Int
@@ -83,6 +90,71 @@ internal struct AlignmentProxy: Sendable {
     let luma: [Float]
     let rgb8: [UInt8]
     let cgImage: CGImage
+    /// Cached multi-scale grayscale pyramid reused across similarity and affine refinement stages.
+    let grayPyramid: [GrayLevel]
+
+    init(
+        width: Int,
+        height: Int,
+        fullWidth: Int,
+        fullHeight: Int,
+        luma: [Float],
+        rgb8: [UInt8],
+        cgImage: CGImage,
+        grayPyramid: [GrayLevel]? = nil
+    ) {
+        self.width = width
+        self.height = height
+        self.fullWidth = fullWidth
+        self.fullHeight = fullHeight
+        self.luma = luma
+        self.rgb8 = rgb8
+        self.cgImage = cgImage
+        self.grayPyramid = grayPyramid ?? Self.buildGrayPyramid(luma, width: width, height: height)
+    }
+
+    /// Returns a copy overriding `(fullWidth, fullHeight)` while reusing the cached grayscale pyramid.
+    func withFullDimensions(fullWidth: Int, fullHeight: Int) -> AlignmentProxy {
+        AlignmentProxy(
+            width: width,
+            height: height,
+            fullWidth: fullWidth,
+            fullHeight: fullHeight,
+            luma: luma,
+            rgb8: rgb8,
+            cgImage: cgImage,
+            grayPyramid: grayPyramid
+        )
+    }
+
+    /// Builds a 5-level 2×2 box-downsampled grayscale pyramid from proxy luminance.
+    static func buildGrayPyramid(_ pixels: [Float], width: Int, height: Int) -> [GrayLevel] {
+        var levels: [GrayLevel] = [GrayLevel(width: width, height: height, pixels: pixels)]
+        var curr = pixels
+        var w = width
+        var h = height
+        while levels.count < 5 && min(w, h) >= 64 {
+            let nw = max(1, w / 2)
+            let nh = max(1, h / 2)
+            var next = [Float](repeating: 0, count: nw * nh)
+            for y in 0..<nh {
+                let sy0 = min(h - 1, y * 2)
+                let sy1 = min(h - 1, sy0 + 1)
+                let row0 = sy0 * w
+                let row1 = sy1 * w
+                for x in 0..<nw {
+                    let sx0 = min(w - 1, x * 2)
+                    let sx1 = min(w - 1, sx0 + 1)
+                    next[y * nw + x] = 0.25 * (curr[row0 + sx0] + curr[row0 + sx1] + curr[row1 + sx0] + curr[row1 + sx1])
+                }
+            }
+            levels.append(GrayLevel(width: nw, height: nh, pixels: next))
+            curr = next
+            w = nw
+            h = nh
+        }
+        return levels
+    }
 
     /// Builds a downscaled `AlignmentProxy` from any `CGImage`.
     ///
@@ -167,74 +239,6 @@ internal struct AlignmentProxy: Sendable {
             height: h,
             fullWidth: fullW,
             fullHeight: fullH,
-            luma: luma,
-            rgb8: rgb8,
-            cgImage: proxyCG
-        )
-    }
-
-    /// Builds a downscaled `AlignmentProxy` directly from a Float32 RGBA interleaved buffer.
-    static func makeFromRGBAFloat(
-        rgba: [Float],
-        fullWidth: Int,
-        fullHeight: Int,
-        maxDimension: Int = 1280
-    ) -> AlignmentProxy? {
-        guard fullWidth > 0, fullHeight > 0, rgba.count >= fullWidth * fullHeight * 4 else { return nil }
-        let maxSide = max(fullWidth, fullHeight)
-        let scale = maxSide > maxDimension ? Double(maxDimension) / Double(maxSide) : 1.0
-        let w = max(8, Int((Double(fullWidth) * scale).rounded()))
-        let h = max(8, Int((Double(fullHeight) * scale).rounded()))
-
-        var luma = [Float](repeating: 0, count: w * h)
-        var rgb8 = [UInt8](repeating: 0, count: w * h * 3)
-        var bytes = [UInt8](repeating: 0, count: w * h)
-        let sx = Double(fullWidth) / Double(w)
-        let sy = Double(fullHeight) / Double(h)
-
-        for y in 0..<h {
-            let srcY = min(fullHeight - 1, Int((Double(y) + 0.5) * sy))
-            let rowOff = srcY * fullWidth
-            for x in 0..<w {
-                let srcX = min(fullWidth - 1, Int((Double(x) + 0.5) * sx))
-                let idx = (rowOff + srcX) * 4
-                let r = max(0, min(1, rgba[idx]))
-                let g = max(0, min(1, rgba[idx + 1]))
-                let b = max(0, min(1, rgba[idx + 2]))
-                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-                let dstIdx = y * w + x
-                luma[dstIdx] = lum
-                bytes[dstIdx] = UInt8(max(0, min(255, Int((lum * 255.0).rounded()))))
-                let rgbOff = dstIdx * 3
-                rgb8[rgbOff] = UInt8(max(0, min(255, Int((r * 255.0).rounded()))))
-                rgb8[rgbOff + 1] = UInt8(max(0, min(255, Int((g * 255.0).rounded()))))
-                rgb8[rgbOff + 2] = UInt8(max(0, min(255, Int((b * 255.0).rounded()))))
-            }
-        }
-
-        let graySpace = CGColorSpaceCreateDeviceGray()
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
-              let proxyCG = CGImage(
-                width: w,
-                height: h,
-                bitsPerComponent: 8,
-                bitsPerPixel: 8,
-                bytesPerRow: w,
-                space: graySpace,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
-                provider: provider,
-                decode: nil,
-                shouldInterpolate: true,
-                intent: .defaultIntent
-              ) else {
-            return nil
-        }
-
-        return AlignmentProxy(
-            width: w,
-            height: h,
-            fullWidth: fullWidth,
-            fullHeight: fullHeight,
             luma: luma,
             rgb8: rgb8,
             cgImage: proxyCG
@@ -442,18 +446,23 @@ public enum FocusStackAligner {
             return nil
         }
         // Vision reports bottom-left translation aligning floating -> reference.
-        // Convert to top-left inverse mapping (anchor -> moving): negate tx, keep ty sign flipped.
+        // Account for mixed proxy heights (`moving.height - reference.height`) when flipping Y to top-left.
         let tx = Float(obs.alignmentTransform.tx)
         let ty = Float(obs.alignmentTransform.ty)
+        let heightDelta = Float(moving.height - reference.height)
 
-        // Check both sign conventions against actual pixel residual to be 100% invariant to Vision orientation.
-        let candA = translationMatrix(tx: -tx, ty: ty)
-        let candB = translationMatrix(tx: tx, ty: -ty)
-        let candC = translationMatrix(tx: -tx, ty: -ty)
-        let candD = translationMatrix(tx: tx, ty: ty)
-        let candidates = [candA, candB, candC, candD]
+        var candidates = [
+            translationMatrix(tx: -tx, ty: ty + heightDelta),
+            translationMatrix(tx: tx, ty: -ty + heightDelta),
+            translationMatrix(tx: -tx, ty: -ty + heightDelta),
+            translationMatrix(tx: tx, ty: ty + heightDelta)
+        ]
+        if moving.height != reference.height {
+            candidates.append(translationMatrix(tx: -tx, ty: ty))
+            candidates.append(translationMatrix(tx: tx, ty: -ty))
+        }
 
-        var best = candA
+        var best = candidates[0]
         var bestErr = Float.greatestFiniteMagnitude
         for c in candidates {
             let err = evaluateRobustResidual(moving: moving, reference: reference, invTransform: c)
@@ -481,20 +490,27 @@ public enum FocusStackAligner {
         }
 
         let warp = obs.warpTransform
-        // Convert bottom-left pixel coordinates <-> top-left pixel coordinates via Y-flip conjugation:
-        // y_bl = (H - 1) - y_tl.
-        let hMinus1 = Float(reference.height - 1)
-        let flipY = simd_float3x3(columns: (
+        // Convert bottom-left pixel coordinates <-> top-left pixel coordinates via per-image Y-flip
+        // matrices so mixed-height slices (`moving.height != reference.height`) map accurately:
+        //   flipRef: y_bl_ref = (H_ref - 1) - y_tl_ref
+        //   flipMov: y_bl_mov = (H_mov - 1) - y_tl_mov
+        let flipRef = simd_float3x3(columns: (
             SIMD3<Float>(1, 0, 0),
             SIMD3<Float>(0, -1, 0),
-            SIMD3<Float>(0, hMinus1, 1)
+            SIMD3<Float>(0, Float(reference.height - 1), 1)
         ))
-        let topLeftWarp = flipY * warp * flipY
+        let flipMov = simd_float3x3(columns: (
+            SIMD3<Float>(1, 0, 0),
+            SIMD3<Float>(0, -1, 0),
+            SIMD3<Float>(0, Float(moving.height - 1), 1)
+        ))
 
-        // Evaluate both direct and inverted directions so we always select the true anchor -> moving inverse.
-        var candidates: [simd_float3x3] = [topLeftWarp]
-        if abs(simd_determinant(topLeftWarp)) > 1e-6 {
-            candidates.append(topLeftWarp.inverse)
+        // Evaluate both direct (`ref_bl -> mov_bl`) and inverted (`mov_bl -> ref_bl`) Vision warp
+        // conventions so we always select the true top-left `reference -> moving` inverse matrix.
+        var candidates: [simd_float3x3] = [flipMov * warp * flipRef]
+        let movToRefTopLeft = flipRef * warp * flipMov
+        if abs(simd_determinant(movToRefTopLeft)) > 1e-6 {
+            candidates.append(movToRefTopLeft.inverse)
         }
 
         var best: simd_float3x3?
@@ -518,47 +534,13 @@ public enum FocusStackAligner {
 
     // MARK: - Multi-Scale 4-DOF Similarity Gauss-Newton Optimizer (Translation + Focus-Breathing Scale + Rotation)
 
-    private struct GrayLevel {
-        let width: Int
-        let height: Int
-        let pixels: [Float]
-    }
-
-    private static func buildGrayPyramid(_ pixels: [Float], width: Int, height: Int) -> [GrayLevel] {
-        var levels: [GrayLevel] = [GrayLevel(width: width, height: height, pixels: pixels)]
-        var curr = pixels
-        var w = width
-        var h = height
-        while levels.count < 5 && min(w, h) >= 64 {
-            let nw = max(1, w / 2)
-            let nh = max(1, h / 2)
-            var next = [Float](repeating: 0, count: nw * nh)
-            for y in 0..<nh {
-                let sy0 = min(h - 1, y * 2)
-                let sy1 = min(h - 1, sy0 + 1)
-                let row0 = sy0 * w
-                let row1 = sy1 * w
-                for x in 0..<nw {
-                    let sx0 = min(w - 1, x * 2)
-                    let sx1 = min(w - 1, sx0 + 1)
-                    next[y * nw + x] = 0.25 * (curr[row0 + sx0] + curr[row0 + sx1] + curr[row1 + sx0] + curr[row1 + sx1])
-                }
-            }
-            levels.append(GrayLevel(width: nw, height: nh, pixels: next))
-            curr = next
-            w = nw
-            h = nh
-        }
-        return levels
-    }
-
     private static func refineSimilarityPyramid(
         moving: AlignmentProxy,
         reference: AlignmentProxy,
         seedInv: simd_float3x3
     ) -> simd_float3x3 {
-        let refPyr = buildGrayPyramid(reference.luma, width: reference.width, height: reference.height)
-        let movPyr = buildGrayPyramid(moving.luma, width: moving.width, height: moving.height)
+        let refPyr = reference.grayPyramid
+        let movPyr = moving.grayPyramid
         let numLevels = min(refPyr.count, movPyr.count)
         guard numLevels > 0 else { return seedInv }
 
@@ -736,8 +718,8 @@ public enum FocusStackAligner {
         reference: AlignmentProxy,
         seedInv: simd_float3x3
     ) -> simd_float3x3 {
-        let refPyr = buildGrayPyramid(reference.luma, width: reference.width, height: reference.height)
-        let movPyr = buildGrayPyramid(moving.luma, width: moving.width, height: moving.height)
+        let refPyr = reference.grayPyramid
+        let movPyr = moving.grayPyramid
         let numLevels = min(refPyr.count, movPyr.count)
         guard numLevels > 0 else { return seedInv }
 
@@ -1056,15 +1038,6 @@ public enum FocusStackAligner {
         return Float(cov / denom)
     }
 
-    internal static func estimateExposureGain(
-        moving: AlignmentProxy,
-        anchor: AlignmentProxy,
-        invTransform: simd_float3x3
-    ) -> Float {
-        let rgb = estimateRGBGain(moving: moving, anchor: anchor, invTransform: invTransform)
-        return (rgb.x + rgb.y + rgb.z) / 3.0
-    }
-
     /// Estimates per-channel linear RGB photometric gains `(R, G, B)` aligning `moving` to `anchor`,
     /// clamped to `[0.82, 1.22]` and snapping each channel to `1.0` when within `0.8%`.
     ///
@@ -1353,47 +1326,6 @@ public enum FocusStackAligner {
 
     /// Solves an `n × n` dense linear system `A x = b` via Gaussian elimination with partial pivoting.
     private static func solveLinearSystem(_ aIn: [Double], _ bIn: [Double], n: Int) -> [Double]? {
-        var a = aIn
-        var b = bIn
-
-        for col in 0..<n {
-            var pivotRow = col
-            var maxAbs = abs(a[col * n + col])
-            for row in (col + 1)..<n {
-                let v = abs(a[row * n + col])
-                if v > maxAbs {
-                    maxAbs = v
-                    pivotRow = row
-                }
-            }
-            guard maxAbs > 1e-12 else { return nil }
-
-            if pivotRow != col {
-                for k in col..<n {
-                    a.swapAt(col * n + k, pivotRow * n + k)
-                }
-                b.swapAt(col, pivotRow)
-            }
-
-            let diag = a[col * n + col]
-            for row in (col + 1)..<n {
-                let factor = a[row * n + col] / diag
-                for k in col..<n {
-                    a[row * n + k] -= factor * a[col * n + k]
-                }
-                b[row] -= factor * b[col]
-            }
-        }
-
-        var x = [Double](repeating: 0, count: n)
-        for row in stride(from: n - 1, through: 0, by: -1) {
-            var sum = b[row]
-            for k in (row + 1)..<n {
-                sum -= a[row * n + k] * x[k]
-            }
-            x[row] = sum / a[row * n + row]
-            if !x[row].isFinite { return nil }
-        }
-        return x
+        LinearAlgebraHelper.solveLinearSystem(matrix: aIn, rhs: bIn, dimension: n)
     }
 }

@@ -28,8 +28,11 @@ public struct KestrelRootView: View {
                 detailWorkspace
 
                 if let banner = state.completedMergeBanner {
+                    let bottomPadding: CGFloat = state.workspaceMode == .loupe
+                        ? (state.displayedFilmstripAssets.count > 1 ? 168 : 74)
+                        : 18
                     completedMergeBannerCapsule(banner)
-                        .padding(.bottom, state.workspaceMode == .loupe ? 92 : 18)
+                        .padding(.bottom, bottomPadding)
                 }
             }
             .transaction { tx in
@@ -102,7 +105,12 @@ public struct KestrelRootView: View {
                 } label: {
                     Label("Info", systemImage: "info.circle")
                 }
-                .help("Toggle Info Inspector (I or ⌥⌘I)")
+                .disabled(state.workspaceMode == .gallery)
+                .help(
+                    state.workspaceMode == .gallery
+                        ? "Switch to Loupe or Insights to inspect photo metadata"
+                        : "Toggle Info Inspector (I or ⌥⌘I)"
+                )
             }
 
             if !state.assets.isEmpty {
@@ -271,13 +279,7 @@ private struct UnifiedActivityToolbarView: View {
     @Bindable var state: KestrelAppState
 
     private var activityPopoverBinding: Binding<Bool> {
-        Binding(
-            get: { state.showWildlifeProgressPopover || state.showBackgroundMergesPopover },
-            set: { newValue in
-                state.showWildlifeProgressPopover = newValue
-                state.showBackgroundMergesPopover = newValue
-            }
-        )
+        $state.showWildlifeProgressPopover
     }
 
     var body: some View {
@@ -300,14 +302,7 @@ private struct UnifiedActivityToolbarView: View {
         HStack(spacing: 6) {
             if isActiveOrVisible {
                 Button {
-                    if state.showWildlifeProgressPopover || state.showBackgroundMergesPopover {
-                        state.showWildlifeProgressPopover = false
-                        state.showBackgroundMergesPopover = false
-                    } else if hasMergePill && !isScanning {
-                        state.showBackgroundMergesPopover = true
-                    } else {
-                        state.showWildlifeProgressPopover = true
-                    }
+                    state.showWildlifeProgressPopover.toggle()
                 } label: {
                     HStack(spacing: 6) {
                         activeLeadingIndicator(
@@ -571,7 +566,6 @@ private struct UnifiedActivityToolbarView: View {
 
                 Button {
                     state.showWildlifeProgressPopover = false
-                    state.showBackgroundMergesPopover = false
                     state.clearAllFilters()
                     state.openPhotosAlbum(mastersAlbum)
                     state.workspaceMode = .gallery
@@ -1215,9 +1209,10 @@ private struct KestrelLoupeColumnView: View {
                         }
                     }
                     .task(id: "\(state.selectedGroupID ?? "")|\(state.selectedAssetID ?? "")") {
-                        if state.selectedGroup?.kind == .panorama,
-                           let groupID = state.selectedGroupID {
-                            await state.hydrateLinkedMergedMaster(forGroupID: groupID)
+                        if let groupID = state.selectedGroupID,
+                           let groupKind = state.selectedGroup?.kind,
+                           groupKind == .panorama || groupKind == .focusBracket {
+                            await state.hydrateLinkedMergedMaster(forGroupID: groupID, kind: groupKind)
                         }
                         if let assetID = state.selectedAssetID {
                             await state.hydrateLinkedMergedMaster(forAssetID: assetID)

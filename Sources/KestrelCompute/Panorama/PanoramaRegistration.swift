@@ -330,12 +330,8 @@ internal enum PanoramaRegistrationEngine {
             }
         }
 
-        // 3. Coarse multi-scale grid NCC search (guarantees alignment even if Vision fails on synthetic patterns).
-        let coarseDelta = coarseGridTranslationSearch(from: src, to: dst)
-        candidates.append(translationMatrix(dx: coarseDelta.x, dy: coarseDelta.y))
-
-        // Evaluate all initial candidates via direct overlap NCC in top-left pixel coordinates.
-        var bestH = translationMatrix(dx: coarseDelta.x, dy: coarseDelta.y)
+        // Evaluate Vision candidates first via direct overlap NCC in top-left pixel coordinates.
+        var bestH = matrix_identity_double3x3
         var bestScore = -1.0
         var bestOverlap = 0.0
 
@@ -346,6 +342,24 @@ internal enum PanoramaRegistrationEngine {
                 bestScore = eval.ncc
                 bestOverlap = eval.overlap
                 bestH = cand
+            }
+        }
+
+        // 3. Coarse multi-scale grid NCC search (skipped only when Vision already achieved a near-exact lock).
+        if bestScore < 0.92 || bestOverlap < 0.14 {
+            let coarseDelta = coarseGridTranslationSearch(from: src, to: dst)
+            let coarseH = translationMatrix(dx: coarseDelta.x, dy: coarseDelta.y)
+            if isPhysicallyPlausibleHomography(coarseH, srcW: src.width, srcH: src.height) {
+                let eval = evaluateHomographyNCC(coarseH, from: src, to: dst, stride: 3)
+                if eval.overlap >= 0.06 && eval.ncc > bestScore {
+                    bestScore = eval.ncc
+                    bestOverlap = eval.overlap
+                    bestH = coarseH
+                } else if bestScore < -0.5 {
+                    bestH = coarseH
+                }
+            } else if bestScore < -0.5 {
+                bestH = coarseH
             }
         }
 
@@ -449,18 +463,25 @@ internal enum PanoramaRegistrationEngine {
         let srcCenter = SIMD3<Double>(Double(src.sourceWidth) * 0.5, Double(src.sourceHeight) * 0.5, 1.0)
         let dstCenter = SIMD2<Double>(Double(dst.sourceWidth) * 0.5, Double(dst.sourceHeight) * 0.5)
         let mappedCenter = fullH * srcCenter
-        let mappedXY = SIMD2<Double>(
-            mappedCenter.x / max(abs(mappedCenter.z), 1e-6),
-            mappedCenter.y / max(abs(mappedCenter.z), 1e-6)
-        )
+        let safeMappedZ = abs(mappedCenter.z) > 1e-6 ? mappedCenter.z : (mappedCenter.z < 0 ? -1e-6 : 1e-6)
+        let mappedXY = SIMD2<Double>(mappedCenter.x / safeMappedZ, mappedCenter.y / safeMappedZ)
         let translation = mappedXY - dstCenter
 
         // Local Jacobian at source center gives instantaneous rotation & scale.
         let eps = 10.0
         let rightP = fullH * SIMD3<Double>(srcCenter.x + eps, srcCenter.y, 1.0)
-        let rightXY = SIMD2<Double>(rightP.x / rightP.z, rightP.y / rightP.z) - mappedXY
-        let rotation = atan2(rightXY.y, rightXY.x)
-        let scale = max(0.5, min(2.0, simd_length(rightXY) / eps))
+        let rotation: Double
+        let scale: Double
+        if abs(rightP.z) > 1e-6 {
+            let rightXY = SIMD2<Double>(rightP.x / rightP.z, rightP.y / rightP.z) - mappedXY
+            let rawRot = atan2(rightXY.y, rightXY.x)
+            let rawScale = simd_length(rightXY) / eps
+            rotation = rawRot.isFinite ? rawRot : 0.0
+            scale = rawScale.isFinite ? max(0.5, min(2.0, rawScale)) : 1.0
+        } else {
+            rotation = 0.0
+            scale = 1.0
+        }
 
         return PairwiseRegistration(
             fromIndex: fromIndex,
@@ -1462,51 +1483,7 @@ internal enum PanoramaRegistrationEngine {
     /// Returns:
     ///   Solution vector `x`, or `nil` if the matrix is singular.
     internal static func solveLinearSystem(matrix: [Double], rhs: [Double], dimension n: Int) -> [Double]? {
-        guard n > 0, matrix.count == n * n, rhs.count == n else { return nil }
-        var a = matrix
-        var b = rhs
-
-        for col in 0..<n {
-            var pivotRow = col
-            var maxVal = abs(a[col * n + col])
-            for row in (col + 1)..<n {
-                let v = abs(a[row * n + col])
-                if v > maxVal {
-                    maxVal = v
-                    pivotRow = row
-                }
-            }
-            guard maxVal > 1e-12 else { return nil }
-
-            if pivotRow != col {
-                for j in col..<n {
-                    a.swapAt(col * n + j, pivotRow * n + j)
-                }
-                b.swapAt(col, pivotRow)
-            }
-
-            let pivot = a[col * n + col]
-            for row in (col + 1)..<n {
-                let factor = a[row * n + col] / pivot
-                guard abs(factor) > 0 else { continue }
-                a[row * n + col] = 0
-                for j in (col + 1)..<n {
-                    a[row * n + j] -= factor * a[col * n + j]
-                }
-                b[row] -= factor * b[col]
-            }
-        }
-
-        var x = [Double](repeating: 0, count: n)
-        for row in stride(from: n - 1, through: 0, by: -1) {
-            var sum = b[row]
-            for j in (row + 1)..<n {
-                sum -= a[row * n + j] * x[j]
-            }
-            x[row] = sum / a[row * n + row]
-            guard x[row].isFinite else { return nil }
-        }
-        return x
+        LinearAlgebraHelper.solveLinearSystem(matrix: matrix, rhs: rhs, dimension: n)
     }
 
     internal static func translationMatrix(dx: Double, dy: Double) -> simd_double3x3 {
