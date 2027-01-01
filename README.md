@@ -112,12 +112,15 @@ Requires an Apple Silicon Mac (`arm64`) running **macOS 15+** with Xcode or Swif
 # Run the verification suite & hardware telemetry (fails on skips/CPU fallback with these flags)
 swift run --build-system native --disable-sandbox KestrelVerify --require-gpu --require-ane
 
-# Build and ad-hoc sign dist/Kestrel.app (embeds dist/model-pack if present)
+# Build a self-contained dist/Kestrel.app (embeds dist/model-pack if present)
 ./scripts/bundle-app.sh release
 open dist/Kestrel.app
 
-# Optional: build a standalone .pkg installer
-./scripts/build-pkg-installer.sh
+# Build a lean drag-to-Applications .dmg (users download the wildlife model in-app)
+./scripts/build-dmg.sh release
+
+# Package the offline BioCLIP 2.5 model pack for GitHub Releases (add --publish to upload with gh)
+./scripts/package-model-release.sh
 ```
 
 ### Rebuilding the offline wildlife model pack

@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import KestrelCore
+import os
 import SwiftUI
 
 /// Per-window `@MainActor` store sharing opt-in online species verification credentials
@@ -33,10 +34,14 @@ public final class WildlifePreferencesStore {
     public var onlineAPIKey: String = ""
     public var manifestURLString: String = ""
     public var isManagingModelPack: Bool = false
+    public var isModelPackPromptPresented: Bool = false
+    public var isAdvancedManifestExpanded: Bool = false
+    public var downloadProgressFraction: Double = 0.0
     public var modelStatusMessage: String?
 
     private var lastHydratedProvider: OnlineVerifierKind?
     private var downloadTask: Task<Void, Never>?
+    private var downloadOperationID = UUID()
 
     /// Hydrates `onlineAPIKey` from Keychain for the given online verification provider.
     ///
@@ -99,7 +104,10 @@ public final class WildlifePreferencesStore {
 
         guard panel.runModal() == .OK, let folderURL = panel.url else { return }
 
+        let opID = UUID()
+        downloadOperationID = opID
         isManagingModelPack = true
+        downloadProgressFraction = 0.25
         modelStatusMessage = nil
         state.modelPackStatus = .installing(stage: "Validating Local Model Pack", progress: 0.25)
 
@@ -110,20 +118,38 @@ public final class WildlifePreferencesStore {
             do {
                 let status = try await speciesService.importLocalModelPack(from: folderURL)
                 try Task.checkCancellation()
+                guard self.downloadOperationID == opID else { return }
                 state.modelPackStatus = status
+                self.downloadProgressFraction = 1.0
                 self.isManagingModelPack = false
+                self.downloadTask = nil
                 self.modelStatusMessage = "Local model pack linked in place."
             } catch is CancellationError {
+                guard self.downloadOperationID == opID else { return }
                 self.isManagingModelPack = false
+                self.downloadProgressFraction = 0.0
+                self.downloadTask = nil
+                state.modelPackStatus = await speciesService.modelPackStatus()
             } catch {
+                guard self.downloadOperationID == opID else { return }
                 state.modelPackStatus = .failed(error.localizedDescription)
                 self.isManagingModelPack = false
+                self.downloadProgressFraction = 0.0
+                self.downloadTask = nil
                 self.modelStatusMessage = error.localizedDescription
             }
         }
     }
 
-    /// Downloads a BioCLIP 2.5 model pack from `manifestURLString` with live progress updates.
+    /// Downloads the default GitHub-hosted offline BioCLIP 2.5 model pack with live progress updates.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    public func downloadDefaultModelPack(state: KestrelAppState) {
+        downloadModelPack(from: KestrelReleaseDefaults.defaultModelPackManifestURL, state: state)
+    }
+
+    /// Downloads a BioCLIP 2.5 model pack from the custom HTTPS `manifestURLString` with live progress updates.
     ///
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
@@ -131,35 +157,73 @@ public final class WildlifePreferencesStore {
         let trimmed = manifestURLString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
-              scheme == "https" || scheme == "http" || scheme == "file" else {
-            modelStatusMessage = "Enter a valid manifest URL (https://…)."
+              scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            modelStatusMessage = "Enter a valid HTTPS manifest URL (https://…)."
             return
         }
 
-        isManagingModelPack = true
-        modelStatusMessage = nil
-        state.modelPackStatus = .installing(stage: "Downloading Model Pack", progress: 0.0)
+        downloadModelPack(from: url, state: state)
+    }
 
+    /// Downloads and installs a BioCLIP 2.5 model pack from `url`, throttling progress updates
+    /// to monotonic `>= 1%` steps so `@MainActor` stays responsive during large downloads.
+    ///
+    /// Args:
+    ///   url: HTTPS manifest URL for the model pack.
+    ///   state: Shared `KestrelAppState` coordinator.
+    public func downloadModelPack(from url: URL, state: KestrelAppState) {
+        let opID = UUID()
+        downloadOperationID = opID
+        isManagingModelPack = true
+        downloadProgressFraction = 0.0
+        modelStatusMessage = nil
+        state.modelPackStatus = .installing(stage: "Downloading Wildlife Model (0%)", progress: 0.0)
+
+        let lastReportedPercent = OSAllocatedUnfairLock(initialState: 0)
         let speciesService = state.services.speciesID
         downloadTask?.cancel()
         downloadTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let status = try await speciesService.downloadModelPack(from: url) { progress in
-                    Task { @MainActor in
-                        state.modelPackStatus = .installing(stage: "Downloading Model Pack", progress: progress)
+                    let clamped = min(1.0, max(0.0, progress))
+                    let percent = Int((clamped * 100.0).rounded())
+                    let shouldEmit = lastReportedPercent.withLock { last -> Bool in
+                        guard percent > last else { return false }
+                        last = percent
+                        return true
+                    }
+                    guard shouldEmit else { return }
+                    let stage = percent >= 85
+                        ? "Installing Wildlife Model (\(percent)%)"
+                        : "Downloading Wildlife Model (\(percent)%)"
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isManagingModelPack, self.downloadOperationID == opID else { return }
+                        self.downloadProgressFraction = clamped
+                        state.modelPackStatus = .installing(stage: stage, progress: clamped)
                     }
                 }
                 try Task.checkCancellation()
+                guard self.downloadOperationID == opID else { return }
                 state.modelPackStatus = status
+                self.downloadProgressFraction = 1.0
                 self.isManagingModelPack = false
-                self.modelStatusMessage = "Model pack ready."
+                self.downloadTask = nil
+                self.modelStatusMessage = "Wildlife model pack ready."
             } catch is CancellationError {
+                guard self.downloadOperationID == opID else { return }
                 self.isManagingModelPack = false
+                self.downloadProgressFraction = 0.0
+                self.downloadTask = nil
                 state.modelPackStatus = await speciesService.modelPackStatus()
             } catch {
+                guard self.downloadOperationID == opID else { return }
                 state.modelPackStatus = .failed(error.localizedDescription)
                 self.isManagingModelPack = false
+                self.downloadProgressFraction = 0.0
+                self.downloadTask = nil
                 self.modelStatusMessage = error.localizedDescription
             }
         }
@@ -170,6 +234,7 @@ public final class WildlifePreferencesStore {
         downloadTask?.cancel()
         downloadTask = nil
         isManagingModelPack = false
+        downloadProgressFraction = 0.0
     }
 }
 
@@ -709,51 +774,90 @@ public struct WildlifeModelSettingsSection: View {
                     )
                 }
 
-                if case let .installing(_, progress) = state.modelPackStatus {
-                    ProgressView(value: progress)
-                        .progressViewStyle(.linear)
+                if isInstallingModelPack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: activeInstallProgress)
+                            .progressViewStyle(.linear)
+                        HStack(spacing: 8) {
+                            Text(installingStageCaption)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Text("\(Int((activeInstallProgress * 100.0).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button("Cancel") {
+                                store.cancelModelPackOperation()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
                 }
 
                 HStack(spacing: 8) {
-                    Button("Link Local Folder…") {
-                        store.promptImportLocalModelPack(state: state)
-                    }
-                    .disabled(store.isManagingModelPack)
-
-                    if case let .ready(_, _, storagePath) = state.modelPackStatus {
+                    if !state.modelPackStatus.isReady {
+                        Button("Download Wildlife Model (\(KestrelReleaseDefaults.defaultModelPackSizeLabel))") {
+                            store.downloadDefaultModelPack(state: state)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isInstallingModelPack)
+                    } else if case let .ready(_, _, storagePath) = state.modelPackStatus {
                         Button("Reveal in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: storagePath)])
                         }
                     }
 
-                    if store.isManagingModelPack {
-                        Button("Cancel") {
-                            store.cancelModelPackOperation()
-                        }
+                    Button("Link Local Folder…") {
+                        store.promptImportLocalModelPack(state: state)
                     }
+                    .disabled(isInstallingModelPack)
                 }
 
-                HStack(spacing: 8) {
-                    TextField("Optional Manifest URL (https://…)", text: Binding(
-                        get: { store.manifestURLString },
-                        set: { store.manifestURLString = $0 }
-                    ))
-                    .textFieldStyle(.roundedBorder)
-                    .disabled(store.isManagingModelPack)
-
-                    Button("Download") {
-                        store.downloadModelPackFromManifest(state: state)
-                    }
-                    .disabled(
-                        store.isManagingModelPack
-                            || store.manifestURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    )
-                }
+                Text("Runs 100% offline on the Apple Neural Engine once downloaded. Culling, focus stacking, and panoramas work without it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 Toggle(
                     "Automatically identify wildlife when opening shoots",
                     isOn: $state.autoIdentifyWildlifeOnOpen
                 )
+
+                DisclosureGroup(
+                    "Advanced: Custom Manifest URL",
+                    isExpanded: Binding(
+                        get: { store.isAdvancedManifestExpanded },
+                        set: { store.isAdvancedManifestExpanded = $0 }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            TextField("Custom Manifest URL (https://…)", text: Binding(
+                                get: { store.manifestURLString },
+                                set: { store.manifestURLString = $0 }
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .disabled(isInstallingModelPack)
+
+                            Button("Download Custom") {
+                                store.downloadModelPackFromManifest(state: state)
+                            }
+                            .disabled(
+                                isInstallingModelPack
+                                    || store.manifestURLString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            )
+                        }
+
+                        if state.modelPackStatus.isReady {
+                            Button("Check / Re-download Model") {
+                                store.downloadDefaultModelPack(state: state)
+                            }
+                            .controlSize(.small)
+                            .disabled(isInstallingModelPack)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
 
                 if let note = store.modelStatusMessage {
                     Text(note)
@@ -823,6 +927,26 @@ public struct WildlifeModelSettingsSection: View {
         }
     }
 
+    private var isInstallingModelPack: Bool {
+        if store.isManagingModelPack { return true }
+        if case .installing = state.modelPackStatus { return true }
+        return false
+    }
+
+    private var activeInstallProgress: Double {
+        if case let .installing(_, progress) = state.modelPackStatus {
+            return min(1.0, max(0.0, progress))
+        }
+        return min(1.0, max(0.0, store.downloadProgressFraction))
+    }
+
+    private var installingStageCaption: String {
+        if case let .installing(stage, _) = state.modelPackStatus {
+            return stage
+        }
+        return "Downloading Wildlife Model"
+    }
+
     @ViewBuilder
     private var statusBadge: some View {
         switch state.modelPackStatus {
@@ -861,7 +985,7 @@ public struct WildlifeModelSettingsSection: View {
     private var statusDetailText: some View {
         switch state.modelPackStatus {
         case .notInstalled:
-            Text("Link a local BioCLIP 2.5 folder in place or download from a manifest URL.")
+            Text("Download the \(KestrelReleaseDefaults.defaultModelPackSizeLabel) BioCLIP 2.5 pack or link a local folder in place.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         case let .installing(stage, _):

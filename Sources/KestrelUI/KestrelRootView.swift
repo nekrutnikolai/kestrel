@@ -20,6 +20,7 @@ public struct KestrelRootView: View {
     }
 
     public var body: some View {
+        let wildlifeStore = WildlifePreferencesStore.shared(for: state)
         NavigationSplitView {
             KestrelSidebarView(state: state)
                 .navigationSplitViewColumnWidth(min: 225, ideal: 255, max: 320)
@@ -137,6 +138,23 @@ public struct KestrelRootView: View {
         }
         .sheet(isPresented: $state.showKeyboardShortcutsSheet) {
             KestrelKeyboardShortcutsSheetView(state: state)
+        }
+        .alert(
+            "Download Offline Wildlife Model?",
+            isPresented: Binding(
+                get: { wildlifeStore.isModelPackPromptPresented },
+                set: { wildlifeStore.isModelPackPromptPresented = $0 }
+            )
+        ) {
+            Button("Download Wildlife Model (\(KestrelReleaseDefaults.defaultModelPackSizeLabel))") {
+                wildlifeStore.downloadDefaultModelPack(state: state)
+            }
+            Button("Link Local Folder…") {
+                wildlifeStore.promptImportLocalModelPack(state: state)
+            }
+            Button("Not Now", role: .cancel) {}
+        } message: {
+            Text("BioCLIP 2.5 (\(KestrelReleaseDefaults.defaultModelPackSizeLabel)) identifies 36,059 species and families 100% offline on the Apple Neural Engine. You can keep culling, stacking, and stitching without it.")
         }
         .task {
             await state.bootstrap()
@@ -284,9 +302,13 @@ private struct UnifiedActivityToolbarView: View {
 
     var body: some View {
         let workflow = ContextualWorkflowController.shared(for: state)
+        let wildlifeStore = WildlifePreferencesStore.shared(for: state)
+        let isDownloadingModel = isModelPackDownloading(wildlifeStore: wildlifeStore)
+        let modelDownloadProgress = activeModelDownloadProgress(wildlifeStore: wildlifeStore)
+        let modelDownloadStage = activeModelDownloadStage()
         let isScanning = state.isScanningWildlife
         let hasMergePill = workflow.hasVisibleToolbarPill
-        let isActiveOrVisible = isScanning || hasMergePill
+        let isActiveOrVisible = isDownloadingModel || isScanning || hasMergePill
         let hasActiveOrQueuedMerge = workflow.hasActiveOrQueuedJobs
         let hasFinishedMerge = !workflow.finishedJobs.isEmpty
         let allFinishedFailed = hasFinishedMerge && workflow.finishedJobs.allSatisfy { job in
@@ -307,22 +329,35 @@ private struct UnifiedActivityToolbarView: View {
                     HStack(spacing: 6) {
                         activeLeadingIndicator(
                             workflow: workflow,
+                            isDownloadingModel: isDownloadingModel,
+                            modelDownloadProgress: modelDownloadProgress,
                             isScanning: isScanning,
                             allFinishedFailed: allFinishedFailed
                         )
-                        Text(compactToolbarStatusText(workflow: workflow, isScanning: isScanning, allFinishedFailed: allFinishedFailed))
+                        Text(
+                            compactToolbarStatusText(
+                                workflow: workflow,
+                                isDownloadingModel: isDownloadingModel,
+                                modelDownloadProgress: modelDownloadProgress,
+                                isScanning: isScanning,
+                                allFinishedFailed: allFinishedFailed
+                            )
+                        )
                             .font(.caption.monospacedDigit().weight(.medium))
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 4)
                 }
-                .help("Inspect background wildlife identification and merge activity")
+                .help("Inspect background wildlife model, identification, and merge activity")
                 .accessibilityLabel(
-                    "Background activity: \(compactToolbarStatusText(workflow: workflow, isScanning: isScanning, allFinishedFailed: allFinishedFailed))"
+                    "Background activity: \(compactToolbarStatusText(workflow: workflow, isDownloadingModel: isDownloadingModel, modelDownloadProgress: modelDownloadProgress, isScanning: isScanning, allFinishedFailed: allFinishedFailed))"
                 )
 
-                if isScanning || hasActiveOrQueuedMerge {
+                if isDownloadingModel || isScanning || hasActiveOrQueuedMerge {
                     Button {
+                        if isDownloadingModel {
+                            wildlifeStore.cancelModelPackOperation()
+                        }
                         if isScanning {
                             state.cancelWildlifeScan()
                         }
@@ -335,16 +370,18 @@ private struct UnifiedActivityToolbarView: View {
                             .foregroundStyle(.secondary)
                     }
                     .help(
-                        isScanning && hasActiveOrQueuedMerge
-                            ? "Stop wildlife identification and cancel background merges"
-                            : (isScanning
-                                ? "Stop wildlife identification"
-                                : "Cancel all active and queued background merges")
+                        cancelButtonHelpText(
+                            isDownloadingModel: isDownloadingModel,
+                            isScanning: isScanning,
+                            hasActiveOrQueuedMerge: hasActiveOrQueuedMerge
+                        )
                     )
                     .accessibilityLabel(
-                        isScanning && !hasActiveOrQueuedMerge
-                            ? "Stop wildlife identification"
-                            : "Cancel background activity"
+                        cancelButtonAccessibilityLabel(
+                            isDownloadingModel: isDownloadingModel,
+                            isScanning: isScanning,
+                            hasActiveOrQueuedMerge: hasActiveOrQueuedMerge
+                        )
                     )
                 } else if hasFinishedMerge {
                     Button {
@@ -359,7 +396,11 @@ private struct UnifiedActivityToolbarView: View {
                 }
             } else {
                 Button {
-                    state.scanUnscannedWildlife(automaticBackground: false)
+                    if state.modelPackStatus.isReady {
+                        state.scanUnscannedWildlife(automaticBackground: false)
+                    } else if !isDownloadingModel {
+                        wildlifeStore.isModelPackPromptPresented = true
+                    }
                 } label: {
                     Label("Identify Wildlife", systemImage: "sparkles")
                 }
@@ -370,18 +411,79 @@ private struct UnifiedActivityToolbarView: View {
             }
         }
         .popover(isPresented: activityPopoverBinding, arrowEdge: .bottom) {
-            unifiedActivityPopoverContent(workflow: workflow)
+            unifiedActivityPopoverContent(
+                workflow: workflow,
+                wildlifeStore: wildlifeStore,
+                isDownloadingModel: isDownloadingModel,
+                modelDownloadProgress: modelDownloadProgress,
+                modelDownloadStage: modelDownloadStage
+            )
         }
+    }
+
+    private func isModelPackDownloading(wildlifeStore: WildlifePreferencesStore) -> Bool {
+        if wildlifeStore.isManagingModelPack { return true }
+        if case .installing = state.modelPackStatus { return true }
+        return false
+    }
+
+    private func activeModelDownloadProgress(wildlifeStore: WildlifePreferencesStore) -> Double {
+        if case let .installing(_, progress) = state.modelPackStatus {
+            return max(0.0, min(1.0, progress))
+        }
+        return max(0.0, min(1.0, wildlifeStore.downloadProgressFraction))
+    }
+
+    private func activeModelDownloadStage() -> String {
+        if case let .installing(stage, _) = state.modelPackStatus {
+            return stage
+        }
+        return "Downloading Wildlife Model"
+    }
+
+    private func cancelButtonHelpText(
+        isDownloadingModel: Bool,
+        isScanning: Bool,
+        hasActiveOrQueuedMerge: Bool
+    ) -> String {
+        if isDownloadingModel && !isScanning && !hasActiveOrQueuedMerge {
+            return "Cancel wildlife model download"
+        }
+        if isScanning && !isDownloadingModel && !hasActiveOrQueuedMerge {
+            return "Stop wildlife identification"
+        }
+        if hasActiveOrQueuedMerge && !isDownloadingModel && !isScanning {
+            return "Cancel all active and queued background merges"
+        }
+        return "Cancel all active background tasks"
+    }
+
+    private func cancelButtonAccessibilityLabel(
+        isDownloadingModel: Bool,
+        isScanning: Bool,
+        hasActiveOrQueuedMerge: Bool
+    ) -> String {
+        if isDownloadingModel && !isScanning && !hasActiveOrQueuedMerge {
+            return "Cancel wildlife model download"
+        }
+        if isScanning && !isDownloadingModel && !hasActiveOrQueuedMerge {
+            return "Stop wildlife identification"
+        }
+        return "Cancel background activity"
     }
 
     @ViewBuilder
     private func activeLeadingIndicator(
         workflow: ContextualWorkflowController,
+        isDownloadingModel: Bool,
+        modelDownloadProgress: Double,
         isScanning: Bool,
         allFinishedFailed: Bool
     ) -> some View {
         if let activeMerge = workflow.activeJob {
             progressRing(fraction: activeMerge.progressFraction)
+        } else if isDownloadingModel {
+            progressRing(fraction: modelDownloadProgress)
         } else if isScanning {
             if state.wildlifeScanCompletedCount == 0 {
                 ProgressView()
@@ -418,11 +520,17 @@ private struct UnifiedActivityToolbarView: View {
 
     private func compactToolbarStatusText(
         workflow: ContextualWorkflowController,
+        isDownloadingModel: Bool,
+        modelDownloadProgress: Double,
         isScanning: Bool,
         allFinishedFailed: Bool
     ) -> String {
         if let activeMerge = workflow.activeJob {
             let percent = Int((activeMerge.progressFraction * 100.0).rounded())
+            return "\(percent)%"
+        }
+        if isDownloadingModel {
+            let percent = Int((modelDownloadProgress * 100.0).rounded())
             return "\(percent)%"
         }
         if isScanning {
@@ -445,15 +553,25 @@ private struct UnifiedActivityToolbarView: View {
         return completedCount > 1 ? "\(completedCount) Done" : "Done"
     }
 
-    /// Builds the unified Background Activity popover containing Wildlife Identification and
-    /// active/queued/completed Focus Stack and Panorama merges.
+    /// Builds the unified Background Activity popover containing Wildlife Model download,
+    /// Wildlife Identification, and active/queued/completed Focus Stack and Panorama merges.
     ///
     /// Args:
     ///   workflow: Shared `ContextualWorkflowController` for the current `KestrelAppState`.
+    ///   wildlifeStore: Shared `WildlifePreferencesStore` for model-pack download state and cancellation.
+    ///   isDownloadingModel: Whether a model-pack download or local import is currently active.
+    ///   modelDownloadProgress: Clamped `[0, 1]` download/install progress fraction.
+    ///   modelDownloadStage: Concise stage label shown below the linear progress bar.
     ///
     /// Returns:
-    ///   A 330 pt popover view displaying both wildlife scan progress and merge queue status.
-    private func unifiedActivityPopoverContent(workflow: ContextualWorkflowController) -> some View {
+    ///   A 330 pt popover view displaying model download, wildlife scan progress, and merge queue status.
+    private func unifiedActivityPopoverContent(
+        workflow: ContextualWorkflowController,
+        wildlifeStore: WildlifePreferencesStore,
+        isDownloadingModel: Bool,
+        modelDownloadProgress: Double,
+        modelDownloadStage: String
+    ) -> some View {
         let activeJob = workflow.activeJob
         let queuedJobs = workflow.queuedJobs
         let finishedJobs = workflow.finishedJobs
@@ -475,7 +593,35 @@ private struct UnifiedActivityToolbarView: View {
                 }
             }
 
-            if state.isScanningWildlife {
+            if isDownloadingModel {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("Wildlife Model", systemImage: "arrow.down.circle")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Text("\(Int((modelDownloadProgress * 100.0).rounded()))%")
+                            .font(.caption.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+
+                    ProgressView(value: modelDownloadProgress)
+                        .progressViewStyle(.linear)
+
+                    Text(modelDownloadStage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    HStack {
+                        Spacer()
+                        Button("Cancel") {
+                            wildlifeStore.cancelModelPackOperation()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            } else if state.isScanningWildlife {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Label("Wildlife Identification", systemImage: "sparkles")
@@ -515,7 +661,12 @@ private struct UnifiedActivityToolbarView: View {
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button("Run Wildlife Scan") {
-                        state.scanUnscannedWildlife(automaticBackground: false)
+                        if state.modelPackStatus.isReady {
+                            state.scanUnscannedWildlife(automaticBackground: false)
+                        } else {
+                            state.showWildlifeProgressPopover = false
+                            wildlifeStore.isModelPackPromptPresented = true
+                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)

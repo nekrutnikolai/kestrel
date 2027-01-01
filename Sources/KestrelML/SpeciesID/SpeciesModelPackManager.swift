@@ -295,9 +295,13 @@ public struct E5CacheCleanupResult: Hashable, Sendable {
 /// - Active descriptor: `~/Library/Application Support/Kestrel/Models/active_pack.json`
 /// - Compiled E5 cache cleanup target: `~/Library/Caches/<bundle-id>/com.apple.e5rt.e5bundlecache`
 public actor SpeciesModelPackManager {
+    /// Default HTTPS manifest URL for 1-click in-app BioCLIP 2.5 model pack download.
+    public static let defaultManifestURL: URL = KestrelReleaseDefaults.defaultModelPackManifestURL
+
     private static let logger = Logger(subsystem: "com.nekrutnikolai.kestrel", category: "SpeciesModelPackManager")
     private static let activePackFilename = "active_pack.json"
     private static let manifestFilename = "manifest.json"
+    private static let thirdPartyNoticesFilename = "THIRD_PARTY_NOTICES.txt"
     /// Maximum allowed remote manifest JSON size (`2 MB`).
     private static let maxManifestBytes: Int = 2 * 1024 * 1024
     /// Dedicated background I/O queue so blocking `ditto`/`unzip`/file copies/directory walks never starve Swift's cooperative pool.
@@ -501,8 +505,14 @@ public actor SpeciesModelPackManager {
 
     private func performImportLocalModelPack(
         from directoryURL: URL,
-        copyFiles: Bool
+        copyFiles: Bool,
+        progressRange: ClosedRange<Double> = 0.0...1.0
     ) async throws -> ModelPackStatus {
+        func scaledProgress(_ fraction: Double) -> Double {
+            let clamped = min(1.0, max(0.0, fraction))
+            return progressRange.lowerBound + (progressRange.upperBound - progressRange.lowerBound) * clamped
+        }
+
         let fm = FileManager.default
         let canonicalSourceURL = directoryURL.standardizedFileURL
         var isDir: ObjCBool = false
@@ -512,7 +522,7 @@ public actor SpeciesModelPackManager {
             throw err
         }
 
-        currentStatus = .installing(stage: "Validating local model pack", progress: 0.1)
+        currentStatus = .installing(stage: "Validating local model pack", progress: scaledProgress(0.1))
 
         do {
             let manifest = try loadOptionalManifest(in: canonicalSourceURL)
@@ -522,7 +532,7 @@ public actor SpeciesModelPackManager {
 
             // Fast zero-copy in-place link path when all 4 compiled .mlmodelc parts already exist on disk.
             if !copyFiles && Self.directoryHasAllCompiledParts(canonicalSourceURL) {
-                currentStatus = .installing(stage: "Verifying Apple Neural Engine compute plan", progress: 0.70)
+                currentStatus = .installing(stage: "Verifying Apple Neural Engine compute plan", progress: scaledProgress(0.70))
                 let computeSummary = try await BioCLIPNeuralEngineEncoder.inspectComputeSummary(in: canonicalSourceURL)
 
                 if let previousVersion, previousVersion != version {
@@ -562,7 +572,7 @@ public actor SpeciesModelPackManager {
             // 1. Validate & copy/compile part0..part3 (.mlmodelc preferred, .mlpackage compiled automatically).
             for partIndex in 0..<BioCLIPNeuralEngineEncoder.partCount {
                 try Task.checkCancellation()
-                let progress = 0.15 + Double(partIndex) * 0.15
+                let progress = scaledProgress(0.15 + Double(partIndex) * 0.15)
                 currentStatus = .installing(stage: "Preparing BioCLIP part \(partIndex + 1) of 4", progress: progress)
 
                 let compiledSrc = canonicalSourceURL.appendingPathComponent("part\(partIndex).mlmodelc", isDirectory: true)
@@ -585,7 +595,7 @@ public actor SpeciesModelPackManager {
             }
 
             // 2. Copy supporting species embeddings, taxonomy JSON, geo-prior, and manifest files off cooperative pool.
-            currentStatus = .installing(stage: "Copying species embeddings & taxonomy", progress: 0.80)
+            currentStatus = .installing(stage: "Copying species embeddings & taxonomy", progress: scaledProgress(0.80))
             let copiedBankArtifact = try await Self.runBlockingIO {
                 try Self.copySupportingPackFiles(from: canonicalSourceURL, to: stagingURL, manifest: manifest)
             }
@@ -606,7 +616,7 @@ public actor SpeciesModelPackManager {
             }
 
             // 5. Inspect ANE placement via MLComputePlan.
-            currentStatus = .installing(stage: "Verifying Apple Neural Engine compute plan", progress: 0.92)
+            currentStatus = .installing(stage: "Verifying Apple Neural Engine compute plan", progress: scaledProgress(0.92))
             let computeSummary = try await BioCLIPNeuralEngineEncoder.inspectComputeSummary(in: destinationURL)
 
             let descriptor = InstalledModelPackDescriptor(
@@ -654,8 +664,24 @@ public actor SpeciesModelPackManager {
         isInstalling = true
         defer { isInstalling = false }
 
-        currentStatus = .installing(stage: "Downloading pack manifest", progress: 0.02)
-        onProgress(0.02)
+        let progressWatermark = OSAllocatedUnfairLock<Double>(initialState: 0.0)
+        let clampMonotonicProgress: @Sendable (Double) -> Double = { raw in
+            progressWatermark.withLock { highest in
+                let finiteRaw = raw.isFinite ? raw : highest
+                let clamped = max(highest, min(1.0, max(0.0, finiteRaw)))
+                highest = clamped
+                return clamped
+            }
+        }
+        func reportProgress(_ raw: Double, stage: String? = nil) {
+            let clamped = clampMonotonicProgress(raw)
+            if let stage {
+                currentStatus = .installing(stage: stage, progress: clamped)
+            }
+            onProgress(clamped)
+        }
+
+        reportProgress(0.02, stage: "Downloading pack manifest")
 
         do {
             try SpeciesNetworkSecurity.validateHTTPSURL(manifestURL)
@@ -688,15 +714,15 @@ public actor SpeciesModelPackManager {
             // Save manifest alongside downloaded files.
             try manifestData.write(to: stagingURL.appendingPathComponent(Self.manifestFilename), options: .atomic)
 
-            let totalExpectedBytes = max(1, artifacts.reduce(Int64(0)) { $0 + max(1, $1.byteSize ?? 1) })
+            let totalExpectedBytes = max(Int64(1), artifacts.reduce(Int64(0)) { $0 + max(Int64(1), $1.byteSize ?? 1) })
             var completedBytes: Int64 = 0
 
             for (index, artifact) in artifacts.enumerated() {
                 try Task.checkCancellation()
                 let stageLabel = "Downloading \(artifact.filename) (\(index + 1)/\(artifacts.count))"
-                let startFraction = 0.05 + 0.75 * (Double(completedBytes) / Double(totalExpectedBytes))
-                currentStatus = .installing(stage: stageLabel, progress: startFraction)
-                onProgress(startFraction)
+                let artifactWeight = max(Int64(1), artifact.byteSize ?? 1)
+                let startFraction = min(0.80, 0.05 + 0.75 * (Double(completedBytes) / Double(totalExpectedBytes)))
+                reportProgress(startFraction, stage: stageLabel)
 
                 let sanitizedRelPath = try Self.sanitizeRelativePath(artifact.filename)
                 let expectedHex = try Self.validateSHA256Hex(artifact.sha256, filename: artifact.filename)
@@ -704,11 +730,20 @@ public actor SpeciesModelPackManager {
                 try fm.createDirectory(at: targetFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
                 let priorCompletedBytes = completedBytes
-                let digestHex = try await downloadAndHashArtifact(artifact, to: targetFileURL) { bytesWritten in
-                    let estArtifactSize = max(1, artifact.byteSize ?? bytesWritten)
-                    let itemFraction = min(1.0, Double(bytesWritten) / Double(estArtifactSize))
-                    let aggregate = (Double(priorCompletedBytes) + itemFraction * Double(artifact.byteSize ?? 1)) / Double(totalExpectedBytes)
-                    onProgress(min(0.80, 0.05 + 0.75 * aggregate))
+                let digestHex = try await downloadAndHashArtifact(
+                    artifact,
+                    to: targetFileURL,
+                    stageLabel: stageLabel
+                ) { bytesWritten in
+                    let estArtifactSize = max(Int64(1), artifact.byteSize ?? bytesWritten)
+                    let itemFraction = min(1.0, max(0.0, Double(bytesWritten) / Double(estArtifactSize)))
+                    let aggregate = min(
+                        1.0,
+                        max(0.0, (Double(priorCompletedBytes) + itemFraction * Double(artifactWeight)) / Double(totalExpectedBytes))
+                    )
+                    let clamped = clampMonotonicProgress(min(0.80, 0.05 + 0.75 * aggregate))
+                    onProgress(clamped)
+                    return clamped
                 }
 
                 guard digestHex == expectedHex else {
@@ -727,12 +762,18 @@ public actor SpeciesModelPackManager {
                     }
                 }
 
-                completedBytes += max(1, artifact.byteSize ?? 1)
+                completedBytes += artifactWeight
+                let postArtifactFraction = min(0.80, 0.05 + 0.75 * (Double(completedBytes) / Double(totalExpectedBytes)))
+                reportProgress(postArtifactFraction, stage: stageLabel)
             }
 
-            onProgress(0.85)
-            let readyStatus = try await performImportLocalModelPack(from: stagingURL, copyFiles: true)
-            onProgress(1.0)
+            reportProgress(0.85, stage: "Installing BioCLIP model pack")
+            let readyStatus = try await performImportLocalModelPack(
+                from: stagingURL,
+                copyFiles: true,
+                progressRange: 0.85...0.98
+            )
+            reportProgress(1.0)
             return readyStatus
         } catch {
             currentStatus = .failed(error.localizedDescription)
@@ -952,7 +993,8 @@ public actor SpeciesModelPackManager {
     private func downloadAndHashArtifact(
         _ artifact: SpeciesModelPackArtifact,
         to destinationURL: URL,
-        onBytesWritten: @Sendable (Int64) -> Void
+        stageLabel: String,
+        onBytesWritten: @Sendable (Int64) -> Double
     ) async throws -> String {
         try SpeciesNetworkSecurity.validateHTTPSURL(artifact.url)
 
@@ -975,7 +1017,8 @@ public actor SpeciesModelPackManager {
 
         let (tempURL, response) = try await withTaskCancellationHandler {
             for await written in progressStream {
-                onBytesWritten(written)
+                let clamped = onBytesWritten(written)
+                currentStatus = .installing(stage: stageLabel, progress: clamped)
             }
             return try await downloadTask.value
         } onCancel: {
@@ -1008,7 +1051,8 @@ public actor SpeciesModelPackManager {
         }
 
         if let fileSize {
-            onBytesWritten(fileSize)
+            let clamped = onBytesWritten(fileSize)
+            currentStatus = .installing(stage: stageLabel, progress: clamped)
         }
         return digestHex
     }
@@ -1016,7 +1060,17 @@ public actor SpeciesModelPackManager {
     /// Pre-scans a `.zip` archive via `/usr/bin/unzip` (Process arg array, zero shell interpolation)
     /// to reject Zip-Slip traversal, absolute paths, backslashes, symlinks, and special files BEFORE
     /// extracting with `/usr/bin/ditto`, then verifies every extracted path stays strictly inside `destinationDirectory`.
-    private nonisolated static func extractZipArchiveSafely(
+    ///
+    /// Supports `ditto -c -k --keepParent --norsrc` archives containing trailing-slash directory entries
+    /// (such as `part0.mlmodelc/`, `part0.mlmodelc/weights/`, `part0.mlmodelc/analytics/`).
+    ///
+    /// Args:
+    ///   zipURL: Local `.zip` archive URL to validate and extract.
+    ///   destinationDirectory: Destination folder into which archive entries are extracted.
+    ///
+    /// Throws:
+    ///   `SpeciesIDError.invalidModelPack` if the archive is empty, contains traversal/symlink/setuid entries, or fails extraction.
+    public nonisolated static func extractZipArchiveSafely(
         at zipURL: URL,
         into destinationDirectory: URL
     ) throws {
@@ -1053,8 +1107,9 @@ public actor SpeciesModelPackManager {
         let metaLines = metadataOutput.split(whereSeparator: \.isNewline).map(String.init)
         // Skip header ("Archive: ...", "Zip file size: ...") and trailing summary ("N files, ...%").
         for line in metaLines {
-            if line.hasPrefix("Archive:") || line.hasPrefix("Zip file size:") || line.hasSuffix("%") { continue }
+            if line.hasPrefix("Archive:") || line.hasPrefix("Zip file size:") { continue }
             guard let firstToken = line.split(separator: " ", maxSplits: 1).first else { continue }
+            if firstToken.allSatisfy(\.isNumber) && line.hasSuffix("%") { continue }
             let mode = String(firstToken)
             // Entry lines begin with Unix permission strings (e.g. "-rw-r--r--", "drwxr-xr-x", "lrwxr-xr-x").
             guard mode.count >= 4 else { continue }
@@ -1175,7 +1230,22 @@ public actor SpeciesModelPackManager {
         }
     }
 
-    private nonisolated static func copySupportingPackFiles(
+    /// Copies supporting model-pack files (`manifest.json`, `THIRD_PARTY_NOTICES.txt`, species embeddings,
+    /// taxonomy metadata, geo-prior, and negative-prompt JSONs) from `sourceDir` into `destinationDir`,
+    /// rejecting any symlinks escaping `sourceDir` and skipping `part*.mlmodelc` / `part*.mlpackage` bundles.
+    ///
+    /// Args:
+    ///   sourceDir: Source pack directory.
+    ///   destinationDir: Destination directory into which supporting files are copied.
+    ///   manifest: Optional decoded `SpeciesModelPackManifest` declaring explicit bank filenames.
+    ///
+    /// Returns:
+    ///   `true` if at least one species embeddings/taxonomy bank artifact was copied.
+    ///
+    /// Throws:
+    ///   `SpeciesIDError` or file I/O errors if validation or copying fails.
+    @discardableResult
+    public nonisolated static func copySupportingPackFiles(
         from sourceDir: URL,
         to destinationDir: URL,
         manifest: SpeciesModelPackManifest?
@@ -1185,10 +1255,12 @@ public actor SpeciesModelPackManager {
         let requiredSourcePrefix = canonicalSourcePath.hasSuffix("/") ? canonicalSourcePath : canonicalSourcePath + "/"
 
         // Validate any manifest-declared relative paths up front.
-        var explicitNames = Set<String>([Self.manifestFilename])
+        var explicitNames = Set<String>([Self.manifestFilename, Self.thirdPartyNoticesFilename])
+        var declaredBankNames = Set<String>()
         for rel in [manifest?.embeddingsFilename, manifest?.taxonomyFilename, manifest?.geoPriorFilename].compactMap({ $0 }) {
             let validatedURL = try SpeciesTaxonomyBank.validatedPackFileURL(relativePath: rel, in: sourceDir)
             explicitNames.insert(validatedURL.lastPathComponent)
+            declaredBankNames.insert(validatedURL.lastPathComponent)
         }
 
         let items = try fm.contentsOfDirectory(at: sourceDir, includingPropertiesForKeys: [.isSymbolicLinkKey])
@@ -1216,7 +1288,7 @@ public actor SpeciesModelPackManager {
             }
             try fm.copyItem(at: item, to: dst)
 
-            if name.contains("species") || name.contains("embedding") || name.contains("taxonomy") || isExplicitManifestFile {
+            if name.contains("species") || name.contains("embedding") || name.contains("taxonomy") || declaredBankNames.contains(name) {
                 copiedTaxonomyOrEmbeddings = true
             }
         }

@@ -815,6 +815,18 @@ public enum ModelPackStatus: Equatable, Sendable {
     }
 }
 
+/// Shared distribution constants for Kestrel's GitHub-hosted offline BioCLIP 2.5 model pack.
+public enum KestrelReleaseDefaults {
+    /// Default GitHub Releases tag hosting the compiled 4-part BioCLIP 2.5 Neural Engine pack.
+    public static let defaultModelPackReleaseTag = "models-bioclip25-v1"
+    /// Default HTTPS manifest URL for 1-click in-app model pack download.
+    public static let defaultModelPackManifestURL = URL(
+        string: "https://github.com/nekrutnikolai/kestrel/releases/download/models-bioclip25-v1/manifest.json"
+    )!
+    /// User-facing approximate download size shown in Settings and first-run prompts.
+    public static let defaultModelPackSizeLabel = "1.3 GB"
+}
+
 /// Supported strict opt-in online species verification providers (ADR-005).
 public enum OnlineVerifierKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case visionLLM = "Candidate-Grounded Vision-LLM (BYO Key)"

@@ -61,6 +61,7 @@ struct KestrelVerifyRunner {
             ("LiveSpeciesIDService Tier-0 fallback, padded-stride MLMultiArray & EXIF-stripped crop", testSpeciesIDContracts),
             ("OnlineSpeciesVerifier validation, NaN clamp, HTTPS/model guards & secret scrubbing", testOnlineSpeciesVerifierParsingAndSecretScrubbing),
             ("BioCLIP 2.5 Neural Engine pack zero-copy link & >=95% ANE placement", testBioCLIPNeuralEnginePack),
+            ("BioCLIP model pack release manifest, ditto zip extraction & THIRD_PARTY_NOTICES copy", testModelPackReleaseManifestAndNoticesCopy),
             ("PhotoKitLibraryExportService non-destructive disk export, IPTC & XMP sidecar", testNonDestructiveExport),
             ("MasterImageEncoder opaque RGB efficiency & EXIF 35mm/TZ round-trip", testMasterImageEncoderFormatAndEXIFRoundTrip),
             ("Focus Stack persistence/hydration & Jump to Source Frames", testFocusStackPersistenceHydrationAndJumpToSource),
@@ -1622,6 +1623,164 @@ struct KestrelVerifyRunner {
         }
         try expect(storagePath == packURL.standardizedFileURL.path, "Expected zero-copy link to \(packURL.path), got \(storagePath)")
         return String(format: "%@ ANE=%.0f%% zero-copy OK", version, aneFraction * 100.0)
+    }
+
+    /// Verifies GitHub Release model-pack defaults, `SpeciesModelPackManifest` Codable round-trip,
+    /// `ditto -c -k --keepParent --norsrc` safe extraction, and preservation of `THIRD_PARTY_NOTICES.txt`
+    /// and `negative_prompts.json` during supporting-file copy (100% offline, zero network).
+    static func testModelPackReleaseManifestAndNoticesCopy() async throws -> String {
+        // 1. Validate single-source-of-truth GitHub Release defaults & SpeciesModelPackManager convenience alias.
+        let defaultURL = KestrelReleaseDefaults.defaultModelPackManifestURL
+        let releaseTag = KestrelReleaseDefaults.defaultModelPackReleaseTag
+        try expect(defaultURL.scheme?.lowercased() == "https", "defaultModelPackManifestURL must use https:// (got \(defaultURL.absoluteString))")
+        try expect(defaultURL.absoluteString.contains("/releases/download/\(releaseTag)/manifest.json"), "defaultModelPackManifestURL must match release tag '\(releaseTag)'")
+        try expect(SpeciesModelPackManager.defaultManifestURL == defaultURL, "SpeciesModelPackManager.defaultManifestURL must mirror KestrelReleaseDefaults.defaultModelPackManifestURL")
+        try expect(!KestrelReleaseDefaults.defaultModelPackSizeLabel.isEmpty, "defaultModelPackSizeLabel must be non-empty")
+
+        // 2. Decode & round-trip a realistic GitHub Release SpeciesModelPackManifest JSON payload.
+        let baseURLString = "https://github.com/nekrutnikolai/kestrel/releases/download/\(releaseTag)"
+        let dummyHash = String(repeating: "a1b2c3d4", count: 8)
+        let manifestJSON = """
+        {
+          "version": "bioclip-2.5-vith14-fp16-v1",
+          "modelFamily": "bioclip-2.5-vith14",
+          "embeddingDimension": 1024,
+          "embeddingsFilename": "species_embeddings.fp16",
+          "taxonomyFilename": "species_taxonomy.json",
+          "geoPriorFilename": "geo_prior.json",
+          "artifacts": [
+            {
+              "filename": "part0.mlmodelc.zip",
+              "url": "\(baseURLString)/part0.mlmodelc.zip",
+              "sha256": "\(dummyHash)",
+              "byteSize": 314572800
+            },
+            {
+              "filename": "species_embeddings.fp16",
+              "url": "\(baseURLString)/species_embeddings.fp16",
+              "sha256": "\(dummyHash)",
+              "byteSize": 73728000
+            },
+            {
+              "filename": "species_taxonomy.json",
+              "url": "\(baseURLString)/species_taxonomy.json",
+              "sha256": "\(dummyHash)",
+              "byteSize": 4194304
+            },
+            {
+              "filename": "geo_prior.json",
+              "url": "\(baseURLString)/geo_prior.json",
+              "sha256": "\(dummyHash)",
+              "byteSize": 2097152
+            },
+            {
+              "filename": "negative_prompts.json",
+              "url": "\(baseURLString)/negative_prompts.json",
+              "sha256": "\(dummyHash)",
+              "byteSize": 8192
+            },
+            {
+              "filename": "THIRD_PARTY_NOTICES.txt",
+              "url": "\(baseURLString)/THIRD_PARTY_NOTICES.txt",
+              "sha256": "\(dummyHash)",
+              "byteSize": 2048
+            }
+          ]
+        }
+        """
+        let manifestData = Data(manifestJSON.utf8)
+        let decoded = try JSONDecoder().decode(SpeciesModelPackManifest.self, from: manifestData)
+        let reEncoded = try JSONEncoder().encode(decoded)
+        let roundTripped = try JSONDecoder().decode(SpeciesModelPackManifest.self, from: reEncoded)
+        try expect(roundTripped == decoded, "SpeciesModelPackManifest failed Codable round-trip")
+        try expect(decoded.version == "bioclip-2.5-vith14-fp16-v1", "Unexpected manifest version: \(decoded.version)")
+        try expect(decoded.artifacts?.count == 6, "Expected 6 manifest artifacts, got \(decoded.artifacts?.count ?? 0)")
+        let artifactNames = Set(decoded.artifacts?.map(\.filename) ?? [])
+        for required in [
+            "part0.mlmodelc.zip",
+            "species_embeddings.fp16",
+            "species_taxonomy.json",
+            "geo_prior.json",
+            "negative_prompts.json",
+            "THIRD_PARTY_NOTICES.txt"
+        ] {
+            try expect(artifactNames.contains(required), "Decoded manifest missing artifact '\(required)'")
+        }
+
+        // 3. Create a synthetic ditto-zipped part0.mlmodelc archive, verify safe extraction, and verify copySupportingPackFiles.
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("kestrel-pack-release-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let buildPartDir = tempDir.appendingPathComponent("build/part0.mlmodelc", isDirectory: true)
+        try fm.createDirectory(at: buildPartDir.appendingPathComponent("weights", isDirectory: true), withIntermediateDirectories: true)
+        try fm.createDirectory(at: buildPartDir.appendingPathComponent("analytics", isDirectory: true), withIntermediateDirectories: true)
+        try Data("coreml-header".utf8).write(to: buildPartDir.appendingPathComponent("coremldata.bin"))
+        try Data("program(1.3) {}".utf8).write(to: buildPartDir.appendingPathComponent("model.mil"))
+        try Data([0x01, 0x02, 0x03, 0x04]).write(to: buildPartDir.appendingPathComponent("weights/weight.bin"))
+        try Data("analytics-header".utf8).write(to: buildPartDir.appendingPathComponent("analytics/coremldata.bin"))
+
+        let zipURL = tempDir.appendingPathComponent("part0.mlmodelc.zip")
+        let dittoProc = Process()
+        dittoProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        dittoProc.arguments = ["-c", "-k", "--keepParent", "--norsrc", buildPartDir.path, zipURL.path]
+        try dittoProc.run()
+        dittoProc.waitUntilExit()
+        try expect(dittoProc.terminationStatus == 0, "Synthetic ditto zip creation failed with status \(dittoProc.terminationStatus)")
+
+        let zipSHA256 = try SpeciesModelPackManager.sha256Hex(ofFileAt: zipURL)
+        try expect(zipSHA256.count == 64, "Expected 64-char SHA-256 for part0.mlmodelc.zip, got \(zipSHA256.count)")
+
+        let stagingDir = tempDir.appendingPathComponent("staging", isDirectory: true)
+        let installedDir = tempDir.appendingPathComponent("installed", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: installedDir, withIntermediateDirectories: true)
+
+        try SpeciesModelPackManager.extractZipArchiveSafely(at: zipURL, into: stagingDir)
+        for rel in [
+            "part0.mlmodelc/coremldata.bin",
+            "part0.mlmodelc/model.mil",
+            "part0.mlmodelc/weights/weight.bin",
+            "part0.mlmodelc/analytics/coremldata.bin"
+        ] {
+            try expect(
+                fm.fileExists(atPath: stagingDir.appendingPathComponent(rel).path),
+                "extractZipArchiveSafely missing expected ditto entry '\(rel)'"
+            )
+        }
+
+        // Populate supporting pack files + an unrelated .txt file in stagingDir and verify copySupportingPackFiles.
+        let noticesText = "BioCLIP 2.5 (MIT) · iNaturalist Open Data (CC-BY)\n"
+        let negativePromptsText = "{\"prompts\":[\"blurry background\",\"rock\"]}\n"
+        try manifestData.write(to: stagingDir.appendingPathComponent("manifest.json"))
+        try Data(noticesText.utf8).write(to: stagingDir.appendingPathComponent("THIRD_PARTY_NOTICES.txt"))
+        try Data(negativePromptsText.utf8).write(to: stagingDir.appendingPathComponent("negative_prompts.json"))
+        try Data([0x00, 0x3C]).write(to: stagingDir.appendingPathComponent("species_embeddings.fp16"))
+        try Data("[]".utf8).write(to: stagingDir.appendingPathComponent("species_taxonomy.json"))
+        try Data("{}".utf8).write(to: stagingDir.appendingPathComponent("geo_prior.json"))
+        try Data("ignore me".utf8).write(to: stagingDir.appendingPathComponent("random_notes.txt"))
+
+        let copiedBank = try SpeciesModelPackManager.copySupportingPackFiles(
+            from: stagingDir,
+            to: installedDir,
+            manifest: decoded
+        )
+        try expect(copiedBank == true, "Expected copySupportingPackFiles to report copiedBank == true")
+
+        let copiedNotices = try String(contentsOf: installedDir.appendingPathComponent("THIRD_PARTY_NOTICES.txt"), encoding: .utf8)
+        let copiedNegatives = try String(contentsOf: installedDir.appendingPathComponent("negative_prompts.json"), encoding: .utf8)
+        try expect(copiedNotices == noticesText, "THIRD_PARTY_NOTICES.txt content mismatch after copy")
+        try expect(copiedNegatives == negativePromptsText, "negative_prompts.json content mismatch after copy")
+        try expect(fm.fileExists(atPath: installedDir.appendingPathComponent("manifest.json").path), "manifest.json missing after copy")
+        try expect(fm.fileExists(atPath: installedDir.appendingPathComponent("species_embeddings.fp16").path), "species_embeddings.fp16 missing after copy")
+        try expect(fm.fileExists(atPath: installedDir.appendingPathComponent("species_taxonomy.json").path), "species_taxonomy.json missing after copy")
+        try expect(fm.fileExists(atPath: installedDir.appendingPathComponent("geo_prior.json").path), "geo_prior.json missing after copy")
+        try expect(!fm.fileExists(atPath: installedDir.appendingPathComponent("random_notes.txt").path), "Unrelated .txt file should not be copied into installed pack")
+        try expect(!fm.fileExists(atPath: installedDir.appendingPathComponent("part0.mlmodelc").path), "copySupportingPackFiles must skip part*.mlmodelc bundles")
+
+        return "HTTPS tag=\(releaseTag), 6-artifact manifest round-trip, ditto zip extract & THIRD_PARTY_NOTICES.txt + negative_prompts.json copy OK"
     }
 
     /// Tests Focus Stack artifact persistence (`MergedMasterArtifactStore.persistFocusStackArtifacts`),

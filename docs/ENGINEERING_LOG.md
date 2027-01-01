@@ -241,6 +241,18 @@
     - GPU (Apple M2): Tier-1.5 `.bgra8Unorm` upload `11.70 ms`, `MTLCommandBuffer` shader `2.960 ms`, `VRAM = 27.0 / 18186 MB`.
     - ANE: **`MLComputePlan = 100.0% ANE`**, wildlife **`186.0 ms/photo`** (`5.38 photos/sec`, CPU `23.4 ms`, down from `258.8 ms/photo`), non-wildlife fast gate `105.8 ms/photo`, coarse scene tags `7.98 ms`.
 
+### 12.24 — Lean Drag-to-Applications `.dmg` & GitHub Release In-App Model Pack (`v0.2.0`)
+- **Added Distribution Scripts:**
+  - `scripts/package-model-release.sh`: Validates `dist/model-pack/` (including `SHA256SUMS`), archives `part0..3.mlmodelc` with `ditto -c -k --keepParent --norsrc`, validates each zip via `unzip -Z1` (zero `__MACOSX/` or traversal entries), copies supporting files including `negative_prompts.json` and `THIRD_PARTY_NOTICES.txt`, generates `dist/model-release/manifest.json` (`9` artifacts, `~981 MiB` compressed download) + `SHA256SUMS`, and supports `--publish` via `gh release create models-bioclip25-v1`.
+  - `scripts/build-dmg.sh`: Builds a lean `Kestrel.app` (`KESTREL_MODEL_PACK_DIR="/nonexistent"`), creates compressed `UDZO` `dist/Kestrel-0.2.0-arm64.dmg` with an `/Applications` symlink, supports optional Developer ID signing & notarization env hooks, and writes `Kestrel-0.2.0-arm64.dmg.sha256`.
+- **Shared Defaults & Pack Manager Hardening:**
+  - Added `KestrelReleaseDefaults` (`defaultModelPackReleaseTag = "models-bioclip25-v1"`, HTTPS `defaultModelPackManifestURL`, `defaultModelPackSizeLabel = "1.3 GB"`) in `KestrelContracts.swift`.
+  - Updated `SpeciesModelPackManager.copySupportingPackFiles` to explicitly copy `THIRD_PARTY_NOTICES.txt` without widening `.txt` matching, tightened `unzip -Z -s` summary-line skip validation, enforced strict monotonic `[0.0, 1.0]` progress across download (`0.05..0.80`) and install (`0.85..0.98`), and verified `ditto` zip extraction cleanly.
+- **In-App 1-Click Download & First-Run Prompt:**
+  - Added **Download Wildlife Model (1.3 GB)** button, collapsed **Advanced: Custom Manifest URL** disclosure (strictly `https://`), live progress + Cancel in Settings (`ExportAndModelSettingsViews.swift`) and unified toolbar Activity Ring (`KestrelRootView.swift`), plus a root `.alert` prompt when clicking **Identify Wildlife** without a model installed.
+- **Verification (Apple M2, Release `-O`, `--require-gpu --require-ane`):**
+  - `KestrelVerify`: **`29 passed, 0 skipped, 0 failed`** (including new `testModelPackReleaseManifestAndNoticesCopy` check); 100k `Δmem = +91.4 MB`, scrub `p50 = 0.07 ms` / `p99 = 1.36 ms`, search max `10.68 ms`, GPU `11.69 ms` upload / `2.958 ms` shader, ANE **`100.0%`** / `161.4 ms/photo`.
+
 ---
 
 ## Sprint 11 (`ee5077d`, 2026-12-31) — Zero-Popup Staged Apple Photos Trash, Cursor-Anchored Zoom & Zero-Copy APFS RAW Staging
