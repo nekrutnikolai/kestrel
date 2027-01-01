@@ -921,12 +921,17 @@ public struct AppleRAWDecoder: RAWDecoder {
                 image = image.transformed(by: CGAffineTransform(translationX: -origin.x, y: -origin.y))
             }
 
+            let maxMetalDim = 16_384
+            let clampedMaxDim: Int
             if let maxDim = maxDimension, maxDim > 0 {
-                let maxSide = max(image.extent.width, image.extent.height)
-                if maxSide > CGFloat(maxDim) {
-                    let scale = CGFloat(maxDim) / maxSide
-                    image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-                }
+                clampedMaxDim = min(maxDim, maxMetalDim)
+            } else {
+                clampedMaxDim = maxMetalDim
+            }
+            let maxSide = max(image.extent.width, image.extent.height)
+            if maxSide > CGFloat(clampedMaxDim) {
+                let scale = CGFloat(clampedMaxDim) / maxSide
+                image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
             }
 
             let w = max(1, Int(image.extent.width.rounded()))

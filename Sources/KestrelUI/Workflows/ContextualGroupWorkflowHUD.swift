@@ -777,7 +777,8 @@ public final class ContextualWorkflowController {
                         masterID: masterID,
                         groupID: targetGroupID,
                         sourceAssetIDs: request.assets.map(\.id),
-                        result: result
+                        result: result,
+                        rootDirectory: state.artifactRootDirectory
                     ) {
                         let updatedResult = result.withPersistedArtifacts(
                             tilePyramidURL: persistedRecord.tilePyramidDir.map {

@@ -482,6 +482,7 @@ enum KestrelUIExperienceChecks {
 
         let harness = try HostedWindowHarness(services: services)
         defer { harness.teardown() }
+        harness.state.artifactRootDirectory = tempDir.appendingPathComponent("merged-artifacts", isDirectory: true)
         await harness.bootstrapAndActivateKeyHandling()
 
         let t0 = Date(timeIntervalSince1970: 1_760_200_000)
@@ -2448,6 +2449,7 @@ enum KestrelUIExperienceChecks {
 
         let harness = try HostedWindowHarness(services: services)
         defer { harness.teardown() }
+        harness.state.artifactRootDirectory = tempDir.appendingPathComponent("merged-artifacts", isDirectory: true)
         await harness.bootstrapAndActivateKeyHandling()
 
         // Build a 14-group fixture:
@@ -4558,7 +4560,67 @@ enum KestrelUIExperienceChecks {
                 "Expected compacted panorama to be excluded from manual re-export (got \(exportCounts))"
             )
 
-            // 11f. clearTilePyramids() frees heavy tiles/ while preserving lightweight alignment.png diagnostics.
+            // 11f. Verify automatic on-demand tile pyramid creation for pre-existing unlinked >8,192px panorama assets (§12.22).
+            final class MockPyramidBuilderRenderer: ImageRenderService, @unchecked Sendable {
+                private let lock = NSLock()
+                private var _buildCalls: Int = 0
+                private let image: CGImage
+                init(image: CGImage) { self.image = image }
+                func isHardwareAccelerated() -> Bool { true }
+                func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame? { nil }
+                func uploadPreview(_ cgImage: CGImage) async throws -> RenderedFrame {
+                    RenderedFrame(backendObject: cgImage, previewCGImage: cgImage, pixelWidth: cgImage.width, pixelHeight: cgImage.height, isFullSensor: false, tier: .thumbnail)
+                }
+                func decodeFrame(for asset: PhotoAsset, fullSensor: Bool, onDownloadProgress: (@Sendable (Double) -> Void)?) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
+                    _ = onDownloadProgress
+                    return (RenderedFrame(backendObject: image, previewCGImage: image, pixelWidth: image.width, pixelHeight: image.height, isFullSensor: fullSensor), nil, nil)
+                }
+                func buildTilePyramid(for asset: PhotoAsset, into directory: URL) async throws -> PanoramaTilePyramidManifest? {
+                    lock.withLock { _buildCalls += 1 }
+                    return try PanoramaTilePyramid.buildPyramid(from: image, into: directory, tileSize: 1_024, jpegQuality: 0.88)
+                }
+                func clearCaches() {}
+                var buildCalls: Int { lock.withLock { _buildCalls } }
+            }
+
+            let autoPyramidRoot = tempDir.appendingPathComponent("auto-pyramid-c20l", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: autoPyramidRoot) }
+            let autoRenderer = MockPyramidBuilderRenderer(image: ultraImage)
+            var autoServices = MockKestrelServices.make()
+            autoServices.imageRenderer = autoRenderer
+            autoServices.catalogProvider = { persistCatalog }
+            let autoState = KestrelAppState(services: autoServices)
+            defer { autoState.cancelAllBackgroundTasks() }
+            autoState.artifactRootDirectory = autoPyramidRoot
+
+            let legacyPanoAsset = PhotoAsset(
+                id: "legacy-km-tiff-43k",
+                filename: "RAW_2261_Panorama.tiff",
+                origin: .photoLibrary(localIdentifier: "LEGACY-KM-UUID"),
+                metadata: EXIFMetadata(pixelWidth: ultraW, pixelHeight: ultraH, isRAW: false)
+            )
+            let legacyGroup = PhotoGroup(id: "g-legacy-km", kind: .single, assetIDs: [legacyPanoAsset.id])
+            autoState.assets = [legacyPanoAsset]
+            autoState.groups = [legacyGroup]
+            autoState.selectGroup(legacyGroup)
+            await autoState.hydrateLinkedMergedMaster(forAssetID: legacyPanoAsset.id)
+
+            let autoLinked = autoState.activeLinkedMergedMasterForSelectedAsset()
+            try KestrelVerifyRunner.expect(
+                autoRenderer.buildCalls == 1
+                    && autoLinked?.tilePyramidDir != nil
+                    && autoLinked?.alignmentMapPath == nil
+                    && autoLinked?.pixelWidth == ultraW,
+                "Expected on-demand tile pyramid build for unlinked >8,192px asset (calls=\(autoRenderer.buildCalls), linked=\(String(describing: autoLinked?.tilePyramidDir)))"
+            )
+            // Second hydration must reuse cached SQLite/disk pyramid without rebuilding.
+            await autoState.hydrateLinkedMergedMaster(forAssetID: legacyPanoAsset.id)
+            try KestrelVerifyRunner.expect(
+                autoRenderer.buildCalls == 1,
+                "Expected cached on-demand pyramid to avoid duplicate rebuilds (calls=\(autoRenderer.buildCalls))"
+            )
+
+            // 11g. clearTilePyramids() frees heavy tiles/ while preserving lightweight alignment.png diagnostics.
             MergedMasterArtifactStore.clearTilePyramids(rootDirectory: pyramidTempRoot)
             try KestrelVerifyRunner.expect(
                 !FileManager.default.fileExists(atPath: persisted.tilePyramidDir ?? "")

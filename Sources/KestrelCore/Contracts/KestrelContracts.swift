@@ -963,9 +963,16 @@ public protocol ImageRenderService: Sendable {
     func trimCaches(targetBytes: Int)
     /// Returns live Apple Silicon GPU and `TextureCache` occupancy metrics for `Kestrel Help` diagnostics.
     func renderDiagnostics() -> KestrelRenderDiagnostics
+    /// Builds a disk-backed deep-zoom `PanoramaTilePyramidManifest` for an existing ultra-wide asset
+    /// (e.g., panoramas exported before tile pyramids were introduced), returning `nil` if unsupported.
+    func buildTilePyramid(for asset: PhotoAsset, into directory: URL) async throws -> PanoramaTilePyramidManifest?
 }
 
 public extension ImageRenderService {
+    func buildTilePyramid(for asset: PhotoAsset, into directory: URL) async throws -> PanoramaTilePyramidManifest? {
+        _ = (asset, directory)
+        return nil
+    }
     func renderDiagnostics() -> KestrelRenderDiagnostics {
         let accel = isHardwareAccelerated()
         return KestrelRenderDiagnostics(

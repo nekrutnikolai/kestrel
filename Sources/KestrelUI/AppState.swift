@@ -244,6 +244,9 @@ public final class KestrelAppState {
     public var linkedMergedMastersByExportedAssetID: [String: MergedMasterRecord] = [:]
     /// Persisted diagnostic and deep-zoom merged master records indexed by originating `PhotoGroup.id`.
     public var linkedMergedMastersByGroupID: [String: MergedMasterRecord] = [:]
+    /// Root directory backing disk-persisted panorama/focus-stack previews, diagnostics, and deep-zoom tiles.
+    public var artifactRootDirectory: URL = MergedMasterArtifactStore.defaultRootDirectory()
+    @ObservationIgnored private var inFlightPyramidAssetIDs: Set<String> = []
     @ObservationIgnored private var mergedArtifactImageCache: [String: CGImage] = [:]
     @ObservationIgnored private var mergedArtifactImageLRU: [String] = []
     @ObservationIgnored private var tilePyramidManifestCache: [String: PanoramaTilePyramidManifest] = [:]
@@ -939,17 +942,102 @@ public final class KestrelAppState {
             }
         }
 
-        guard let record = resolvedRecord else { return }
-        linkedMergedMastersByGroupID[record.sourceGroupID] = record
-        linkedMergedMastersByExportedAssetID[assetID] = record
-        if let exported = record.exportedAssetID, !exported.isEmpty {
-            linkedMergedMastersByExportedAssetID[exported] = record
-        }
-        for candidate in candidates {
-            linkedMergedMastersByExportedAssetID[candidate] = record
+        if let record = resolvedRecord {
+            linkedMergedMastersByGroupID[record.sourceGroupID] = record
+            linkedMergedMastersByExportedAssetID[assetID] = record
+            if let exported = record.exportedAssetID, !exported.isEmpty {
+                linkedMergedMastersByExportedAssetID[exported] = record
+            }
+            for candidate in candidates {
+                linkedMergedMastersByExportedAssetID[candidate] = record
+            }
+            await preloadArtifactImagesIfUncached(for: record)
         }
 
-        await preloadArtifactImagesIfUncached(for: record)
+        // Automatically generate a cached deep-zoom 1024 px tile pyramid on demand for ANY ultra-wide
+        // non-RAW image (> 8,192 px, such as pre-existing panoramas exported into "Kestrel Masters"
+        // before commit 6465f9f) so zooming stays razor-sharp at 1:1 native resolution.
+        let hasValidPyramid: Bool = {
+            guard let dir = resolvedRecord?.tilePyramidDir else { return false }
+            return PanoramaTilePyramidManifest.load(from: URL(fileURLWithPath: dir, isDirectory: true)) != nil
+        }()
+        if !hasValidPyramid,
+           let matchedAsset,
+           !matchedAsset.metadata.isRAW,
+           max(matchedAsset.metadata.pixelWidth ?? 0, matchedAsset.metadata.pixelHeight ?? 0) > 8_192,
+           !inFlightPyramidAssetIDs.contains(matchedAsset.id) {
+            inFlightPyramidAssetIDs.insert(matchedAsset.id)
+            defer { inFlightPyramidAssetIDs.remove(matchedAsset.id) }
+
+            let stableMasterID = resolvedRecord?.masterID ?? Self.stableArtifactFolderID(for: matchedAsset.id)
+            let masterDir = artifactRootDirectory.appendingPathComponent(stableMasterID, isDirectory: true)
+            let tilesDir = masterDir.appendingPathComponent("tiles", isDirectory: true)
+
+            let manifest: PanoramaTilePyramidManifest?
+            if let existingManifest = PanoramaTilePyramidManifest.load(from: tilesDir) {
+                manifest = existingManifest
+            } else {
+                if selectedAssetID == matchedAsset.id {
+                    showTransientHUD("Preparing 1:1 Deep-Zoom Tiles…")
+                }
+                do {
+                    try FileManager.default.createDirectory(at: masterDir, withIntermediateDirectories: true)
+                    manifest = try await services.imageRenderer.buildTilePyramid(for: matchedAsset, into: tilesDir)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    Self.logger.error("On-demand tile pyramid build failed for \(matchedAsset.id): \(error.localizedDescription)")
+                    return
+                }
+            }
+            guard let manifest else { return }
+
+            let exportedKey: String = {
+                if case let .photoLibrary(localID) = matchedAsset.origin { return localID }
+                return matchedAsset.id
+            }()
+            let previewPath = resolvedRecord?.displayPreviewPath ?? {
+                let candidate = masterDir.appendingPathComponent("preview.jpg", isDirectory: false)
+                return FileManager.default.fileExists(atPath: candidate.path) ? candidate.path : nil
+            }()
+            let updatedRecord = MergedMasterRecord(
+                masterID: stableMasterID,
+                sourceGroupID: resolvedRecord?.sourceGroupID ?? selectedGroupID ?? matchedAsset.id,
+                sourceAssetIDs: resolvedRecord?.sourceAssetIDs ?? [matchedAsset.id],
+                exportedAssetID: resolvedRecord?.exportedAssetID ?? exportedKey,
+                kind: .panorama,
+                projection: resolvedRecord?.projection ?? .cylindrical,
+                pixelWidth: manifest.width,
+                pixelHeight: manifest.height,
+                matchedFeatureCount: resolvedRecord?.matchedFeatureCount ?? 0,
+                fusedSliceCount: resolvedRecord?.fusedSliceCount ?? 0,
+                elapsedSeconds: resolvedRecord?.elapsedSeconds ?? 0.0,
+                alignmentMapPath: resolvedRecord?.alignmentMapPath,
+                coverageMapPath: resolvedRecord?.coverageMapPath,
+                displayPreviewPath: previewPath,
+                tilePyramidDir: tilesDir.path,
+                createdAt: resolvedRecord?.createdAt ?? Date()
+            )
+            linkedMergedMastersByGroupID[updatedRecord.sourceGroupID] = updatedRecord
+            linkedMergedMastersByExportedAssetID[matchedAsset.id] = updatedRecord
+            for candidate in candidates {
+                linkedMergedMastersByExportedAssetID[candidate] = updatedRecord
+            }
+            if let cat = try? await resolveCatalog() {
+                try? await cat.saveMergedMasterRecord(updatedRecord)
+            }
+            MergedMasterArtifactStore.enforceDiskQuota(
+                maxBytes: MergedMasterArtifactStore.maxDiskCacheBytes,
+                excludingMasterID: stableMasterID,
+                rootDirectory: artifactRootDirectory
+            )
+        }
+    }
+
+    private static func stableArtifactFolderID(for assetID: String) -> String {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let cleaned = assetID.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        return "auto-" + String(cleaned).prefix(96)
     }
 
     /// Hydrates persisted panorama artifacts (`preview.jpg`, `alignment.png`, and `tiles/` URL) for

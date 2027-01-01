@@ -193,6 +193,20 @@
   - **Repository License:** Added **[LICENSE](../LICENSE)** (`Kestrel Non-Commercial License 1.0`, `Copyright (c) 2026 Nikolai Nekrutenko`) and linked it from [README.md](../README.md).
 - **Verification:** `KestrelVerify` Check #20L exercises an `18,432 × 1,024` (`> 16,384 px`) `PanoramaTilePyramid` round-trip, `MergedMasterArtifactStore` relocation + `clearTilePyramids()` retention, `SidecarCatalog` `merged_masters` persistence across simulated album switch + fresh `KestrelAppState` hydration, native `true100PercentZoomScale() >= 14.0`, per-group `panoramaPreviewMode` isolation, and compacted export protection.
 
+### 12.22 On-Demand Deep-Zoom Tile Pyramids for Pre-Existing `> 8,192 px` Exports & `RAWDecoder` `16,384 px` Clamp
+- **Source:** `[User Observed]` (Screenshot showing a pre-existing `43,926 × 3,837` panorama inside `"Kestrel Masters"` still rendering blurry after `6465f9f` because `merged_masters` had `0` rows for exports created prior to `6465f9f`).
+- **Root Cause:**
+  1. Exports saved to `"Kestrel Masters"` **before** `6465f9f` had no `merged_masters` record or `tiles/` directory on disk, so opening them fell back to `RAWDecoder` + `MetalImageViewport` (`#4k` clamped to **`4,096 × 358 px`**).
+  2. Worse, when zooming in on a `43,926 × 3,837` non-RAW `.tiff`, `RAWDecoder.renderSourceToTextureAsync` passed `width = 43,926` straight into `MTLTextureDescriptor.texture2DDescriptor(...)`, exceeding Apple M2 Metal's `16,384 px` hardware texture limit and failing silently—leaving the canvas stuck on the tiny `336–358 px`-tall preview.
+  3. `KestrelVerify` Check #17 also wrote two tiny `6 KB` mock `preview.jpg` folders into the user's real `MergedArtifacts/` directory.
+- **How We Fixed It:**
+  - Added `ImageRenderService.buildTilePyramid(for:into:)` (`KestrelContracts.swift`, implemented in `LiveServicesWiring.swift`), which decodes any `> 8,192 px` non-RAW asset directly via uncached `CGImageSourceCreateImageAtIndex` and generates a cached `1,024 px` Display P3 `PanoramaTilePyramid`.
+  - Updated `KestrelAppState.hydrateLinkedMergedMaster(forAssetID:)` (`AppState.swift`) to automatically detect any `> 8,192 px` non-RAW image missing a valid `tiles/` pyramid (such as pre-existing `"Kestrel Masters"` exports), build & cache its pyramid once in the background (`"Preparing 1:1 Deep-Zoom Tiles…"`), save the `MergedMasterRecord` to SQLite, and promote the canvas immediately to `MetalTiledImageViewport` at true `1:1` native pixels.
+  - Clamped `RAWDecoder.renderSourceToTextureAsync` (`RAWDecoder.swift`) to `maxMetalDim = 16_384` so `#full` fallback never throws `textureAllocationFailed` on `> 16,384 px` images while tiles build.
+  - Added `KestrelAppState.artifactRootDirectory` and pointed Check #17 at `tempDir` (plus cleaned the 2 stale mock folders from `MergedArtifacts/`).
+  - Updated `exportedPanoramaMasterControls` (`ContextualGroupWorkflowHUD.swift`) so pre-existing exports without a recorded `alignment.png` show a clean resolution pill without a broken Alignment toggle.
+- **Verification:** Extended `KestrelVerify` Check #20L to verify automatic one-time `buildTilePyramid` generation and SQLite reuse on an unlinked `18,432 × 1,024` panorama asset.
+
 ---
 
 ## Sprint 11 (`ee5077d`, 2026-12-31) — Zero-Popup Staged Apple Photos Trash, Cursor-Anchored Zoom & Zero-Copy APFS RAW Staging

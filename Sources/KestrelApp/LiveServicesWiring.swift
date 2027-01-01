@@ -1236,6 +1236,80 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         }
     }
 
+    /// Builds a disk-backed deep-zoom `1024 px` Display P3 tile pyramid directly from a full-resolution
+    /// ultra-wide asset (such as pre-existing `> 8,192 px` panoramas stored in `"Kestrel Masters"` or local folders).
+    ///
+    /// Runs off `@MainActor` inside an `autoreleasepool` with uncached `ImageIO` reads so `16,384 px`
+    /// single-texture Metal limits never block true `1:1` zoom.
+    ///
+    /// Args:
+    ///   asset: Target ultra-wide non-RAW `PhotoAsset`.
+    ///   directory: Destination directory where `manifest.json` and `tiles/L<k>/` are written.
+    ///
+    /// Returns:
+    ///   The generated `PanoramaTilePyramidManifest`, or `nil` if the image fits within `8,192 px`.
+    func buildTilePyramid(for asset: PhotoAsset, into directory: URL) async throws -> PanoramaTilePyramidManifest? {
+        try Task.checkCancellation()
+        switch asset.origin {
+        case let .localFile(url):
+            return try await Task.detached(priority: .userInitiated) {
+                try Self.buildTilePyramidFromFileURL(url, into: directory)
+            }.value
+        case let .photoLibrary(localID):
+            let payload = try await photosService.loadOriginalPayload(
+                localIdentifier: localID,
+                preferRenderedEdits: true
+            )
+            defer {
+                if case let .rawFile(tempURL, _, _, _) = payload {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+            }
+            switch payload {
+            case let .rawFile(tempURL, _, _, _):
+                return try await Task.detached(priority: .userInitiated) {
+                    try Self.buildTilePyramidFromFileURL(tempURL, into: directory)
+                }.value
+            case let .imageData(data, _, _, _, _, _):
+                return try await Task.detached(priority: .userInitiated) {
+                    try Self.buildTilePyramidFromData(data, into: directory)
+                }.value
+            }
+        }
+    }
+
+    private static func buildTilePyramidFromFileURL(_ url: URL, into directory: URL) throws -> PanoramaTilePyramidManifest? {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+                  let fullImage = CGImageSourceCreateImageAtIndex(source, 0, options) else {
+                return nil
+            }
+            guard max(fullImage.width, fullImage.height) > 8_192 else {
+                return nil
+            }
+            try Task.checkCancellation()
+            return try PanoramaTilePyramid.buildPyramid(from: fullImage, into: directory, tileSize: 1_024, jpegQuality: 0.92)
+        }
+    }
+
+    private static func buildTilePyramidFromData(_ data: Data, into directory: URL) throws -> PanoramaTilePyramidManifest? {
+        try autoreleasepool {
+            try Task.checkCancellation()
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithData(data as CFData, options),
+                  let fullImage = CGImageSourceCreateImageAtIndex(source, 0, options) else {
+                return nil
+            }
+            guard max(fullImage.width, fullImage.height) > 8_192 else {
+                return nil
+            }
+            try Task.checkCancellation()
+            return try PanoramaTilePyramid.buildPyramid(from: fullImage, into: directory, tileSize: 1_024, jpegQuality: 0.92)
+        }
+    }
+
     /// Preempts speculative background neighbor prefetches for assets other than `assetID` so interactive
     /// Loupe zoom and selection decodes never queue behind a neighbor's multi-hundred-millisecond RAW demosaic.
     ///
