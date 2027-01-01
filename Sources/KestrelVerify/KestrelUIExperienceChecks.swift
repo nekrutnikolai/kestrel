@@ -4163,7 +4163,106 @@ enum KestrelUIExperienceChecks {
             }
         }
 
-        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + persistent CIContext + 2-stage Gallery lookahead + sort toggle + interactive zoom preemption + 4-group auto-save & preview-compacted retention) verified"
+        // 10. Verify Kestrel Help deep-linking, search filtering, `?` shortcuts sheet modal guard & GPU/preview cache reset (§12.18).
+        do {
+            final class CacheResetTrackingRenderer: ImageRenderService, @unchecked Sendable {
+                private let clearLock = OSAllocatedUnfairLock(initialState: 0)
+                private let img = MockKestrelServices.makePlaceholderImage(width: 64, height: 48, gray: 128)
+                func isHardwareAccelerated() -> Bool { true }
+                func cachedFrame(for asset: PhotoAsset, minimumTier: FrameQualityTier) -> RenderedFrame? { nil }
+                func uploadPreview(_ cgImage: CGImage) async throws -> RenderedFrame {
+                    RenderedFrame(backendObject: cgImage, previewCGImage: cgImage, pixelWidth: cgImage.width, pixelHeight: cgImage.height, isFullSensor: false, tier: .thumbnail)
+                }
+                func decodeFrame(
+                    for asset: PhotoAsset,
+                    fullSensor: Bool,
+                    onDownloadProgress: (@Sendable (Double) -> Void)?
+                ) async throws -> (frame: RenderedFrame, updatedMetadata: EXIFMetadata?, resolvedFilename: String?) {
+                    _ = onDownloadProgress
+                    let frame = RenderedFrame(backendObject: img, previewCGImage: img, pixelWidth: 64, pixelHeight: 48, isFullSensor: fullSensor)
+                    return (frame, nil, nil)
+                }
+                func clearCaches() {
+                    clearLock.withLock { $0 += 1 }
+                }
+                func clearCachesCallCount() -> Int {
+                    clearLock.withLock { $0 }
+                }
+            }
+
+            let cacheTrackingRenderer = CacheResetTrackingRenderer()
+            var helpServices = MockKestrelServices.make()
+            helpServices.imageRenderer = cacheTrackingRenderer
+            let helpState = KestrelAppState(services: helpServices)
+            defer { helpState.cancelAllBackgroundTasks() }
+
+            // 10a. All 8 topics registered and empty search returns all 8.
+            try KestrelVerifyRunner.expect(
+                KestrelHelpTopic.allCases.count == 8
+                    && KestrelHelpView.matchingTopics(for: "").count == 8,
+                "Expected 8 KestrelHelpTopic entries and unfiltered matchingTopics(for: \"\") == 8 (allCases=\(KestrelHelpTopic.allCases.count), emptySearch=\(KestrelHelpView.matchingTopics(for: "").count))"
+            )
+
+            // 10b. Keyword/content search filtering.
+            let boundaryWarpMatches = KestrelHelpView.matchingTopics(for: "Boundary Warp")
+            let naturalBokehMatches = KestrelHelpView.matchingTopics(for: "Natural bokeh")
+            let falconidaeMatches = KestrelHelpView.matchingTopics(for: "Falconidae")
+            try KestrelVerifyRunner.expect(
+                boundaryWarpMatches.contains(.panoramaStitching)
+                    && naturalBokehMatches.contains(.focusStacking)
+                    && falconidaeMatches.contains(.wildlifeSpeciesID),
+                "KestrelHelpView search filtering failed (Boundary Warp=\(boundaryWarpMatches), Natural bokeh=\(naturalBokehMatches), Falconidae=\(falconidaeMatches))"
+            )
+
+            // 10c. Contextual deep-linking and close state transitions.
+            helpState.openHelp(topic: .panoramaStitching, presentWindow: false)
+            try KestrelVerifyRunner.expect(
+                helpState.activeHelpTopic == .panoramaStitching
+                    && helpState.isHelpWindowPresented
+                    && helpState.helpWindowPresentationTrigger == 1,
+                "openHelp(.panoramaStitching) failed (topic=\(helpState.activeHelpTopic), presented=\(helpState.isHelpWindowPresented), trigger=\(helpState.helpWindowPresentationTrigger))"
+            )
+
+            helpState.openHelp(topic: .systemDiagnostics, presentWindow: false)
+            try KestrelVerifyRunner.expect(
+                helpState.activeHelpTopic == .systemDiagnostics
+                    && helpState.helpWindowPresentationTrigger == 2,
+                "openHelp(.systemDiagnostics) failed (topic=\(helpState.activeHelpTopic), trigger=\(helpState.helpWindowPresentationTrigger))"
+            )
+
+            helpState.closeHelpWindow()
+            try KestrelVerifyRunner.expect(
+                !helpState.isHelpWindowPresented,
+                "closeHelpWindow() failed to reset isHelpWindowPresented to false"
+            )
+
+            // 10d. `?` / `⌘/` Keyboard Shortcuts Cheat Sheet modal guard.
+            helpState.toggleKeyboardShortcutsSheet()
+            try KestrelVerifyRunner.expect(
+                helpState.showKeyboardShortcutsSheet && helpState.isAnyModalPopoverOpen,
+                "Expected toggleKeyboardShortcutsSheet() to open sheet and raise isAnyModalPopoverOpen"
+            )
+
+            helpState.toggleKeyboardShortcutsSheet()
+            try KestrelVerifyRunner.expect(
+                !helpState.showKeyboardShortcutsSheet && !helpState.isAnyModalPopoverOpen,
+                "Expected second toggleKeyboardShortcutsSheet() to close sheet and clear isAnyModalPopoverOpen"
+            )
+
+            // 10e. Diagnostics & 1-click Preview/GPU cache reset.
+            let diagnostics = helpState.services.imageRenderer.renderDiagnostics()
+            try KestrelVerifyRunner.expect(
+                diagnostics.textureCacheMaxBytes > 0,
+                "Expected renderDiagnostics().textureCacheMaxBytes > 0 (got \(diagnostics.textureCacheMaxBytes))"
+            )
+            helpState.resetPreviewAndGPUCaches()
+            try KestrelVerifyRunner.expect(
+                cacheTrackingRenderer.clearCachesCallCount() == 1,
+                "Expected resetPreviewAndGPUCaches() to invoke clearCaches() exactly once (got \(cacheTrackingRenderer.clearCachesCallCount()))"
+            )
+        }
+
+        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + persistent CIContext + 2-stage Gallery lookahead + sort toggle + interactive zoom preemption + 4-group auto-save & preview-compacted retention + Help/Shortcuts/Diagnostics) verified"
     }
 
     /// RGB & luminance summary computed over a centered image patch.

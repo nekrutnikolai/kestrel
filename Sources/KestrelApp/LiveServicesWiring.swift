@@ -486,6 +486,24 @@ final class LiveImageRenderAdapter: ImageRenderService, @unchecked Sendable {
         metalContext != nil
     }
 
+    /// Returns a thread-safe snapshot of live Apple Silicon Metal GPU and `TextureCache` telemetry.
+    ///
+    /// Surfaces hardware acceleration status and Unified Memory texture occupancy inside
+    /// `Kestrel Help → System & Memory Diagnostics` per Apple's Human Interface Guidelines
+    /// (`https://developer.apple.com/design/human-interface-guidelines`).
+    ///
+    /// Returns:
+    ///   A `KestrelRenderDiagnostics` snapshot reflecting the active GPU device and resident cache metrics.
+    public func renderDiagnostics() -> KestrelRenderDiagnostics {
+        KestrelRenderDiagnostics(
+            gpuDeviceName: metalContext?.device.name ?? "CoreGraphics CPU Fallback",
+            isHardwareAccelerated: isHardwareAccelerated(),
+            textureCacheBytes: textureCache.currentBytes,
+            textureCacheMaxBytes: textureCache.maxByteLimit,
+            textureCacheEntryCount: textureCache.count
+        )
+    }
+
     /// Synchronously probes `TextureCache` in `< 20 µs` across `#full`, `#4k`, and `#scrub` tiers.
     ///
     /// Args:

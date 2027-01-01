@@ -272,6 +272,42 @@ struct KestrelApp: App {
                         || appState.isCommittingStagedDeletions
                 )
             }
+
+            CommandGroup(replacing: .help) {
+                Button("Kestrel Help") {
+                    appState.openHelp(topic: nil)
+                }
+                .keyboardShortcut("?", modifiers: [.command])
+
+                Button("Keyboard Shortcuts") {
+                    appState.toggleKeyboardShortcutsSheet()
+                }
+                .keyboardShortcut("/", modifiers: [.command])
+
+                Divider()
+
+                Button("Quick Triage & Staged Trash Guide") {
+                    appState.openHelp(topic: .quickTriage)
+                }
+
+                Button("Focus Stacking Guide") {
+                    appState.openHelp(topic: .focusStacking)
+                }
+
+                Button("Panorama Stitching Guide") {
+                    appState.openHelp(topic: .panoramaStitching)
+                }
+
+                Button("Wildlife & Plant ID Guide") {
+                    appState.openHelp(topic: .wildlifeSpeciesID)
+                }
+
+                Divider()
+
+                Button("System & Memory Diagnostics…") {
+                    appState.openHelp(topic: .systemDiagnostics)
+                }
+            }
         }
 
         Settings {

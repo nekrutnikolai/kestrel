@@ -358,6 +358,23 @@ public final class KestrelAppState {
             refreshModalPopoverState()
         }
     }
+    /// Whether the modal Keyboard Shortcuts Cheat Sheet (`?` / `⌘/`) is currently presented.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines/offering-help).
+    public var showKeyboardShortcutsSheet: Bool = false {
+        didSet {
+            refreshModalPopoverState()
+        }
+    }
+    /// Currently selected topic inside the native `Kestrel Help` reference window.
+    public var activeHelpTopic: KestrelHelpTopic = .quickTriage
+    /// Live search query filtering topics and cards inside `Kestrel Help`.
+    public var helpSearchQuery: String = ""
+    /// Whether the `Kestrel Help` utility window is currently open.
+    public var isHelpWindowPresented: Bool = false
+    /// Monotonic counter incremented each time `openHelp(topic:presentWindow:)` is invoked.
+    public var helpWindowPresentationTrigger: Int = 0
     public var isAnyModalPopoverOpen: Bool = false
 
     func refreshModalPopoverState() {
@@ -365,7 +382,58 @@ public final class KestrelAppState {
             || showWildlifeProgressPopover
             || showBackgroundMergesPopover
             || showStagedTrashPopover
+            || showKeyboardShortcutsSheet
             || InspectorSpeciesController.shared(for: self).isSpeciesPopoverPresented
+    }
+
+    /// Opens the native `Kestrel Help` reference window, optionally deep-linking to a specific topic.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines/offering-help) by dismissing
+    /// transient shortcut sheets before surfacing the searchable non-modal Help window.
+    ///
+    /// Args:
+    ///   topic: Optional `KestrelHelpTopic` to select when presenting the Help window.
+    ///   presentWindow: When `true`, brings the standalone `Kestrel Help` window to the front.
+    public func openHelp(topic: KestrelHelpTopic? = nil, presentWindow: Bool = true) {
+        if showKeyboardShortcutsSheet {
+            showKeyboardShortcutsSheet = false
+        }
+        if let topic {
+            activeHelpTopic = topic
+        }
+        isHelpWindowPresented = true
+        helpWindowPresentationTrigger &+= 1
+        if presentWindow {
+            KestrelHelpWindowManager.shared.present(state: self)
+        }
+    }
+
+    /// Closes the standalone `Kestrel Help` utility window and clears its presentation flag.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines/offering-help).
+    public func closeHelpWindow() {
+        isHelpWindowPresented = false
+        KestrelHelpWindowManager.shared.close()
+    }
+
+    /// Toggles the modal Keyboard Shortcuts Cheat Sheet (`?` / `⌘/`).
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines/offering-help).
+    public func toggleKeyboardShortcutsSheet() {
+        showKeyboardShortcutsSheet.toggle()
+    }
+
+    /// Purges transient decoded image caches and Metal GPU preview textures, then confirms with a HUD toast.
+    ///
+    /// Useful from `System & Memory Diagnostics` inside `Kestrel Help` per Apple's Human Interface
+    /// Guidelines (https://developer.apple.com/design/human-interface-guidelines/offering-help).
+    public func resetPreviewAndGPUCaches() {
+        services.imageRenderer.clearCaches()
+        services.photoSource.trimTransientCaches(keepFocusedOnly: false)
+        showTransientHUD("Preview & GPU Caches Cleared")
     }
 
     /// Requests keyboard focus in the top-toolbar `NSSearchField` (`⌘F`).
@@ -379,7 +447,11 @@ public final class KestrelAppState {
         if isSearchFieldFocused {
             isSearchFieldFocused = false
         }
-        for win in NSApplication.shared.windows where win.level == .normal && win.title != "Settings" {
+        for win in NSApplication.shared.windows
+        where win.level == .normal
+            && win.title != "Settings"
+            && win.title != "Kestrel Help"
+            && win.identifier?.rawValue != "kestrel-help" {
             if let responder = win.firstResponder,
                responder is NSText || responder is NSTextView {
                 win.makeFirstResponder(nil)
@@ -1278,6 +1350,24 @@ public final class KestrelAppState {
     }
 
     private func handleKeyDownEvent(_ event: NSEvent) -> Bool {
+        if let window = event.window,
+           window.title == "Kestrel Help"
+               || window.identifier?.rawValue == "kestrel-help" {
+            return false
+        }
+
+        if showKeyboardShortcutsSheet {
+            let mods = event.modifierFlags.intersection([.command, .control, .option])
+            if mods.isEmpty,
+               event.keyCode == 53
+                   || event.characters == "?"
+                   || event.charactersIgnoringModifiers == "?" {
+                showKeyboardShortcutsSheet = false
+                return true
+            }
+            return false
+        }
+
         if showExportPopover
             || showWildlifeProgressPopover
             || showStagedTrashPopover
@@ -1293,7 +1383,9 @@ public final class KestrelAppState {
             if window.level != .normal { return false }
             if window.className.contains("Popover") { return false }
             if window.title == "Settings"
-                || window.identifier?.rawValue.contains("Settings") == true {
+                || window.identifier?.rawValue.contains("Settings") == true
+                || window.title == "Kestrel Help"
+                || window.identifier?.rawValue == "kestrel-help" {
                 return false
             }
             if let responder = window.firstResponder,
@@ -1324,6 +1416,14 @@ public final class KestrelAppState {
                 return true
             }
             return false
+        }
+
+        // Bare `?` (or `⇧/`) toggles the Keyboard Shortcuts Cheat Sheet even on the empty welcome screen.
+        if (shortcutMods.isEmpty || shortcutMods == [.shift]),
+           event.characters == "?"
+               || (shortcutMods == [.shift] && event.charactersIgnoringModifiers == "/") {
+            toggleKeyboardShortcutsSheet()
+            return true
         }
 
         // Shift+Command+Delete (`⇧⌘⌫` / `⇧⌘⌦`) stages any remaining rejected photos and commits all

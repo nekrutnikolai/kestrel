@@ -178,3 +178,14 @@ Accessible via **`Insights` (`⌘3`)** in the centered toolbar switcher and auto
 - **Explicitly Cut (Audit Exclusions):**
   - Cut shutter-speed, aperture, and ISO charts (vanity telemetry that rarely informs decisions).
   - Cut raw frame-count species charts (skewed by high-FPS bursts), time-of-day heatmaps, file-size/storage donuts, and RGB histograms.
+
+---
+
+## 9. Help, Discoverability & System Diagnostics
+
+Aligned with [Apple's Human Interface Guidelines — Offering Help](https://developer.apple.com/design/human-interface-guidelines/offering-help), Kestrel keeps the main canvas calm and clutter-free while layering progressive, searchable guidance across four surfaces:
+
+1. **`Help → Kestrel Help` (`⌘?`) Reference Window:** A native macOS reference window organized into 8 searchable `KestrelHelpTopic` sections—**Quick Triage & Staged Trash**, **Loupe, 1:1 Zoom & Compare**, **Focus Stacking**, **Panorama Stitching**, **Wildlife & Plant ID**, **Apple Photos & Kestrel Masters**, **Keyboard Shortcuts**, and **System & Memory Diagnostics**—with instant keyword and content filtering (e.g., `"Boundary Warp"`, `"Natural bokeh"`, `"Falconidae"`).
+2. **`?` / `⌘/` Mode-Aware Keyboard Shortcuts Cheat Sheet:** A lightweight on-demand overlay summarizing shortcuts relevant to the active workspace without crowding toolbar or HUD chrome. Opening the cheat sheet raises `isAnyModalPopoverOpen`, suppressing single-key culling and bare `⌫` deletion until dismissed.
+3. **Three Zero-Clutter Contextual `?` Deep-Links:** Compact `?` buttons placed only where domain concepts deserve quick explanation—inside the **Panorama `Adjust` popover**, the **Focus Stack HUD**, and **Wildlife Model Settings**—jump directly to the matching `KestrelHelpTopic` section via `openHelp(topic:)`.
+4. **Live Apple Silicon Diagnostics (`System & Memory Diagnostics`):** Read-only telemetry (`KestrelRenderDiagnostics`) surfacing GPU device name, Metal hardware acceleration status, live `TextureCache` usage vs. ceiling and entry count, Neural Engine model-pack readiness, and Unified Memory Watchdog state—paired with a 1-click **Reset Preview & GPU Caches** control (`resetPreviewAndGPUCaches()`).

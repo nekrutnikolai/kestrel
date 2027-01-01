@@ -116,6 +116,9 @@ public struct KestrelRootView: View {
         .onDrop(of: [.fileURL], isTargeted: $state.isDropTargeted) { providers in
             handleDrop(providers)
         }
+        .sheet(isPresented: $state.showKeyboardShortcutsSheet) {
+            KestrelKeyboardShortcutsSheetView(state: state)
+        }
         .task {
             await state.bootstrap()
         }

@@ -41,7 +41,7 @@ public final class TextureCache: @unchecked Sendable {
 
     public let maxBytes: Int
     private let lock = NSLock()
-    private var currentBytes: Int = 0
+    private var residentBytes: Int = 0
     private var clock: UInt64 = 0
     private var entries: [String: Entry] = [:]
     private var pressureSource: DispatchSourceMemoryPressure?
@@ -76,12 +76,40 @@ public final class TextureCache: @unchecked Sendable {
         pressureSource?.cancel()
     }
 
-    /// Total estimated bytes currently retained in the cache.
+    /// Thread-safe snapshot of the current resident GPU texture footprint in bytes.
+    ///
+    /// Tracks Unified Memory texture residency under the internal lock for live diagnostics
+    /// per Apple's Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`).
+    ///
+    /// Returns:
+    ///   Estimated resident GPU texture bytes currently retained in the cache.
+    public var currentBytes: Int {
+        lock.withLock { residentBytes }
+    }
+
+    /// Configured GPU texture memory ceiling in bytes (for example, `384 MiB`).
+    ///
+    /// Surfaces the active Unified Memory budget alongside `currentBytes` and `count`
+    /// per Apple's Human Interface Guidelines (`https://developer.apple.com/design/human-interface-guidelines`).
+    ///
+    /// Returns:
+    ///   Maximum configured GPU texture cache byte limit.
+    public var maxByteLimit: Int {
+        maxBytes
+    }
+
+    /// Total estimated bytes currently retained in the cache (alias of `currentBytes`).
+    ///
+    /// Returns:
+    ///   Estimated resident GPU texture bytes currently retained in the cache.
     public var usedBytes: Int {
-        lock.withLock { currentBytes }
+        currentBytes
     }
 
     /// Number of textures currently retained in the cache.
+    ///
+    /// Returns:
+    ///   Thread-safe count of resident cached texture entries.
     public var count: Int {
         lock.withLock { entries.count }
     }
@@ -112,12 +140,12 @@ public final class TextureCache: @unchecked Sendable {
         lock.withLock {
             let bytes = Self.estimatedByteSize(for: texture.texture)
             if let existing = entries.removeValue(forKey: key) {
-                currentBytes -= existing.byteSize
+                residentBytes -= existing.byteSize
             }
 
             clock &+= 1
             entries[key] = Entry(texture: texture, byteSize: bytes, lastAccess: clock)
-            currentBytes += bytes
+            residentBytes += bytes
             evictIfNeededLocked(targetBytes: maxBytes, keeping: key)
         }
     }
@@ -129,7 +157,7 @@ public final class TextureCache: @unchecked Sendable {
     public func remove(for key: String) {
         lock.withLock {
             if let existing = entries.removeValue(forKey: key) {
-                currentBytes -= existing.byteSize
+                residentBytes -= existing.byteSize
             }
         }
     }
@@ -150,7 +178,7 @@ public final class TextureCache: @unchecked Sendable {
         lock.withLock {
             evictIfNeededLocked(targetBytes: clampedTarget, keeping: nil)
             if entries.isEmpty {
-                currentBytes = 0
+                residentBytes = 0
             }
         }
     }
@@ -159,7 +187,7 @@ public final class TextureCache: @unchecked Sendable {
     public func removeAll() {
         lock.withLock {
             entries.removeAll()
-            currentBytes = 0
+            residentBytes = 0
         }
     }
 
@@ -184,14 +212,14 @@ public final class TextureCache: @unchecked Sendable {
     }
 
     private func evictIfNeededLocked(targetBytes: Int, keeping protectedKey: String?) {
-        while currentBytes > targetBytes && entries.count > (protectedKey == nil ? 0 : 1) {
+        while residentBytes > targetBytes && entries.count > (protectedKey == nil ? 0 : 1) {
             guard let oldest = entries
                 .filter({ $0.key != protectedKey })
                 .min(by: { $0.value.lastAccess < $1.value.lastAccess }) else {
                 break
             }
             entries.removeValue(forKey: oldest.key)
-            currentBytes -= oldest.value.byteSize
+            residentBytes -= oldest.value.byteSize
         }
     }
 

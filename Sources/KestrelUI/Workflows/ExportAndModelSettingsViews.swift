@@ -630,6 +630,11 @@ public struct WildlifeModelSettingsSection: View {
                     }
                     Spacer()
                     statusBadge
+                    KestrelContextualHelpButton(
+                        topic: .wildlifeSpeciesID,
+                        state: state,
+                        tooltip: "Learn how Offline Neural Engine Wildlife & Plant ID works"
+                    )
                 }
 
                 if case let .installing(_, progress) = state.modelPackStatus {

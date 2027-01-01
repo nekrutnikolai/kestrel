@@ -22,6 +22,104 @@ public enum WorkspaceMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Sections inside the native macOS `Kestrel Help` reference window (`Help → Kestrel Help` / `⌘?`),
+/// designed per Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines/offering-help).
+public enum KestrelHelpTopic: String, CaseIterable, Identifiable, Codable, Sendable {
+    case quickTriage = "Quick Triage & Staged Trash"
+    case loupeAndCompare = "Loupe, 1:1 Zoom & Compare"
+    case focusStacking = "Focus Stacking"
+    case panoramaStitching = "Panorama Stitching"
+    case wildlifeSpeciesID = "Wildlife & Plant ID"
+    case storageAndMasters = "Apple Photos & Kestrel Masters"
+    case keyboardShortcuts = "Keyboard Shortcuts"
+    case systemDiagnostics = "System & Memory Diagnostics"
+
+    public var id: String { rawValue }
+
+    /// SF Symbol displayed in the `Kestrel Help` sidebar and topic headers.
+    public var systemImage: String {
+        switch self {
+        case .quickTriage: return "checkmark.seal"
+        case .loupeAndCompare: return "plus.magnifyingglass"
+        case .focusStacking: return "camera.metering.multispot"
+        case .panoramaStitching: return "pano.fill"
+        case .wildlifeSpeciesID: return "sparkles"
+        case .storageAndMasters: return "photo.stack"
+        case .keyboardShortcuts: return "command"
+        case .systemDiagnostics: return "cpu"
+        }
+    }
+
+    /// Concise one-line summary shown beneath the topic title.
+    public var subtitle: String {
+        switch self {
+        case .quickTriage:
+            return "Single-key culling, Keep Only This burst pruning, and single-prompt Staged Apple Photos Trash."
+        case .loupeAndCompare:
+            return "Cursor-anchored 1:1 RAW inspection, two-finger trackpad panning, Focus Peaking, and synced 2-Up Compare."
+        case .focusStacking:
+            return "Guided-Filter Natural vs. Multi-Scale Detailed pyramid fusion, slice selection, and Source Coverage Maps."
+        case .panoramaStitching:
+            return "Full-sensor 2-pass column streaming, projections, Horizon & Boundary Warp, and Alignment & RANSAC Seams."
+        case .wildlifeSpeciesID:
+            return "100% Apple Neural Engine offline BioCLIP 2.5 identification, subject bounding boxes, and ⌘F biological search."
+        case .storageAndMasters:
+            return "Non-destructive RAW guarantees, WAL SQLite sidecar catalog, and automatic Kestrel Masters saving."
+        case .keyboardShortcuts:
+            return "Complete macOS keyboard reference across Gallery, Loupe, 2-Up Compare, and Insights."
+        case .systemDiagnostics:
+            return "Live Apple Silicon Metal GPU, Neural Engine pack, Unified Memory Watchdog, and cache controls."
+        }
+    }
+
+    /// Lowercase domain keywords enabling instant search filtering inside `Kestrel Help`.
+    public var searchKeywords: [String] {
+        switch self {
+        case .quickTriage:
+            return ["pick", "reject", "unflag", "favorite", "cull", "keep only this", "burst", "delete", "trash", "staged", "undo", "redo", "multi-select", "shift", "command"]
+        case .loupeAndCompare:
+            return ["loupe", "zoom", "1:1", "100%", "pinch", "pan", "trackpad", "compare", "2-up", "focus peaking", "raw", "scrub", "arrow keys"]
+        case .focusStacking:
+            return ["focus stack", "macro", "natural", "detailed", "depth map", "pyramid", "bokeh", "slice", "include", "split", "source map", "coverage"]
+        case .panoramaStitching:
+            return ["panorama", "stitch", "projection", "auto", "planar", "cylindrical", "spherical", "horizon", "boundary warp", "auto-crop", "alignment", "seams", "ransac", "not a pano", "resolution", "tiff"]
+        case .wildlifeSpeciesID:
+            return ["wildlife", "species", "animal", "bird", "plant", "family", "genus", "bioclip", "neural engine", "ane", "model pack", "bounding box", "identify", "search", "confidence"]
+        case .storageAndMasters:
+            return ["apple photos", "folder", "kestrel masters", "auto-save", "export", "heic", "tiff", "jpeg", "xmp", "non-destructive", "sqlite", "catalog"]
+        case .keyboardShortcuts:
+            return ["keyboard", "shortcut", "hotkey", "cheat sheet", "key", "escape", "delete", "space"]
+        case .systemDiagnostics:
+            return ["memory", "ram", "gpu", "metal", "ane", "cache", "texture", "watchdog", "diagnostics", "reset", "troubleshooting"]
+        }
+    }
+}
+
+/// Read-only snapshot of live Metal GPU and `TextureCache` telemetry surfaced in `Kestrel Help → System & Memory Diagnostics`
+/// without exposing `Metal` or `KestrelCompute` types to `KestrelUI`.
+public struct KestrelRenderDiagnostics: Sendable, Equatable {
+    public let gpuDeviceName: String
+    public let isHardwareAccelerated: Bool
+    public let textureCacheBytes: Int
+    public let textureCacheMaxBytes: Int
+    public let textureCacheEntryCount: Int
+
+    /// Creates a render diagnostics snapshot.
+    public init(
+        gpuDeviceName: String,
+        isHardwareAccelerated: Bool,
+        textureCacheBytes: Int,
+        textureCacheMaxBytes: Int,
+        textureCacheEntryCount: Int
+    ) {
+        self.gpuDeviceName = gpuDeviceName
+        self.isHardwareAccelerated = isHardwareAccelerated
+        self.textureCacheBytes = textureCacheBytes
+        self.textureCacheMaxBytes = textureCacheMaxBytes
+        self.textureCacheEntryCount = textureCacheEntryCount
+    }
+}
+
 /// Pure-domain representation of an Apple Photos album (decouples `KestrelUI` from `PhotoKit`).
 public struct LibraryAlbum: Identifiable, Hashable, Codable, Sendable {
     public let id: String
@@ -668,9 +766,21 @@ public protocol ImageRenderService: Sendable {
     func clearCaches()
     /// Trims GPU `TextureCache` down to `targetBytes` and clears Core Image intermediate render caches.
     func trimCaches(targetBytes: Int)
+    /// Returns live Apple Silicon GPU and `TextureCache` occupancy metrics for `Kestrel Help` diagnostics.
+    func renderDiagnostics() -> KestrelRenderDiagnostics
 }
 
 public extension ImageRenderService {
+    func renderDiagnostics() -> KestrelRenderDiagnostics {
+        let accel = isHardwareAccelerated()
+        return KestrelRenderDiagnostics(
+            gpuDeviceName: accel ? "Apple Silicon Metal GPU" : "CoreGraphics CPU Fallback",
+            isHardwareAccelerated: accel,
+            textureCacheBytes: 0,
+            textureCacheMaxBytes: 384 * 1024 * 1024,
+            textureCacheEntryCount: 0
+        )
+    }
     func prioritizeInteractiveDecode(for assetID: String) {
         _ = assetID
     }

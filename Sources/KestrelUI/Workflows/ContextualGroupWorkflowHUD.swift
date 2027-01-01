@@ -1447,20 +1447,28 @@ public struct ContextualGroupWorkflowHUD: View {
     }
 
     private func focusStackModePicker() -> some View {
-        Picker("Fusion Mode", selection: Binding(
-            get: { controller.focusStackMode },
-            set: { controller.focusStackMode = $0 }
-        )) {
-            ForEach(FocusStackMode.allCases) { mode in
-                Text(mode.rawValue).tag(mode)
+        HStack(spacing: 6) {
+            Picker("Fusion Mode", selection: Binding(
+                get: { controller.focusStackMode },
+                set: { controller.focusStackMode = $0 }
+            )) {
+                ForEach(FocusStackMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
             }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .frame(width: 132)
+            .help("Natural (Guided Depth Map: smooth single-slice bokeh) vs Detailed (Linear Pyramid: crisp crossing hairs & twigs)")
+            .accessibilityLabel("Focus stack fusion mode")
+
+            KestrelContextualHelpButton(
+                topic: .focusStacking,
+                state: state,
+                tooltip: "Learn about Natural vs. Detailed Focus Stacking & Source Coverage Map"
+            )
         }
-        .labelsHidden()
-        .pickerStyle(.segmented)
-        .controlSize(.small)
-        .frame(width: 132)
-        .help("Natural (Guided Depth Map: smooth single-slice bokeh) vs Detailed (Linear Pyramid: crisp crossing hairs & twigs)")
-        .accessibilityLabel("Focus stack fusion mode")
     }
 
     @ViewBuilder
@@ -1698,6 +1706,14 @@ public struct ContextualGroupWorkflowHUD: View {
                     .buttonStyle(.borderless)
                     .font(.caption)
                 }
+                KestrelContextualHelpButton(
+                    topic: .panoramaStitching,
+                    state: state,
+                    tooltip: "Learn about Projections, Horizon & Boundary Warp",
+                    onBeforeOpen: {
+                        controller.isPanoramaAdjustPopoverPresented = false
+                    }
+                )
             }
 
             VStack(alignment: .leading, spacing: 5) {
