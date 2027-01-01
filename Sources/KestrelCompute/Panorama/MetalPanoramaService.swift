@@ -663,9 +663,10 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
                         }
                         return ciContext.createCGImage(
                             ciImage,
-                            from: ciImage.extent,
+                            from: ciImage.extent.integral,
                             format: .RGBA16,
-                            colorSpace: displayP3
+                            colorSpace: displayP3,
+                            deferred: false
                         )
                     }
                     if let cg = decoded16Bit {

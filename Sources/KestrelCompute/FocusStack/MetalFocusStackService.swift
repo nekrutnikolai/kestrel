@@ -1309,7 +1309,8 @@ public final class MetalFocusStackService: FocusStackService, @unchecked Sendabl
                         img,
                         from: img.extent.integral,
                         format: .RGBA16,
-                        colorSpace: colorSpace
+                        colorSpace: colorSpace,
+                        deferred: false
                     )
                     ciContext.clearCaches()
                     return cg

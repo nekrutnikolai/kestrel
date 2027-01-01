@@ -249,11 +249,17 @@ enum LiveServicesFactory {
             .outputColorSpace: displayP3,
             .cacheIntermediates: false
         ])
+        // CRITICAL: `deferred: false` forces Core Image to eagerly demosaic and materialize all 16-bit
+        // pixels before `makeCGImageLoader`'s `defer` block deletes the temporary PhotoKit RAW clone file.
+        // Without `deferred: false`, `createCGImage` returns a lazy `CIImageProvider` on >4096px RAWs
+        // (`8192×5464` .CR3 / `7728×5152` .RAF) that fails with ENOENT (`[0, 0, 0, 65535]` black pixels)
+        // when `PanoramaTileBlender` later rasterizes the `CGImage` 1:1.
         let rendered = ciContext.createCGImage(
             output,
             from: output.extent.integral,
             format: .RGBA16,
-            colorSpace: displayP3
+            colorSpace: displayP3,
+            deferred: false
         )
         if let metalContext {
             metalContext.clearCoreImageCaches()

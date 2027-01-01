@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreImage
 import Foundation
 import ImageIO
 import KestrelCompute
@@ -818,7 +819,65 @@ struct KestrelVerifyRunner {
             "compactedForPreviewRetention() must mark isCompactedForPreview == true while preserving logical pixelWidth/pixelHeight"
         )
 
-        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight) + 12-frame tele \(teleRes.pixelWidth)x\(teleRes.pixelHeight) + 2-pass full-res \(fullResResult.pixelWidth)x\(fullResResult.pixelHeight) (8-bit \(fullResPreview.width)x\(fullResPreview.height) preview & compaction OK)"
+        // Regression test (§12.19): Verify eager `CIContext.createCGImage(..., deferred: false)` materializes
+        // >4096px images BEFORE temporary PhotoKit RAW clone files are deleted by `defer`, preventing lazy
+        // `CIImageProvider` ENOENT `[0, 0, 0, 65535]` black frames during 1:1 Stage 6 tile upload.
+        do {
+            let p3 = metalCtx?.displayP3ColorSpace ?? CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            let ciCtx = metalCtx?.ciContext ?? CIContext(options: [
+                .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3) ?? p3,
+                .outputColorSpace: p3,
+                .cacheIntermediates: false
+            ])
+            let tempFile = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kestrel-deferred-repro-\(UUID().uuidString).jpg")
+            defer { try? FileManager.default.removeItem(at: tempFile) }
+            try writeSyntheticJPEG(to: tempFile, width: 4608, height: 512, sharpPattern: true)
+
+            let eagerCG: CGImage? = autoreleasepool {
+                guard let ciImg = CIImage(contentsOf: tempFile) else { return nil }
+                let cg = ciCtx.createCGImage(
+                    ciImg,
+                    from: ciImg.extent.integral,
+                    format: .RGBA16,
+                    colorSpace: p3,
+                    deferred: false
+                )
+                ciCtx.clearCaches()
+                return cg
+            }
+            guard let eagerCG else {
+                throw CheckFailure(description: "Eager createCGImage(deferred: false) returned nil on 4608x512 temp image")
+            }
+            // Delete the backing file BEFORE drawing 1:1 (exact PhotoKit temp RAW clone lifecycle!).
+            try FileManager.default.removeItem(at: tempFile)
+
+            var rowSample = [UInt16](repeating: 0, count: eagerCG.width * 4)
+            let bi16 = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+            rowSample.withUnsafeMutableBytes { buf in
+                if let base = buf.baseAddress,
+                   let ctx = CGContext(
+                       data: base,
+                       width: eagerCG.width,
+                       height: 1,
+                       bitsPerComponent: 16,
+                       bytesPerRow: eagerCG.width * 8,
+                       space: p3,
+                       bitmapInfo: bi16.rawValue
+                   ) {
+                    ctx.draw(eagerCG, in: CGRect(x: 0, y: -256, width: eagerCG.width, height: eagerCG.height))
+                }
+            }
+            let maxLuma = stride(from: 0, to: rowSample.count, by: 4).reduce(UInt16(0)) { acc, idx in
+                max(acc, max(rowSample[idx], max(rowSample[idx + 1], rowSample[idx + 2])))
+            }
+            try expect(
+                maxLuma > 4_000,
+                "Post-temp-file-deletion 1:1 RGBA16 draw produced black pixels (maxLuma=\(maxLuma)); createCGImage must pass deferred: false!"
+            )
+        }
+
+        return "\(metalCtx != nil ? "Metal GPU" : "CPU") stitched 4-frame \(res.pixelWidth)x\(res.pixelHeight) + 12-frame tele \(teleRes.pixelWidth)x\(teleRes.pixelHeight) + 2-pass full-res \(fullResResult.pixelWidth)x\(fullResResult.pixelHeight) (8-bit \(fullResPreview.width)x\(fullResPreview.height) preview, compaction & eager-RAW OK)"
     }
 
     static func testSpeciesIDContracts() async throws -> String {
