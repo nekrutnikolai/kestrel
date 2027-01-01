@@ -597,7 +597,7 @@ private struct GallerySelectionScrollObserver: View {
 }
 
 /// Individual group card inside `GroupGalleryGridView` supporting 2-layer stack depth, hover-skimming,
-/// quiet keeper/reject indicators, and full VoiceOver semantics.
+/// quiet favorite indicators, and full VoiceOver semantics.
 private struct GroupGalleryTile: View {
     @Bindable var state: KestrelAppState
     let interaction: GalleryInteractionModel
@@ -615,9 +615,7 @@ private struct GroupGalleryTile: View {
         let displayedAsset = resolvedDisplayedAsset(isHovered: isHovered, fallback: primaryAsset)
         let displayedThumbnail = displayedAsset.flatMap { state.thumbnails[$0.id] }
             ?? primaryAsset.flatMap { state.thumbnails[$0.id] }
-        let hasPickedKeeper = memberAssets.contains { $0.pickState == .picked }
         let hasFavorite = memberAssets.contains { $0.isFavorite }
-        let isAllRejected = !memberAssets.isEmpty && memberAssets.allSatisfy { $0.pickState == .rejected }
 
         VStack(spacing: 0) {
             ZStack(alignment: .top) {
@@ -636,7 +634,6 @@ private struct GroupGalleryTile: View {
                                 isMultiSelected: isMultiSelecting && isSelected,
                                 isMultiFrame: isMultiFrame,
                                 isHovered: isHovered,
-                                hasPickedKeeper: hasPickedKeeper,
                                 hasFavorite: hasFavorite
                             )
                             .onContinuousHover(coordinateSpace: .local) { phase in
@@ -646,7 +643,6 @@ private struct GroupGalleryTile: View {
                     }
                     .padding(.top, 8)
             }
-            .opacity(isAllRejected ? 0.35 : 1.0)
         }
         .contentShape(Rectangle())
         .onTapGesture(count: 1) {
@@ -795,10 +791,7 @@ private struct GroupGalleryTile: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabelText(primaryAsset: primaryAsset))
         .accessibilityValue(
-            accessibilityValueText(
-                hasPickedKeeper: hasPickedKeeper,
-                isAllRejected: isAllRejected
-            )
+            accessibilityValueText(hasFavorite: hasFavorite)
         )
         .accessibilityHint("Click to select, Command-click or Shift-click to multi-select, double-click or press Return to open in Loupe")
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
@@ -846,7 +839,6 @@ private struct GroupGalleryTile: View {
         isMultiSelected: Bool,
         isMultiFrame: Bool,
         isHovered: Bool,
-        hasPickedKeeper: Bool,
         hasFavorite: Bool
     ) -> some View {
         ZStack {
@@ -900,25 +892,17 @@ private struct GroupGalleryTile: View {
                 .allowsHitTesting(false)
             }
 
-            // Bottom indicators: subtle pink heart on bottom-left when favorited; quiet green keeper dot on bottom-right.
-            if hasFavorite || hasPickedKeeper {
+            // Bottom-left subtle pink heart when favorited.
+            if hasFavorite {
                 VStack {
                     Spacer(minLength: 0)
                     HStack {
-                        if hasFavorite {
-                            Image(systemName: "heart.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(.pink)
-                                .padding(3.5)
-                                .background(Circle().fill(Color.black.opacity(0.68)))
-                        }
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.pink)
+                            .padding(3.5)
+                            .background(Circle().fill(Color.black.opacity(0.68)))
                         Spacer(minLength: 0)
-                        if hasPickedKeeper {
-                            Image(systemName: "checkmark.circle.fill")
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.green)
-                                .background(Circle().fill(Color.black.opacity(0.72)).padding(1))
-                        }
                     }
                 }
                 .padding(8)
@@ -1129,14 +1113,10 @@ private struct GroupGalleryTile: View {
         return parts.joined(separator: ", ")
     }
 
-    private func accessibilityValueText(hasPickedKeeper: Bool, isAllRejected: Bool) -> String {
+    private func accessibilityValueText(hasFavorite: Bool) -> String {
         var parts: [String] = []
-        if isAllRejected {
-            parts.append("All frames rejected")
-        } else if hasPickedKeeper {
-            parts.append("Contains picked keepers")
-        } else {
-            parts.append("Unflagged")
+        if hasFavorite {
+            parts.append("Contains favorites")
         }
         if let mergeJob = ContextualWorkflowController.shared(for: state).activeOrQueuedJob(forGroupID: group.id) {
             switch mergeJob.state {

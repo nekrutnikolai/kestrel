@@ -80,7 +80,7 @@ public struct ShootInsightsView: View {
 
     private func headerStrip(snapshot: ShootInsightsSnapshot) -> some View {
         HStack(alignment: .center, spacing: 10) {
-            Text(state.groupFilter == .picked ? "Picked Keepers Insights" : "Shoot Insights")
+            Text(state.groupFilter == .favorites ? "Favorites Insights" : "Shoot Insights")
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(.primary)
 

@@ -36,7 +36,18 @@ public struct KestrelRootView: View {
                 tx.disablesAnimations = true
                 tx.animation = nil
             }
-            .inspector(isPresented: $state.showInspector) {
+            .inspector(
+                isPresented: Binding(
+                    get: { state.showInspector && state.workspaceMode != .gallery },
+                    set: { newValue in
+                        if state.workspaceMode != .gallery {
+                            state.showInspector = newValue
+                        } else if !newValue {
+                            state.showInspector = false
+                        }
+                    }
+                )
+            ) {
                 InspectorView(state: state)
                     .inspectorColumnWidth(min: 255, ideal: 280, max: 350)
             }
@@ -76,7 +87,7 @@ public struct KestrelRootView: View {
                     } label: {
                         Label("Export", systemImage: "square.and.arrow.up")
                     }
-                    .help("Send Picks & Merged Masters to Apple Photos or Disk (⇧⌘E)")
+                    .help("Send Favorites & Merged Masters to Apple Photos or Disk (⇧⌘E)")
                     .popover(isPresented: $state.showExportPopover, arrowEdge: .bottom) {
                         ExportPicksPopoverView(state: state) {
                             state.showExportPopover = false
@@ -1004,7 +1015,7 @@ private struct ToolbarSearchField: NSViewRepresentable {
 
 private struct KestrelSidebarView: View {
     private static let sidebarSmartFilters: [GroupFilter] = [
-        .all, .favorites, .picked, .bursts, .focusStacks, .panoramas, .rejected
+        .all, .favorites, .bursts, .focusStacks, .panoramas
     ]
 
     @Bindable var state: KestrelAppState
@@ -1014,9 +1025,9 @@ private struct KestrelSidebarView: View {
             return true
         }
         switch filter {
-        case .all, .picked, .bursts, .focusStacks, .panoramas:
+        case .all, .bursts, .focusStacks, .panoramas:
             return true
-        case .favorites, .rejected, .singles:
+        case .favorites, .singles:
             return count > 0
         }
     }
@@ -1129,58 +1140,33 @@ private struct KestrelSidebarView: View {
             if !state.groups.isEmpty || state.stagedPhotoDeletionCount > 0 {
                 Section("Media Groups") {
                     if !state.groups.isEmpty {
-                        let rejectedPhotosCount = state.rejectedAssetCount
                         ForEach(Self.sidebarSmartFilters) { filter in
                             let count = state.groupCount(for: filter)
                             if shouldShowSidebarMediaGroupRow(filter, count: count) {
                                 let isSelected = state.groupFilter == filter
-                                HStack(spacing: 6) {
-                                    Button {
-                                        if filter == .all {
-                                            if state.groupFilter == .all {
-                                                state.clearAllFilters()
-                                            } else {
-                                                state.groupFilter = .all
-                                            }
+                                Button {
+                                    if filter == .all {
+                                        if state.groupFilter == .all {
+                                            state.clearAllFilters()
                                         } else {
-                                            state.groupFilter = isSelected ? .all : filter
+                                            state.groupFilter = .all
                                         }
-                                    } label: {
-                                        HStack {
-                                            Label(filter.rawValue, systemImage: filter.systemImage)
-                                                .fontWeight(isSelected ? .semibold : .regular)
-                                            Spacer()
-                                            Text("\(count)")
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .contentShape(Rectangle())
+                                    } else {
+                                        state.groupFilter = isSelected ? .all : filter
                                     }
-                                    .buttonStyle(.plain)
-
-                                    if filter == .rejected && rejectedPhotosCount > 0 {
-                                        Button {
-                                            state.deleteAllRejectedAssets(confirmLocalTrash: state.confirmLocalTrashWithDialog)
-                                        } label: {
-                                            Image(systemName: "trash")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .help("Delete \(rejectedPhotosCount) Rejected… (⇧⌫)")
-                                        .accessibilityLabel("Delete \(rejectedPhotosCount) Rejected")
+                                } label: {
+                                    HStack {
+                                        Label(filter.rawValue, systemImage: filter.systemImage)
+                                            .fontWeight(isSelected ? .semibold : .regular)
+                                        Spacer()
+                                        Text("\(count)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
                                     }
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(.plain)
                                 .listRowBackground(isSelected ? Color.accentColor.opacity(0.16) : Color.clear)
-                                .contextMenu {
-                                    if filter == .rejected && rejectedPhotosCount > 0 {
-                                        Button(role: .destructive) {
-                                            state.deleteAllRejectedAssets(confirmLocalTrash: state.confirmLocalTrashWithDialog)
-                                        } label: {
-                                            Label("Delete \(rejectedPhotosCount) Rejected…", systemImage: "trash")
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -1359,7 +1345,7 @@ private struct KestrelLoupeColumnView: View {
     private var canvasAccessibilityLabel: String {
         guard let asset = state.selectedAsset else { return "Empty photo canvas" }
         let format = asset.metadata.isRAW ? "Camera RAW" : "Image"
-        return "\(asset.filename), \(format), flag: \(asset.pickState.rawValue)"
+        return asset.isFavorite ? "\(asset.filename), \(format), favorited" : "\(asset.filename), \(format)"
     }
 }
 

@@ -26,8 +26,11 @@ public struct SearchSuggestionChip: Identifiable, Equatable, Hashable, Sendable 
 /// Pure-Swift, sub-millisecond multi-layer biological, vernacular, scene-tag, optical, and triage search engine.
 ///
 /// Supports natural queries like `"bird"`, `"plant"`, `"owl"`, `"raptor"`, `"flower"`, `"mountain"`,
-/// `"picked bird 600mm"`, `"Sony"`, `"favorite"`, or `"Falco sparverius"` across `Gallery`, `Loupe`, and `Insights`
+/// `"bird 600mm"`, `"Sony"`, `"favorite"`, or `"Falco sparverius"` across `Gallery`, `Loupe`, and `Insights`
 /// without coupling `KestrelUI` to Core ML or Vision frameworks.
+///
+/// Aligned with Apple's Human Interface Guidelines
+/// (https://developer.apple.com/design/human-interface-guidelines/search-fields) for responsive instant filtering.
 public enum PhotoSearchEngine {
     /// Parsed query token carrying its raw term plus expanded biological, family, and scene synonyms.
     public struct ParsedQueryToken: Equatable, Sendable {
@@ -37,6 +40,43 @@ public enum PhotoSearchEngine {
         public let matchingSceneTags: Set<String>
         public let focalMillimetersQuery: Double?
         public let isBiologicalTerm: Bool
+        public let rawIsASCII: Bool
+
+        public init(
+            raw: String,
+            matchingTaxonGroups: Set<String>,
+            matchingFamilies: Set<String>,
+            matchingSceneTags: Set<String>,
+            focalMillimetersQuery: Double?,
+            isBiologicalTerm: Bool
+        ) {
+            self.raw = raw
+            self.matchingTaxonGroups = matchingTaxonGroups
+            self.matchingFamilies = matchingFamilies
+            self.matchingSceneTags = matchingSceneTags
+            self.focalMillimetersQuery = focalMillimetersQuery
+            self.isBiologicalTerm = isBioFlag(isBiologicalTerm)
+            self.rawIsASCII = !raw.utf8.contains(where: { $0 >= 0x80 })
+        }
+    }
+
+    @inline(__always)
+    private static func isBioFlag(_ value: Bool) -> Bool { value }
+
+    private final class ParallelChunkBuffer<Element>: @unchecked Sendable {
+        var slots: [Element]
+        init(repeating initial: Element, count: Int) {
+            self.slots = Array(repeating: initial, count: count)
+        }
+    }
+
+    private struct ChipCountAccumulator: Sendable {
+        var bird: Int = 0
+        var plant: Int = 0
+        var mammal: Int = 0
+        var insect: Int = 0
+        var reptile: Int = 0
+        var favorite: Int = 0
     }
 
     // MARK: - Taxonomic & Vernacular Synonym Tables
@@ -230,10 +270,23 @@ public enum PhotoSearchEngine {
         return nil
     }
 
-    /// Zero-allocation ASCII/UTF-8 case-insensitive substring check (`haystack` contains `lowerNeedle`),
+    /// Returns `s` without allocating when all ASCII letters are already lowercase.
+    @inline(__always)
+    private static func lowercasedIfNeeded(_ s: String) -> String {
+        for b in s.utf8 where b >= 0x41 && b <= 0x5A {
+            return s.lowercased()
+        }
+        return s
+    }
+
+    /// Single-pass zero-allocation ASCII/UTF-8 case-insensitive substring check (`haystack` contains `lowerNeedle`),
     /// falling back to Foundation `.caseInsensitive` only when non-ASCII bytes are encountered.
     @inline(__always)
-    private static func containsCaseInsensitive(_ haystack: String, lowerNeedle: String) -> Bool {
+    private static func containsCaseInsensitive(
+        _ haystack: String,
+        lowerNeedle: String,
+        needleIsASCII: Bool = true
+    ) -> Bool {
         let needleUTF8 = lowerNeedle.utf8
         let needleCount = needleUTF8.count
         if needleCount == 0 { return true }
@@ -241,18 +294,7 @@ public enum PhotoSearchEngine {
         let hayCount = hayUTF8.count
         if hayCount < needleCount { return false }
 
-        var hasNonASCII = false
-        for b in needleUTF8 where b >= 0x80 {
-            hasNonASCII = true
-            break
-        }
-        if !hasNonASCII {
-            for b in hayUTF8 where b >= 0x80 {
-                hasNonASCII = true
-                break
-            }
-        }
-        if hasNonASCII {
+        if !needleIsASCII {
             return haystack.range(of: lowerNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
         }
 
@@ -261,6 +303,9 @@ public enum PhotoSearchEngine {
         var remaining = hayCount
         while remaining >= needleCount {
             var hb = hayUTF8[hStart]
+            if hb >= 0x80 {
+                return haystack.range(of: lowerNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+            }
             if hb >= 0x41 && hb <= 0x5A { hb &+= 32 }
             if hb == firstNeedle {
                 var hCur = hayUTF8.index(after: hStart)
@@ -268,6 +313,9 @@ public enum PhotoSearchEngine {
                 var matched = true
                 while nCur != needleUTF8.endIndex {
                     var cb = hayUTF8[hCur]
+                    if cb >= 0x80 {
+                        return haystack.range(of: lowerNeedle, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+                    }
                     if cb >= 0x41 && cb <= 0x5A { cb &+= 32 }
                     if cb != needleUTF8[nCur] {
                         matched = false
@@ -350,6 +398,24 @@ public enum PhotoSearchEngine {
         }
     }
 
+    @inline(__always)
+    private static func tokenEvaluationPriority(_ token: ParsedQueryToken) -> Int {
+        if token.focalMillimetersQuery != nil { return 0 }
+        switch token.raw {
+        case "burst", "bursts", "stack", "stacks", "focus", "focusstack", "bracket",
+             "pano", "panos", "panorama", "panoramas", "single", "singles",
+             "favorite", "favorites", "fav", "heart", "raw":
+            return 0
+        default:
+            return token.isBiologicalTerm ? 1 : 2
+        }
+    }
+
+    private static func orderedTokensForEvaluation(_ tokens: [ParsedQueryToken]) -> [ParsedQueryToken] {
+        guard tokens.count > 1 else { return tokens }
+        return tokens.sorted { tokenEvaluationPriority($0) < tokenEvaluationPriority($1) }
+    }
+
     /// Returns `true` when `query` includes a biological term (`"bird"`, `"plant"`, `"owl"`, `"Falconidae"`, etc.),
     /// allowing the UI to suggest scanning remaining unscanned groups when appropriate.
     public static func isBiologicalQuery(_ query: String) -> Bool {
@@ -373,11 +439,44 @@ public enum PhotoSearchEngine {
         assetsByID: [String: PhotoAsset],
         predictionsByAssetID: [String: SpeciesPrediction]
     ) -> [PhotoGroup] {
-        let tokens = parseQuery(query)
-        guard !tokens.isEmpty else { return groups }
-        return groups.filter { grp in
-            matchesGroup(grp, parsedTokens: tokens, assetsByID: assetsByID, predictionsByAssetID: predictionsByAssetID)
+        let parsed = parseQuery(query)
+        guard !parsed.isEmpty else { return groups }
+        let tokens = orderedTokensForEvaluation(parsed)
+
+        let total = groups.count
+        if total < 4_096 {
+            return groups.filter { grp in
+                matchesGroupOrdered(grp, orderedTokens: tokens, assetsByID: assetsByID, predictionsByAssetID: predictionsByAssetID)
+            }
         }
+
+        let chunkCount = 8
+        let chunkSize = (total + chunkCount - 1) / chunkCount
+        let chunkBuffer = ParallelChunkBuffer<[PhotoGroup]>(repeating: [], count: chunkCount)
+        DispatchQueue.concurrentPerform(iterations: chunkCount) { chunkIdx in
+            let start = chunkIdx * chunkSize
+            guard start < total else { return }
+            let end = min(total, start + chunkSize)
+            var localMatches: [PhotoGroup] = []
+            for i in start..<end {
+                let grp = groups[i]
+                if matchesGroupOrdered(grp, orderedTokens: tokens, assetsByID: assetsByID, predictionsByAssetID: predictionsByAssetID) {
+                    localMatches.append(grp)
+                }
+            }
+            chunkBuffer.slots[chunkIdx] = localMatches
+        }
+
+        var totalMatched = 0
+        for slot in chunkBuffer.slots {
+            totalMatched &+= slot.count
+        }
+        var combined: [PhotoGroup] = []
+        combined.reserveCapacity(totalMatched)
+        for slot in chunkBuffer.slots where !slot.isEmpty {
+            combined.append(contentsOf: slot)
+        }
+        return combined
     }
 
     /// Evaluates whether `group` satisfies every token in `parsedTokens` without allocating intermediate arrays.
@@ -388,14 +487,30 @@ public enum PhotoSearchEngine {
         predictionsByAssetID: [String: SpeciesPrediction]
     ) -> Bool {
         guard !parsedTokens.isEmpty else { return true }
-        var hasAnyMember = false
-        for id in group.assetIDs where assetsByID[id] != nil {
-            hasAnyMember = true
-            break
-        }
-        guard hasAnyMember else { return false }
+        return matchesGroupOrdered(
+            group,
+            orderedTokens: parsedTokens.count > 1 ? orderedTokensForEvaluation(parsedTokens) : parsedTokens,
+            assetsByID: assetsByID,
+            predictionsByAssetID: predictionsByAssetID
+        )
+    }
 
-        for token in parsedTokens {
+    @inline(__always)
+    private static func groupHasAnyLiveAsset(_ group: PhotoGroup, assetsByID: [String: PhotoAsset]) -> Bool {
+        for id in group.assetIDs where assetsByID[id] != nil {
+            return true
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func matchesGroupOrdered(
+        _ group: PhotoGroup,
+        orderedTokens: [ParsedQueryToken],
+        assetsByID: [String: PhotoAsset],
+        predictionsByAssetID: [String: SpeciesPrediction]
+    ) -> Bool {
+        for token in orderedTokens {
             if !groupMatchesSingleToken(
                 group: group,
                 assetsByID: assetsByID,
@@ -408,14 +523,15 @@ public enum PhotoSearchEngine {
         return true
     }
 
-    /// Builds non-empty quick-suggestion chips (`Birds`, `Plants`, `Mammals`, `Insects`, `Reptiles`, `Favorites`, `Picked`)
-    /// in a single zero-array-allocation `O(N)` pass across `groups` so 100,000-photo libraries compute suggestion counts in `< 10 ms`.
+    /// Builds non-empty quick-suggestion chips (`Birds`, `Plants`, `Mammals`, `Insects`, `Reptiles`, `Favorites`)
+    /// in a single zero-array-allocation `O(N)` pass across `groups` (parallelized across cores for 100k libraries).
     public static func buildSuggestionChips(
         groups: [PhotoGroup],
         assetsByID: [String: PhotoAsset],
         predictionsByAssetID: [String: SpeciesPrediction]
     ) -> [SearchSuggestionChip] {
-        guard !groups.isEmpty else { return [] }
+        let total = groups.count
+        guard total > 0 else { return [] }
 
         let birdToken = parseQuery("bird")[0]
         let plantToken = parseQuery("plant")[0]
@@ -423,66 +539,58 @@ public enum PhotoSearchEngine {
         let insectToken = parseQuery("insect")[0]
         let reptileToken = parseQuery("reptile")[0]
 
-        var birdCount = 0
-        var plantCount = 0
-        var mammalCount = 0
-        var insectCount = 0
-        var reptileCount = 0
-        var favoriteCount = 0
-        var pickedCount = 0
-
-        for grp in groups {
-            var hasAnyMember = false
-            var hasFav = false
-            var hasPicked = false
-            var hasBioMetadata = false
-
-            for id in grp.assetIDs {
-                guard let asset = assetsByID[id] else { continue }
-                hasAnyMember = true
-                if asset.isFavorite { hasFav = true }
-                if asset.pickState == .picked { hasPicked = true }
-                if !hasBioMetadata {
-                    if asset.speciesLabel != nil
-                        || asset.speciesFamily != nil
-                        || !asset.sceneTags.isEmpty
-                        || predictionsByAssetID[id] != nil {
-                        hasBioMetadata = true
-                    }
-                }
+        let totals: ChipCountAccumulator
+        if total < 4_096 {
+            totals = accumulateChipCounts(
+                groups: groups,
+                range: 0..<total,
+                assetsByID: assetsByID,
+                predictionsByAssetID: predictionsByAssetID,
+                birdToken: birdToken,
+                plantToken: plantToken,
+                mammalToken: mammalToken,
+                insectToken: insectToken,
+                reptileToken: reptileToken
+            )
+        } else {
+            let chunkCount = 8
+            let chunkSize = (total + chunkCount - 1) / chunkCount
+            let chunkBuffer = ParallelChunkBuffer<ChipCountAccumulator>(repeating: ChipCountAccumulator(), count: chunkCount)
+            DispatchQueue.concurrentPerform(iterations: chunkCount) { chunkIdx in
+                let start = chunkIdx * chunkSize
+                guard start < total else { return }
+                let end = min(total, start + chunkSize)
+                chunkBuffer.slots[chunkIdx] = accumulateChipCounts(
+                    groups: groups,
+                    range: start..<end,
+                    assetsByID: assetsByID,
+                    predictionsByAssetID: predictionsByAssetID,
+                    birdToken: birdToken,
+                    plantToken: plantToken,
+                    mammalToken: mammalToken,
+                    insectToken: insectToken,
+                    reptileToken: reptileToken
+                )
             }
-            guard hasAnyMember else { continue }
-            if hasFav { favoriteCount &+= 1 }
-            if hasPicked { pickedCount &+= 1 }
-
-            // Skip biological token checks cleanly on unscanned/untagged groups (massive 100k speedup).
-            if hasBioMetadata {
-                if groupMatchesBiologicalChip(group: grp, assetsByID: assetsByID, token: birdToken, predictionsByAssetID: predictionsByAssetID) {
-                    birdCount &+= 1
-                }
-                if groupMatchesBiologicalChip(group: grp, assetsByID: assetsByID, token: plantToken, predictionsByAssetID: predictionsByAssetID) {
-                    plantCount &+= 1
-                }
-                if groupMatchesBiologicalChip(group: grp, assetsByID: assetsByID, token: mammalToken, predictionsByAssetID: predictionsByAssetID) {
-                    mammalCount &+= 1
-                }
-                if groupMatchesBiologicalChip(group: grp, assetsByID: assetsByID, token: insectToken, predictionsByAssetID: predictionsByAssetID) {
-                    insectCount &+= 1
-                }
-                if groupMatchesBiologicalChip(group: grp, assetsByID: assetsByID, token: reptileToken, predictionsByAssetID: predictionsByAssetID) {
-                    reptileCount &+= 1
-                }
+            var sum = ChipCountAccumulator()
+            for slot in chunkBuffer.slots {
+                sum.bird &+= slot.bird
+                sum.plant &+= slot.plant
+                sum.mammal &+= slot.mammal
+                sum.insect &+= slot.insect
+                sum.reptile &+= slot.reptile
+                sum.favorite &+= slot.favorite
             }
+            totals = sum
         }
 
         let results: [(String, String, String, Int)] = [
-            ("Birds", "bird", "bird", birdCount),
-            ("Plants", "plant", "leaf", plantCount),
-            ("Mammals", "mammal", "pawprint", mammalCount),
-            ("Insects", "insect", "ladybug", insectCount),
-            ("Reptiles", "reptile", "lizard", reptileCount),
-            ("Favorites", "favorite", "heart.fill", favoriteCount),
-            ("Picked", "picked", "checkmark.circle", pickedCount)
+            ("Birds", "bird", "bird", totals.bird),
+            ("Plants", "plant", "leaf", totals.plant),
+            ("Mammals", "mammal", "pawprint", totals.mammal),
+            ("Insects", "insect", "ladybug", totals.insect),
+            ("Reptiles", "reptile", "lizard", totals.reptile),
+            ("Favorites", "favorite", "heart.fill", totals.favorite)
         ]
 
         return results.compactMap { title, query, icon, count in
@@ -491,40 +599,118 @@ public enum PhotoSearchEngine {
         }
     }
 
-    private static func groupMatchesBiologicalChip(
-        group: PhotoGroup,
+    private static func accumulateChipCounts(
+        groups: [PhotoGroup],
+        range: Range<Int>,
         assetsByID: [String: PhotoAsset],
-        token: ParsedQueryToken,
-        predictionsByAssetID: [String: SpeciesPrediction]
+        predictionsByAssetID: [String: SpeciesPrediction],
+        birdToken: ParsedQueryToken,
+        plantToken: ParsedQueryToken,
+        mammalToken: ParsedQueryToken,
+        insectToken: ParsedQueryToken,
+        reptileToken: ParsedQueryToken
+    ) -> ChipCountAccumulator {
+        var acc = ChipCountAccumulator()
+        for idx in range {
+            let grp = groups[idx]
+            var hasAnyMember = false
+            var hasFav = false
+            var hasBird = false
+            var hasPlant = false
+            var hasMammal = false
+            var hasInsect = false
+            var hasReptile = false
+
+            for id in grp.assetIDs {
+                guard let asset = assetsByID[id] else { continue }
+                hasAnyMember = true
+                if !hasFav && asset.isFavorite { hasFav = true }
+
+                let maybePred = predictionsByAssetID[id]
+                let hasBioOnAsset = asset.speciesLabel != nil
+                    || asset.speciesFamily != nil
+                    || !asset.sceneTags.isEmpty
+                    || maybePred != nil
+                guard hasBioOnAsset else { continue }
+
+                let lowerPredGroup: String? = (maybePred?.primary.isWildlife == true)
+                    ? lowercasedIfNeeded(maybePred!.primary.taxonomicGroup)
+                    : nil
+                let inferredFamGroup: String? = {
+                    guard let fam = asset.speciesFamily, !fam.isEmpty else { return nil }
+                    return inferredTaxonGroup(fromLowerFamily: lowercasedIfNeeded(fam))
+                }()
+
+                if !hasBird && assetMatchesBiologicalChip(
+                    asset: asset,
+                    lowerPredGroup: lowerPredGroup,
+                    inferredFamGroup: inferredFamGroup,
+                    token: birdToken
+                ) { hasBird = true }
+                if !hasPlant && assetMatchesBiologicalChip(
+                    asset: asset,
+                    lowerPredGroup: lowerPredGroup,
+                    inferredFamGroup: inferredFamGroup,
+                    token: plantToken
+                ) { hasPlant = true }
+                if !hasMammal && assetMatchesBiologicalChip(
+                    asset: asset,
+                    lowerPredGroup: lowerPredGroup,
+                    inferredFamGroup: inferredFamGroup,
+                    token: mammalToken
+                ) { hasMammal = true }
+                if !hasInsect && assetMatchesBiologicalChip(
+                    asset: asset,
+                    lowerPredGroup: lowerPredGroup,
+                    inferredFamGroup: inferredFamGroup,
+                    token: insectToken
+                ) { hasInsect = true }
+                if !hasReptile && assetMatchesBiologicalChip(
+                    asset: asset,
+                    lowerPredGroup: lowerPredGroup,
+                    inferredFamGroup: inferredFamGroup,
+                    token: reptileToken
+                ) { hasReptile = true }
+            }
+
+            guard hasAnyMember else { continue }
+            if hasFav { acc.favorite &+= 1 }
+            if hasBird { acc.bird &+= 1 }
+            if hasPlant { acc.plant &+= 1 }
+            if hasMammal { acc.mammal &+= 1 }
+            if hasInsect { acc.insect &+= 1 }
+            if hasReptile { acc.reptile &+= 1 }
+        }
+        return acc
+    }
+
+    @inline(__always)
+    private static func assetMatchesBiologicalChip(
+        asset: PhotoAsset,
+        lowerPredGroup: String?,
+        inferredFamGroup: String?,
+        token: ParsedQueryToken
     ) -> Bool {
+        if let lowerPredGroup, token.matchingTaxonGroups.contains(lowerPredGroup) {
+            return true
+        }
+        if let inferredFamGroup, token.matchingTaxonGroups.contains(inferredFamGroup) {
+            return true
+        }
         let q = token.raw
-        for assetID in group.assetIDs {
-            guard let asset = assetsByID[assetID] else { continue }
-            if let pred = predictionsByAssetID[asset.id], pred.primary.isWildlife {
-                let cGroup = pred.primary.taxonomicGroup.lowercased()
-                if token.matchingTaxonGroups.contains(cGroup) {
-                    return true
-                }
-            }
-            if let fam = asset.speciesFamily, !fam.isEmpty {
-                let lowerFam = fam.lowercased()
-                if let inferredGroup = inferredTaxonGroup(fromLowerFamily: lowerFam),
-                   token.matchingTaxonGroups.contains(inferredGroup) {
-                    return true
-                }
-            }
-            if let sp = asset.speciesLabel, !sp.isEmpty, containsCaseInsensitive(sp, lowerNeedle: q) {
+        if let sp = asset.speciesLabel, !sp.isEmpty,
+           containsCaseInsensitive(sp, lowerNeedle: q, needleIsASCII: token.rawIsASCII) {
+            return true
+        }
+        for tag in asset.sceneTags {
+            let lowerTag = lowercasedIfNeeded(tag)
+            if token.matchingSceneTags.contains(lowerTag)
+                || containsCaseInsensitive(lowerTag, lowerNeedle: q, needleIsASCII: token.rawIsASCII) {
                 return true
             }
-            for tag in asset.sceneTags {
-                let lowerTag = tag.lowercased()
-                if token.matchingSceneTags.contains(lowerTag) || containsCaseInsensitive(lowerTag, lowerNeedle: q) {
+            if lowerTag.contains("_") {
+                for part in lowerTag.split(separator: "_") where token.matchingSceneTags.contains(String(part)) {
                     return true
-                }
-                if lowerTag.contains("_") {
-                    for part in lowerTag.split(separator: "_") where token.matchingSceneTags.contains(String(part)) {
-                        return true
-                    }
                 }
             }
         }
@@ -532,6 +718,106 @@ public enum PhotoSearchEngine {
     }
 
     // MARK: - Internal Token Matcher
+
+    @inline(__always)
+    private static func assetMatchesBiologicalFields(
+        asset: PhotoAsset,
+        token: ParsedQueryToken,
+        predictionsByAssetID: [String: SpeciesPrediction],
+        prevCheckedFamily: inout String?
+    ) -> Bool {
+        let q = token.raw
+        let qASCII = token.rawIsASCII
+
+        if let sp = asset.speciesLabel, !sp.isEmpty {
+            if containsCaseInsensitive(sp, lowerNeedle: q, needleIsASCII: qASCII) { return true }
+        }
+        if let fam = asset.speciesFamily, !fam.isEmpty, fam != prevCheckedFamily {
+            let lowerFam = lowercasedIfNeeded(fam)
+            if containsCaseInsensitive(lowerFam, lowerNeedle: q, needleIsASCII: qASCII)
+                || token.matchingFamilies.contains(lowerFam) {
+                return true
+            }
+            if !token.matchingTaxonGroups.isEmpty,
+               let inferredGroup = inferredTaxonGroup(fromLowerFamily: lowerFam),
+               token.matchingTaxonGroups.contains(inferredGroup) {
+                return true
+            }
+            prevCheckedFamily = fam
+        }
+        if let pred = predictionsByAssetID[asset.id], pred.primary.isWildlife {
+            let c = pred.primary
+            let cGroup = lowercasedIfNeeded(c.taxonomicGroup)
+            if !token.matchingTaxonGroups.isEmpty && token.matchingTaxonGroups.contains(cGroup) {
+                return true
+            }
+            if let rawCFam = c.familyName {
+                let cFam = lowercasedIfNeeded(rawCFam)
+                if containsCaseInsensitive(cFam, lowerNeedle: q, needleIsASCII: qASCII)
+                    || token.matchingFamilies.contains(cFam) {
+                    return true
+                }
+            }
+            if containsCaseInsensitive(c.commonName, lowerNeedle: q, needleIsASCII: qASCII)
+                || containsCaseInsensitive(c.scientificName, lowerNeedle: q, needleIsASCII: qASCII)
+                || containsCaseInsensitive(cGroup, lowerNeedle: q, needleIsASCII: qASCII) {
+                return true
+            }
+        }
+        if !asset.sceneTags.isEmpty {
+            for tag in asset.sceneTags {
+                let lowerTag = lowercasedIfNeeded(tag)
+                if token.matchingSceneTags.contains(lowerTag)
+                    || containsCaseInsensitive(lowerTag, lowerNeedle: q, needleIsASCII: qASCII) {
+                    return true
+                }
+                if lowerTag.contains("_") {
+                    for part in lowerTag.split(separator: "_") {
+                        let s = String(part)
+                        if s == q || token.matchingSceneTags.contains(s) {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    @inline(__always)
+    private static func assetMatchesMetadataFields(
+        asset: PhotoAsset,
+        token: ParsedQueryToken,
+        prevCheckedMake: inout String?,
+        prevCheckedModel: inout String?,
+        prevCheckedLens: inout String?
+    ) -> Bool {
+        let q = token.raw
+        let qASCII = token.rawIsASCII
+
+        if containsCaseInsensitive(asset.filename, lowerNeedle: q, needleIsASCII: qASCII) {
+            return true
+        }
+        if let make = asset.metadata.cameraMake, make != prevCheckedMake {
+            if containsCaseInsensitive(make, lowerNeedle: q, needleIsASCII: qASCII) {
+                return true
+            }
+            prevCheckedMake = make
+        }
+        if let model = asset.metadata.cameraModel, model != prevCheckedModel {
+            if containsCaseInsensitive(model, lowerNeedle: q, needleIsASCII: qASCII) {
+                return true
+            }
+            prevCheckedModel = model
+        }
+        if let lens = asset.metadata.lensModel, lens != prevCheckedLens {
+            if containsCaseInsensitive(lens, lowerNeedle: q, needleIsASCII: qASCII) {
+                return true
+            }
+            prevCheckedLens = lens
+        }
+        return false
+    }
 
     private static func groupMatchesSingleToken(
         group: PhotoGroup,
@@ -541,111 +827,85 @@ public enum PhotoSearchEngine {
     ) -> Bool {
         let q = token.raw
 
-        // 1. Group-kind & custom-title match
+        // 1. Group-kind & custom-title match (verifying live membership only on hit)
         switch q {
         case "burst", "bursts":
-            if group.kind == .burst { return true }
+            if group.kind == .burst && groupHasAnyLiveAsset(group, assetsByID: assetsByID) { return true }
         case "stack", "stacks", "focus", "focusstack", "bracket":
-            if group.kind == .focusBracket { return true }
+            if group.kind == .focusBracket && groupHasAnyLiveAsset(group, assetsByID: assetsByID) { return true }
         case "pano", "panos", "panorama", "panoramas":
-            if group.kind == .panorama { return true }
+            if group.kind == .panorama && groupHasAnyLiveAsset(group, assetsByID: assetsByID) { return true }
         case "single", "singles":
-            if group.kind == .single { return true }
+            if group.kind == .single && groupHasAnyLiveAsset(group, assetsByID: assetsByID) { return true }
         default:
             break
         }
-        if let custom = group.customTitle, containsCaseInsensitive(custom, lowerNeedle: q) {
+        if let custom = group.customTitle,
+           containsCaseInsensitive(custom, lowerNeedle: q, needleIsASCII: token.rawIsASCII),
+           groupHasAnyLiveAsset(group, assetsByID: assetsByID) {
             return true
         }
 
-        // 2. Member-level triage, optical, scene-tag, and taxonomic match (in-place dictionary lookup, zero array copy)
+        let isFavoriteKeyword = (q == "favorite" || q == "favorites" || q == "fav" || q == "heart")
+        let isRAWKeyword = (q == "raw")
+        let targetMM = token.focalMillimetersQuery
+        let isBioToken = token.isBiologicalTerm
+
+        var prevCheckedMake: String?
+        var prevCheckedModel: String?
+        var prevCheckedLens: String?
+        var prevCheckedFamily: String?
+
+        // 2. Member-level triage, optical, scene-tag, and taxonomic match (zero array copy, burst-deduplicated)
         for assetID in group.assetIDs {
             guard let asset = assetsByID[assetID] else { continue }
-            // Triage & format keywords
-            if (q == "favorite" || q == "favorites" || q == "fav" || q == "heart") && asset.isFavorite {
+            if isFavoriteKeyword && asset.isFavorite {
                 return true
             }
-            if (q == "picked" || q == "pick" || q == "keeper" || q == "keepers") && asset.pickState == .picked {
+            if isRAWKeyword && asset.metadata.isRAW {
                 return true
             }
-            if (q == "rejected" || q == "reject" || q == "rejects") && asset.pickState == .rejected {
-                return true
-            }
-            if q == "raw" && asset.metadata.isRAW {
-                return true
-            }
-
-            // Focal length match ("600mm") — zero String formatting allocation
-            if let targetMM = token.focalMillimetersQuery,
+            if let targetMM,
                let assetMM = asset.metadata.focalLengthMM,
                abs(assetMM - targetMM) <= 5.0 {
                 return true
             }
 
-            // Filename & camera/lens metadata (zero-allocation UTF-8 case-insensitive match)
-            if containsCaseInsensitive(asset.filename, lowerNeedle: q) {
-                return true
-            }
-            if let make = asset.metadata.cameraMake, containsCaseInsensitive(make, lowerNeedle: q) {
-                return true
-            }
-            if let model = asset.metadata.cameraModel, containsCaseInsensitive(model, lowerNeedle: q) {
-                return true
-            }
-            if let lens = asset.metadata.lensModel, containsCaseInsensitive(lens, lowerNeedle: q) {
-                return true
-            }
-
-            // Persisted species & family strings on PhotoAsset (including cold-launch family -> taxon inference)
-            if let sp = asset.speciesLabel, !sp.isEmpty {
-                if containsCaseInsensitive(sp, lowerNeedle: q) { return true }
-            }
-            if let fam = asset.speciesFamily, !fam.isEmpty {
-                let lowerFam = fam.lowercased()
-                if lowerFam.contains(q) || token.matchingFamilies.contains(lowerFam) {
+            if isBioToken {
+                if assetMatchesBiologicalFields(
+                    asset: asset,
+                    token: token,
+                    predictionsByAssetID: predictionsByAssetID,
+                    prevCheckedFamily: &prevCheckedFamily
+                ) {
                     return true
                 }
-                if !token.matchingTaxonGroups.isEmpty,
-                   let inferredGroup = inferredTaxonGroup(fromLowerFamily: lowerFam),
-                   token.matchingTaxonGroups.contains(inferredGroup) {
+                if assetMatchesMetadataFields(
+                    asset: asset,
+                    token: token,
+                    prevCheckedMake: &prevCheckedMake,
+                    prevCheckedModel: &prevCheckedModel,
+                    prevCheckedLens: &prevCheckedLens
+                ) {
                     return true
                 }
-            }
-
-            // Detailed in-memory SpeciesPrediction (primary + alternatives)
-            if let pred = predictionsByAssetID[asset.id], pred.primary.isWildlife {
-                let c = pred.primary
-                let cGroup = c.taxonomicGroup.lowercased()
-                if !token.matchingTaxonGroups.isEmpty && token.matchingTaxonGroups.contains(cGroup) {
+            } else {
+                if assetMatchesMetadataFields(
+                    asset: asset,
+                    token: token,
+                    prevCheckedMake: &prevCheckedMake,
+                    prevCheckedModel: &prevCheckedModel,
+                    prevCheckedLens: &prevCheckedLens
+                ) {
                     return true
                 }
-                if let cFam = c.familyName?.lowercased(),
-                   (cFam.contains(q) || token.matchingFamilies.contains(cFam)) {
+                if assetMatchesBiologicalFields(
+                    asset: asset,
+                    token: token,
+                    predictionsByAssetID: predictionsByAssetID,
+                    prevCheckedFamily: &prevCheckedFamily
+                ) {
                     return true
-                }
-                if containsCaseInsensitive(c.commonName, lowerNeedle: q)
-                    || containsCaseInsensitive(c.scientificName, lowerNeedle: q)
-                    || cGroup.contains(q) {
-                    return true
-                }
-            }
-
-            // Coarse Apple Vision scene/subject tags ("bird", "plant", "flower", "dog", "mountain", etc.)
-            if !asset.sceneTags.isEmpty {
-                for tag in asset.sceneTags {
-                    let lowerTag = tag.lowercased()
-                    if lowerTag.contains(q) || token.matchingSceneTags.contains(lowerTag) {
-                        return true
-                    }
-                    if lowerTag.contains("_") {
-                        let parts = lowerTag.split(separator: "_")
-                        if parts.contains(where: { part in
-                            let s = String(part)
-                            return s == q || token.matchingSceneTags.contains(s)
-                        }) {
-                            return true
-                        }
-                    }
                 }
             }
         }

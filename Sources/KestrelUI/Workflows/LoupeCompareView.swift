@@ -295,27 +295,16 @@ final class LoupeCompareController {
         }
     }
 
-    /// Marks the active winner frame as `.picked` (with Undo registration) and exits Compare Mode.
+    /// Toggles favorite status on the currently focused winner pane's photo.
     ///
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
-    func pickWinnerAndExit(state: KestrelAppState) {
-        if let winnerID = resolvedWinnerAssetID(for: state) {
-            let wasAlreadyPicked = state.asset(forID: winnerID)?.pickState == .picked
-            state.setPickState(.picked, forAssetID: winnerID, advance: false)
-            if wasAlreadyPicked {
-                state.showTransientHUD("Winner Kept")
-            }
-            if state.selectedAssetID != winnerID {
-                state.selectAsset(id: winnerID)
-            }
-        }
-
-        state.isCompareModeActive = false
-        state.compareCandidateAssetID = nil
+    func toggleFavoriteOnWinner(state: KestrelAppState) {
+        guard let winnerID = resolvedWinnerAssetID(for: state) else { return }
+        state.toggleFavorite(forAssetID: winnerID)
     }
 
-    /// Keeps the active winner frame (marking it `.picked`) and safely moves all other frames in the
+    /// Keeps the active winner frame and safely moves all other frames in the
     /// group to Apple Photos Recently Deleted or macOS Trash.
     ///
     /// Args:
@@ -500,10 +489,10 @@ public struct LoupeCompareView: View {
                             .foregroundStyle(.yellow)
                     }
 
-                    if let pickState = asset?.pickState, pickState != .undecided {
-                        Image(systemName: pickState == .picked ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(pickState == .picked ? .green : .red)
+                    if asset?.isFavorite == true {
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.pink)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -535,7 +524,10 @@ public struct LoupeCompareView: View {
     }
 
     private func floatingComparePill(canSwap: Bool) -> some View {
-        HStack(spacing: 10) {
+        let winnerAsset = state.asset(forID: controller.resolvedWinnerAssetID(for: state))
+        let isWinnerFavorite = winnerAsset?.isFavorite ?? false
+
+        return HStack(spacing: 10) {
             Button {
                 state.toggleZoom100()
             } label: {
@@ -562,15 +554,20 @@ public struct LoupeCompareView: View {
             .help("Promote the right-hand frame to be the pinned Candidate")
 
             Button {
-                controller.pickWinnerAndExit(state: state)
+                controller.toggleFavoriteOnWinner(state: state)
             } label: {
-                Label("Pick Winner & Done", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
+                Label(
+                    isWinnerFavorite ? "Favorited" : "Favorite",
+                    systemImage: isWinnerFavorite ? "heart.fill" : "heart"
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(isWinnerFavorite ? Color.pink : Color.primary)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .controlSize(.small)
-            .keyboardShortcut(.return, modifiers: [])
-            .help("Pick the selected winner frame and exit Compare Mode (Return)")
+            .disabled(winnerAsset == nil)
+            .help(isWinnerFavorite ? "Unfavorite the selected frame (.)" : "Favorite the selected frame (.)")
+            .accessibilityLabel(isWinnerFavorite ? "Unfavorite selected compare frame" : "Favorite selected compare frame")
 
             if (state.selectedGroup?.count ?? 0) > 1 {
                 Button {
@@ -579,13 +576,13 @@ public struct LoupeCompareView: View {
                         confirmLocalTrash: state.confirmLocalTrashWithDialog
                     )
                 } label: {
-                    Label("Keep Only Winner", systemImage: "checkmark.circle.badge.xmark")
-                        .font(.caption.weight(.medium))
+                    Label("Keep Only This", systemImage: "checkmark.circle.badge.xmark")
+                        .font(.caption.weight(.semibold))
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .help("Keep the selected winner and move the rest of this group to Recently Deleted / Trash (⌥⌫)")
-                .accessibilityLabel("Keep only winner and delete rest of burst")
+                .accessibilityLabel("Keep only this frame and delete rest of burst")
             }
 
             Button {
@@ -612,6 +609,8 @@ public struct LoupeCompareView: View {
 
     private func paneAccessibilityLabel(roleTitle: String, asset: PhotoAsset?) -> String {
         guard let asset else { return "\(roleTitle) pane, no photo selected" }
-        return "\(roleTitle): \(asset.filename), flag \(asset.pickState.rawValue)"
+        return asset.isFavorite
+            ? "\(roleTitle): \(asset.filename), favorited"
+            : "\(roleTitle): \(asset.filename)"
     }
 }

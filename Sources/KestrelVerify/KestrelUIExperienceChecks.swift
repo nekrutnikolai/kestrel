@@ -140,8 +140,9 @@ enum KestrelUIExperienceChecks {
     // MARK: - Check 2: Gallery -> Loupe -> 2-Up Locked Compare -> Triage Journey
 
     /// Exercises the keyboard-driven culling workflow from `Gallery` into `Loupe` and `2-Up Compare`,
-    /// verifying locked `2.4x` zoom/pan, strict burst confinement, `P` pick-and-advance, two-stage `Escape`,
-    /// cross-group Compare candidate isolation, and continuous Loupe `←`/`→` arrow-key navigation with search-focus release.
+    /// verifying locked `2.4x` zoom/pan, strict burst confinement, Apple Photos `F`/`.` Favorite toggling,
+    /// retired `P`/`X` no-op behavior, two-stage `Escape`, cross-group Compare candidate isolation,
+    /// continuous Loupe `←`/`→` arrow-key navigation with search-focus release, and `Keep Only This`.
     ///
     /// Returns:
     ///   Concise diagnostic summary of the compare, isolation, and Loupe navigation user journey.
@@ -257,7 +258,7 @@ enum KestrelUIExperienceChecks {
             )
         }
 
-        // Step <- back to b3 and press 'P' to Pick & advance to b4 while staying confined inside g-burst.
+        // Step <- back to b3, verify retired 'P'/'X' do not mutate hidden pickState, and toggle Favorite via 'F' and '.'.
         await harness.sendKey(characters: "\u{F702}", keyCode: 123)
         await harness.pumpLayout(milliseconds: 20)
         try KestrelVerifyRunner.expect(
@@ -266,14 +267,35 @@ enum KestrelUIExperienceChecks {
         )
 
         await harness.sendKey(characters: "p", keyCode: 35)
-        await harness.pumpLayout(milliseconds: 30)
+        await harness.sendKey(characters: "x", keyCode: 7)
+        await harness.pumpLayout(milliseconds: 20)
         try KestrelVerifyRunner.expect(
-            harness.state.asset(forID: "b3")?.pickState == .picked && harness.state.selectedAssetID == "b4",
-            "Pressing 'P' in Compare should pick b3 and advance to b4 (pick=\(String(describing: harness.state.asset(forID: "b3")?.pickState)), selected=\(String(describing: harness.state.selectedAssetID)))"
+            harness.state.asset(forID: "b3")?.pickState == .undecided && harness.state.selectedAssetID == "b3",
+            "Retired 'P'/'X' keys must not mutate hidden pickState or advance selection (pick=\(String(describing: harness.state.asset(forID: "b3")?.pickState)), selected=\(String(describing: harness.state.selectedAssetID)))"
         )
+
+        await harness.sendKey(characters: "f", keyCode: 3)
+        await harness.pumpLayout(milliseconds: 25)
         try KestrelVerifyRunner.expect(
-            harness.state.selectedGroupID == "g-burst" && abs(harness.state.zoomScale - lockedZoom) < 0.0001,
-            "Pick & advance in Compare must remain confined in g-burst with locked 2.4x zoom"
+            harness.state.asset(forID: "b3")?.isFavorite == true
+                && harness.state.favoriteAssetCount == 1
+                && harness.state.selectedGroupID == "g-burst"
+                && abs(harness.state.zoomScale - lockedZoom) < 0.0001,
+            "Pressing 'F' in Compare should favorite b3 while keeping locked 2.4x zoom in g-burst (fav=\(String(describing: harness.state.asset(forID: "b3")?.isFavorite)), count=\(harness.state.favoriteAssetCount))"
+        )
+
+        await harness.sendKey(characters: ".", keyCode: 47)
+        await harness.pumpLayout(milliseconds: 20)
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: "b3")?.isFavorite == false && harness.state.favoriteAssetCount == 0,
+            "Pressing '.' in Compare should toggle Favorite off on b3"
+        )
+
+        await harness.sendKey(characters: "f", keyCode: 3)
+        await harness.pumpLayout(milliseconds: 20)
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: "b3")?.isFavorite == true && harness.state.favoriteAssetCount == 1,
+            "Pressing 'F' again in Compare should re-favorite b3"
         )
 
         // 4. First Escape (keyCode 53) exits Compare -> stays in Loupe; second Escape returns to Gallery.
@@ -344,7 +366,35 @@ enum KestrelUIExperienceChecks {
             )
         }
 
-        return "Gallery->Loupe->Compare 2.4x locked, 4-frame confined, Pick b3->b4, 2x Esc->Gallery, cross-group Compare isolation & Loupe ←/→ walk OK"
+        // 7. Re-enter 2-Up Compare on g-burst and execute Keep Only This on favorited winner b3:
+        //    must cull the other 3 burst frames, preserve isFavorite == true, never mutate pickState to .picked, and exit Compare.
+        harness.state.selectGroup(gBurst)
+        harness.state.workspaceMode = .loupe
+        await harness.pumpLayout(milliseconds: 25)
+        await harness.sendKey(characters: "c", keyCode: 8)
+        await harness.pumpLayout(milliseconds: 40)
+        try KestrelVerifyRunner.expect(
+            harness.state.isCompareModeActive,
+            "Expected 'C' to re-enter 2-Up Compare before Keep Only This"
+        )
+        let compareCulled = await harness.state.keepOnlyAssetInGroup(
+            winnerAssetID: "b3",
+            inGroupID: "g-burst",
+            confirmLocalTrash: false
+        )
+        await harness.pumpLayout(milliseconds: 25)
+        try KestrelVerifyRunner.expect(
+            compareCulled == 3
+                && !harness.state.isCompareModeActive
+                && harness.state.selectedAssetID == "b3"
+                && harness.state.group(forID: "g-burst")?.kind == .single
+                && harness.state.group(forID: "g-burst")?.assetIDs == ["b3"]
+                && harness.state.asset(forID: "b3")?.isFavorite == true
+                && harness.state.asset(forID: "b3")?.pickState == .undecided,
+            "Keep Only This from 2-Up Compare must cull 3 frames, exit Compare, keep favorited winner b3, and leave pickState == .undecided (culled=\(compareCulled), compare=\(harness.state.isCompareModeActive), pick=\(String(describing: harness.state.asset(forID: "b3")?.pickState)))"
+        )
+
+        return "Gallery->Loupe->Compare 2.4x locked, 4-frame confined, F/. Favorite (P/X retired), 2x Esc->Gallery, cross-group Compare isolation, Loupe ←/→ walk & Compare Keep-Only-This OK"
     }
 
     // MARK: - Check 3: Contextual Merge Workflows + Burst Species Apply & Undo/Redo
@@ -657,7 +707,7 @@ enum KestrelUIExperienceChecks {
             inspectorTextsBefore.contains(where: {
                 $0.contains("Identify wildlife species offline")
                     || $0.contains("Identify Species")
-                    || ($0 == "Pick" && inspectorTextsBefore.contains("Reject"))
+                    || $0.contains("Favorite")
             }),
             "Hosted InspectorView did not mount triage/species controls (texts: \(inspectorTextsBefore))"
         )
@@ -720,21 +770,27 @@ enum KestrelUIExperienceChecks {
             return burstIDs.allSatisfy { saved[$0]?.speciesLabel == "American Kestrel" }
         }
 
-        // Also verify synchronous UndoManager undo() -> canRedo -> redo() on burst keyframe triage state.
-        harness.state.setPickState(.picked, forAssetID: "br-1", advance: false)
+        // Also verify synchronous UndoManager undo() -> canRedo -> redo() on burst keyframe Favorite state.
+        harness.state.selectAsset(id: "br-1")
+        harness.state.toggleFavorite()
         try KestrelVerifyRunner.expect(
-            harness.state.asset(forID: "br-1")?.pickState == .picked && harness.state.undoManager.canUndo,
-            "Expected Pick flag on br-1 to register Undo"
+            harness.state.asset(forID: "br-1")?.isFavorite == true
+                && harness.state.favoriteAssetCount == 1
+                && harness.state.undoManager.canUndo,
+            "Expected Favorite toggle on br-1 to register Undo"
         )
         harness.state.undoManager.undo()
         try KestrelVerifyRunner.expect(
-            harness.state.asset(forID: "br-1")?.pickState == .undecided && harness.state.undoManager.canRedo,
-            "Expected synchronous UndoManager.undo() on PickState to populate Redo stack"
+            harness.state.asset(forID: "br-1")?.isFavorite == false
+                && harness.state.favoriteAssetCount == 0
+                && harness.state.undoManager.canRedo,
+            "Expected synchronous UndoManager.undo() on Favorite to populate Redo stack"
         )
         harness.state.undoManager.redo()
         try KestrelVerifyRunner.expect(
-            harness.state.asset(forID: "br-1")?.pickState == .picked,
-            "Expected UndoManager.redo() to restore .picked on br-1"
+            harness.state.asset(forID: "br-1")?.isFavorite == true
+                && harness.state.favoriteAssetCount == 1,
+            "Expected UndoManager.redo() to restore Favorite on br-1"
         )
 
         // 6. High-Slice (36-Slice) Dark-Subject-on-Bright-Sand Focus Stack Contrast & Color Preservation:
@@ -1005,7 +1061,7 @@ enum KestrelUIExperienceChecks {
     ///
     /// Throws:
     ///   `KestrelVerifyRunner.CheckFailure` if Insights aggregation or drill-down filtering miscounts groups,
-    ///   or if single-key shortcuts (`P`, `X`, `G`) leak while an `NSTextView`, modal popover, or `Settings` window is active.
+    ///   or if single-key shortcuts (`F`, `.`, `⌫`, `G`) leak while an `NSTextView`, search field, modal popover, or `Settings` window is active.
     ///
     /// Note:
     ///   Enforces Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
@@ -1145,20 +1201,30 @@ enum KestrelUIExperienceChecks {
         )
 
         // 3. Keyboard Triage Guardrails in .loupe mode:
+        harness.state.confirmLocalTrashWithDialog = false
         harness.state.workspaceMode = .loupe
         harness.state.selectAsset(id: "in-1")
         await harness.pumpLayout(milliseconds: 20)
 
         func assertSingleKeyShortcutsBlocked(context: String) async throws {
-            await harness.sendKey(characters: "p", keyCode: 35)
-            await harness.sendKey(characters: "x", keyCode: 7)
+            await harness.sendKey(characters: "f", keyCode: 3)
+            await harness.pumpLayout(milliseconds: 10)
+            try KestrelVerifyRunner.expect(
+                harness.state.asset(forID: "in-1")?.isFavorite == false
+                    && harness.state.favoriteAssetCount == 0,
+                "Single-key 'f' (Favorite) leaked during \(context): fav=\(String(describing: harness.state.asset(forID: "in-1")?.isFavorite))"
+            )
+            await harness.sendKey(characters: ".", keyCode: 47)
+            await harness.sendKey(characters: "\u{7F}", keyCode: 51)
             await harness.sendKey(characters: "g", keyCode: 5)
             await harness.pumpLayout(milliseconds: 15)
             try KestrelVerifyRunner.expect(
-                harness.state.asset(forID: "in-1")?.pickState == .undecided
+                harness.state.asset(forID: "in-1") != nil
+                    && harness.state.asset(forID: "in-1")?.isFavorite == false
+                    && harness.state.favoriteAssetCount == 0
                     && harness.state.selectedAssetID == "in-1"
                     && harness.state.workspaceMode == .loupe,
-                "Single-key shortcuts leaked during \(context): pick=\(String(describing: harness.state.asset(forID: "in-1")?.pickState)), mode=\(harness.state.workspaceMode)"
+                "Single-key shortcuts ('.', ⌫, 'g') leaked during \(context): present=\(harness.state.asset(forID: "in-1") != nil), fav=\(String(describing: harness.state.asset(forID: "in-1")?.isFavorite)), mode=\(harness.state.workspaceMode)"
             )
         }
 
@@ -1193,18 +1259,35 @@ enum KestrelUIExperienceChecks {
         try await assertSingleKeyShortcutsBlocked(context: "window.title == 'Settings'")
         harness.window.title = "Kestrel"
 
-        // Positive control: once all guards clear, 'P' picks & advances and 'G' toggles to Gallery.
-        await harness.sendKey(characters: "p", keyCode: 35)
+        // Guard E: Toolbar search field focused (isSearchFieldFocused = true).
+        harness.state.isSearchFieldFocused = true
+        try await assertSingleKeyShortcutsBlocked(context: "isSearchFieldFocused == true")
+        harness.state.isSearchFieldFocused = false
+
+        // Positive control: once all guards clear, 'F'/'.' toggle Favorite and 'G' toggles to Gallery.
+        await harness.sendKey(characters: "f", keyCode: 3)
+        await harness.pumpLayout(milliseconds: 15)
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: "in-1")?.isFavorite == true && harness.state.favoriteAssetCount == 1,
+            "Positive control 'f' (Favorite) failed after clearing keyboard guards"
+        )
+        await harness.sendKey(characters: ".", keyCode: 47)
+        await harness.pumpLayout(milliseconds: 15)
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: "in-1")?.isFavorite == false && harness.state.favoriteAssetCount == 0,
+            "Positive control '.' (Favorite toggle off) failed after clearing keyboard guards"
+        )
+        await harness.sendKey(characters: "f", keyCode: 3)
         await harness.sendKey(characters: "g", keyCode: 5)
         await harness.pumpLayout(milliseconds: 20)
         try KestrelVerifyRunner.expect(
-            harness.state.asset(forID: "in-1")?.pickState == .picked
-                && harness.state.selectedAssetID == "in-2"
+            harness.state.asset(forID: "in-1")?.isFavorite == true
+                && harness.state.favoriteAssetCount == 1
                 && harness.state.workspaceMode == .gallery,
             "Positive control failed after clearing keyboard guards"
         )
 
-        return "Insights(4->2->1->4 groups) & 4 focus/modal keyboard guards verified"
+        return "Insights(4->2->1->4 groups) & 5 focus/modal keyboard guards (F, ., ⌫, G) verified"
     }
 
     // MARK: - AppKit Window, Accessibility & Event Harness
@@ -2068,79 +2151,103 @@ enum KestrelUIExperienceChecks {
             PhotoAsset(id: "ph-s1", filename: "KESTREL_PH_01.ARW", origin: .photoLibrary(localIdentifier: "ph-s1")),
             PhotoAsset(id: "ph-s2", filename: "KESTREL_PH_02.ARW", origin: .photoLibrary(localIdentifier: "ph-s2")),
             PhotoAsset(id: "ph-s3", filename: "KESTREL_PH_03.ARW", origin: .photoLibrary(localIdentifier: "ph-s3")),
-            PhotoAsset(id: "ph-s4", filename: "KESTREL_PH_04.ARW", origin: .photoLibrary(localIdentifier: "ph-s4"))
+            PhotoAsset(id: "ph-s4", filename: "KESTREL_PH_04.ARW", origin: .photoLibrary(localIdentifier: "ph-s4")),
+            PhotoAsset(id: "ph-k1", filename: "KESTREL_PH_05.ARW", origin: .photoLibrary(localIdentifier: "ph-k1")),
+            PhotoAsset(id: "ph-k2", filename: "KESTREL_PH_06.ARW", origin: .photoLibrary(localIdentifier: "ph-k2")),
+            PhotoAsset(id: "ph-k3", filename: "KESTREL_PH_07.ARW", origin: .photoLibrary(localIdentifier: "ph-k3"))
         ]
         let phGroups = [
             PhotoGroup(id: "grp-ph-1", kind: .burst, assetIDs: ["ph-s1", "ph-s3"]),
-            PhotoGroup(id: "grp-ph-2", kind: .burst, assetIDs: ["ph-s2", "ph-s4"])
+            PhotoGroup(id: "grp-ph-2", kind: .burst, assetIDs: ["ph-s2", "ph-s4"]),
+            PhotoGroup(id: "grp-ph-3", kind: .burst, assetIDs: ["ph-k1", "ph-k2", "ph-k3"], recommendedAssetID: "ph-k2")
         ]
         stagedHarness.state.stageApplePhotosDeletions = true
+        stagedHarness.state.confirmLocalTrashWithDialog = false
         stagedHarness.state.assets = phAssets
         stagedHarness.state.groups = phGroups
         stagedHarness.state.workspaceMode = .loupe
         stagedHarness.state.selectGroup(phGroups[0])
+        stagedHarness.state.isSearchFieldFocused = false
+        stagedHarness.state.isAnyModalPopoverOpen = false
         _ = stagedHarness.window.makeFirstResponder(stagedHarness.hostingView)
         await stagedHarness.pumpLayout(milliseconds: 25)
 
-        // Stage-delete ph-s1 and ph-s2 across two separate culling actions (distinct Undo groups):
-        let stagedFirst = await stagedHarness.state.deleteAssets(ids: ["ph-s1"], confirmLocalTrash: false)
-        if stagedHarness.state.undoManager.groupingLevel > 0 {
-            stagedHarness.state.undoManager.endUndoGrouping()
+        // Stage-delete ph-s1 via bare ⌫ (single-key deleteSelectedPhotoOrGroup) and ph-s2 via deleteAssets:
+        await stagedHarness.sendKey(characters: "\u{7F}", keyCode: 51, modifiers: [])
+        try await stagedHarness.waitUntil(timeoutSeconds: 2.0, stage: "bare ⌫ staged Apple Photos delete") {
+            stagedHarness.state.asset(forID: "ph-s1") == nil
+                && stagedHarness.state.stagedPhotoDeletionCount == 1
         }
         await stagedHarness.pumpLayout(milliseconds: 20)
         let stagedSecond = await stagedHarness.state.deleteAssets(ids: ["ph-s2"], confirmLocalTrash: false)
-        if stagedHarness.state.undoManager.groupingLevel > 0 {
-            stagedHarness.state.undoManager.endUndoGrouping()
-        }
         await stagedHarness.pumpLayout(milliseconds: 25)
 
         try KestrelVerifyRunner.expect(
-            stagedFirst == 1
-                && stagedSecond == 1
+            stagedSecond == 1
                 && recordingExporter.deleteCallCount == 0
                 && stagedHarness.state.stagedPhotoDeletionCount == 2
-                && stagedHarness.state.assets.count == 2
-                && Set(stagedHarness.state.assets.map(\.id)) == Set(["ph-s3", "ph-s4"]),
+                && stagedHarness.state.assets.count == 5
+                && stagedHarness.state.asset(forID: "ph-s1") == nil
+                && stagedHarness.state.asset(forID: "ph-s2") == nil,
             "Expected 2 staged Apple Photos deletions with 0 PhotoKit exporter calls (calls=\(recordingExporter.deleteCallCount), staged=\(stagedHarness.state.stagedPhotoDeletionCount), remaining=\(stagedHarness.state.assets.map(\.id)))"
+        )
+
+        // Verify Keep Only This (`triggerKeepOnlySelectedInGroup`) keeps ph-k2 without setting pickState == .picked:
+        stagedHarness.state.selectGroup(phGroups[2])
+        stagedHarness.state.selectAsset(id: "ph-k2")
+        await stagedHarness.pumpLayout(milliseconds: 15)
+        stagedHarness.state.triggerKeepOnlySelectedInGroup()
+        try await stagedHarness.waitUntil(timeoutSeconds: 2.0, stage: "Keep Only This staged burst cull") {
+            stagedHarness.state.stagedPhotoDeletionCount == 4
+                && stagedHarness.state.group(forID: "grp-ph-3")?.assetIDs == ["ph-k2"]
+        }
+        await stagedHarness.pumpLayout(milliseconds: 20)
+        try KestrelVerifyRunner.expect(
+            stagedHarness.state.group(forID: "grp-ph-3")?.kind == .single
+                && stagedHarness.state.asset(forID: "ph-k2")?.pickState == .undecided
+                && recordingExporter.deleteCallCount == 0,
+            "triggerKeepOnlySelectedInGroup must keep ph-k2 as .single with pickState == .undecided and 0 PhotoKit calls (kind=\(String(describing: stagedHarness.state.group(forID: "grp-ph-3")?.kind)), pick=\(String(describing: stagedHarness.state.asset(forID: "ph-k2")?.pickState)))"
         )
 
         // Decluttered HIG sidebar check: Staged Trash lives in Sidebar Media Groups (not cluttering the top toolbar).
         let stagedSidebarTexts = stagedHarness.collectSidebarTexts()
         try KestrelVerifyRunner.expect(
             stagedSidebarTexts.contains(where: { $0.contains("Staged Trash") }),
-            "Expected 'Staged Trash' in Sidebar Media Groups when stagedPhotoDeletionCount == 2 (saw: \(stagedSidebarTexts))"
+            "Expected 'Staged Trash' in Sidebar Media Groups when stagedPhotoDeletionCount == 4 (saw: \(stagedSidebarTexts))"
         )
 
-        // Dispatch synthetic Ctrl+Z (⌃Z, keyCode 6, .control) -> undoes the last staged delete (ph-s2):
+        // Dispatch synthetic Ctrl+Z (⌃Z, keyCode 6, .control) -> undoes Keep Only This (restores ph-k1, ph-k3 & 3-frame burst):
         await stagedHarness.sendKey(characters: "z", keyCode: 6, modifiers: [.control])
         await stagedHarness.pumpLayout(milliseconds: 25)
         try KestrelVerifyRunner.expect(
-            stagedHarness.state.stagedPhotoDeletionCount == 1
-                && stagedHarness.state.assets.count == 3
-                && stagedHarness.state.asset(forID: "ph-s2") != nil,
-            "Ctrl+Z (⌃Z) failed to undo last staged Apple Photos deletion (staged=\(stagedHarness.state.stagedPhotoDeletionCount), assets=\(stagedHarness.state.assets.map(\.id)))"
+            stagedHarness.state.stagedPhotoDeletionCount == 2
+                && stagedHarness.state.assets.count == 5
+                && stagedHarness.state.group(forID: "grp-ph-3")?.kind == .burst
+                && stagedHarness.state.group(forID: "grp-ph-3")?.assetIDs == ["ph-k1", "ph-k2", "ph-k3"],
+            "Ctrl+Z (⌃Z) failed to undo staged Keep Only This (staged=\(stagedHarness.state.stagedPhotoDeletionCount), grp3=\(String(describing: stagedHarness.state.group(forID: "grp-ph-3")?.assetIDs)))"
         )
 
-        // Dispatch synthetic Ctrl+Y (⌃Y, keyCode 16, .control) -> redoes the staged delete (ph-s2):
+        // Dispatch synthetic Ctrl+Y (⌃Y, keyCode 16, .control) -> redoes Keep Only This:
         await stagedHarness.sendKey(characters: "y", keyCode: 16, modifiers: [.control])
         await stagedHarness.pumpLayout(milliseconds: 25)
         try KestrelVerifyRunner.expect(
-            stagedHarness.state.stagedPhotoDeletionCount == 2
-                && stagedHarness.state.assets.count == 2
-                && stagedHarness.state.asset(forID: "ph-s2") == nil,
-            "Ctrl+Y (⌃Y) failed to redo staged Apple Photos deletion (staged=\(stagedHarness.state.stagedPhotoDeletionCount), assets=\(stagedHarness.state.assets.map(\.id)))"
+            stagedHarness.state.stagedPhotoDeletionCount == 4
+                && stagedHarness.state.assets.count == 3
+                && stagedHarness.state.group(forID: "grp-ph-3")?.kind == .single
+                && stagedHarness.state.asset(forID: "ph-k2")?.pickState == .undecided,
+            "Ctrl+Y (⌃Y) failed to redo staged Keep Only This (staged=\(stagedHarness.state.stagedPhotoDeletionCount), assets=\(stagedHarness.state.assets.map(\.id)))"
         )
 
-        // Commit all staged deletions in a single PhotoKit batch call:
+        // Commit all 4 staged deletions in a single PhotoKit batch call:
         let committedCount = await stagedHarness.state.commitStagedPhotoDeletions()
         await stagedHarness.pumpLayout(milliseconds: 25)
         try KestrelVerifyRunner.expect(
-            committedCount == 2
+            committedCount == 4
                 && recordingExporter.deleteCallCount == 1
-                && Set(recordingExporter.deletedAssetIDs) == Set(["ph-s1", "ph-s2"])
+                && Set(recordingExporter.deletedAssetIDs) == Set(["ph-s1", "ph-s2", "ph-k1", "ph-k3"])
                 && stagedHarness.state.stagedPhotoDeletionCount == 0
                 && stagedHarness.state.stagedPhotoDeletions.isEmpty,
-            "Expected 1 single PhotoKit batch commit for 2 staged photos (committed=\(committedCount), calls=\(recordingExporter.deleteCallCount), ids=\(recordingExporter.deletedAssetIDs), remainingStaged=\(stagedHarness.state.stagedPhotoDeletionCount))"
+            "Expected 1 single PhotoKit batch commit for 4 staged photos (committed=\(committedCount), calls=\(recordingExporter.deleteCallCount), ids=\(recordingExporter.deletedAssetIDs), remainingStaged=\(stagedHarness.state.stagedPhotoDeletionCount))"
         )
 
         // 6. Verify real 4-part BioCLIP 2.5 Neural Engine + 36,059-species pack zero-copy link & inference when outside sandbox:
@@ -2357,7 +2464,6 @@ enum KestrelUIExperienceChecks {
                 filename: "REDTAIL_01.ARW",
                 origin: .localFile(URL(fileURLWithPath: "/tmp/c20-hawk.ARW")),
                 metadata: EXIFMetadata(captureDate: t0, cameraMake: "SONY", cameraModel: "ILCE-1", lensModel: "FE 600mm F4 GM", focalLengthMM: 600, isRAW: true),
-                pickState: .picked,
                 speciesFamily: "Accipitridae",
                 wildlifeScanCompleted: true
             ),
@@ -2441,7 +2547,18 @@ enum KestrelUIExperienceChecks {
         harness.state.selectGroup(groups[0])
         await harness.pumpLayout(milliseconds: 50)
 
-        // --- A. Decluttered Sidebar & Simplified Window Subtitle ---
+        // --- A. Decluttered Sidebar, Retired Picked/Rejected Filters & Simplified Window Subtitle ---
+        let filterRawValues = GroupFilter.allCases.map(\.rawValue)
+        try KestrelVerifyRunner.expect(
+            !filterRawValues.contains("Picked")
+                && !filterRawValues.contains("Rejected")
+                && filterRawValues.contains("Favorites"),
+            "GroupFilter must exclude retired 'Picked'/'Rejected' and retain 'Favorites', got \(filterRawValues)"
+        )
+        try KestrelVerifyRunner.expect(
+            harness.state.favoriteAssetCount == 1,
+            "Expected favoriteAssetCount == 1 for c20-falcon, got \(harness.state.favoriteAssetCount)"
+        )
         try KestrelVerifyRunner.expect(
             harness.state.windowSubtitle == "\(harness.state.assets.count) Photos · \(harness.state.groups.count) Groups"
                 && !harness.state.windowSubtitle.contains("Picked ·"),
@@ -2455,6 +2572,10 @@ enum KestrelUIExperienceChecks {
         try KestrelVerifyRunner.expect(
             sidebarTexts.contains(where: { $0.contains("Media Groups") || $0.contains("All Groups") }),
             "Sidebar failed to render clean 'Media Groups' / 'All Groups' smart collections (saw: \(sidebarTexts))"
+        )
+        try KestrelVerifyRunner.expect(
+            !sidebarTexts.contains("Picked") && !sidebarTexts.contains("Rejected"),
+            "Retired 'Picked'/'Rejected' rows leaked into left sidebar (sidebar texts: \(sidebarTexts))"
         )
         for family in latinFamilies {
             try KestrelVerifyRunner.expect(
@@ -2548,8 +2669,8 @@ enum KestrelUIExperienceChecks {
         harness.state.selectAsset(id: "c20-unscanned-0")
         await harness.pumpLayout(milliseconds: 30)
         try KestrelVerifyRunner.expect(
-            harness.state.selectedAsset?.pickState == .undecided && harness.state.selectedAsset?.isFavorite == false,
-            "Expected c20-unscanned-0 to start undecided & non-favorite"
+            harness.state.selectedAsset?.isFavorite == false && harness.state.favoriteAssetCount == 1,
+            "Expected c20-unscanned-0 to start non-favorite (favoriteAssetCount == 1)"
         )
 
         harness.state.focusSearchField()
@@ -2565,16 +2686,22 @@ enum KestrelUIExperienceChecks {
             "focusSearchField() (⌘F) failed to focus NSSearchField field editor (firstResponder=\(String(describing: harness.window.firstResponder)), isSearchFieldFocused=\(harness.state.isSearchFieldFocused))"
         )
 
-        // Dispatch single-key 'p', 'x', and '.' while search field holds keyboard focus -> MUST NOT mutate triage/favorite!
-        await harness.sendKey(characters: "p", keyCode: 35)
-        await harness.sendKey(characters: "x", keyCode: 7)
-        await harness.sendKey(characters: ".", keyCode: 47)
-        await harness.pumpLayout(milliseconds: 20)
+        // Dispatch single-key 'f' and '.' while search field holds keyboard focus -> MUST NOT mutate Favorite!
+        await harness.sendKey(characters: "f", keyCode: 3)
+        await harness.pumpLayout(milliseconds: 15)
         try KestrelVerifyRunner.expect(
-            harness.state.asset(forID: "c20-unscanned-0")?.pickState == .undecided
-                && harness.state.asset(forID: "c20-unscanned-0")?.isFavorite == false
+            harness.state.asset(forID: "c20-unscanned-0")?.isFavorite == false
+                && harness.state.favoriteAssetCount == 1
                 && harness.state.selectedAssetID == "c20-unscanned-0",
-            "Single-key triage shortcuts ('p', 'x', '.') mutated asset while NSSearchField was focused!"
+            "Single-key Favorite shortcut ('f') mutated asset while NSSearchField was focused!"
+        )
+        await harness.sendKey(characters: ".", keyCode: 47)
+        await harness.pumpLayout(milliseconds: 15)
+        try KestrelVerifyRunner.expect(
+            harness.state.asset(forID: "c20-unscanned-0")?.isFavorite == false
+                && harness.state.favoriteAssetCount == 1
+                && harness.state.selectedAssetID == "c20-unscanned-0",
+            "Single-key Favorite shortcut ('.') mutated asset while NSSearchField was focused!"
         )
         _ = harness.window.makeFirstResponder(harness.hostingView)
         harness.state.isSearchFieldFocused = false
@@ -2627,8 +2754,11 @@ enum KestrelUIExperienceChecks {
         let plantChip = chips.first { $0.query == "plant" }
         let favChip = chips.first { $0.query == "favorite" }
         try KestrelVerifyRunner.expect(
-            birdChip?.matchCount == 3 && plantChip?.matchCount == 3 && favChip?.matchCount == 1,
-            "Unexpected searchSuggestionChips counts: \(chips)"
+            birdChip?.matchCount == 3
+                && plantChip?.matchCount == 3
+                && favChip?.matchCount == 1
+                && !chips.contains(where: { $0.query == "picked" || $0.title == "Picked" }),
+            "Unexpected searchSuggestionChips counts or retired Picked chip present: \(chips)"
         )
 
         // Clear search and verify full group restoration across Gallery (⌘1), Loupe (⌘2), and Insights (⌘3).
@@ -2823,9 +2953,9 @@ enum KestrelUIExperienceChecks {
         }
 
         // --- F2. 1-Click Burst Cull ("Keep Only This") ---
-        // Create a 3-frame burst backed by temp files, select a favorite winner while Compare Mode is active,
-        // and verify `keepOnlyAssetInGroup` marks the winner Picked, trashes the other 2 frames, keeps the
-        // winner selected, and exits Compare Mode cleanly.
+        // Create a 3-frame burst backed by temp files, select a winner while Compare Mode is active,
+        // and verify `keepOnlyAssetInGroup` trashes the other 2 frames, keeps the winner selected
+        // without mutating retired pickState, and exits Compare Mode cleanly.
         let burstCullNames = [
             "KESTREL_C20_KEEP_\(trashTag)_0.JPG",
             "KESTREL_C20_KEEP_\(trashTag)_1.JPG",
@@ -2903,8 +3033,8 @@ enum KestrelUIExperienceChecks {
             "Expected only winner \(winnerID) to remain in state.assets and on disk (remaining=\(remainingBurstIDs))"
         )
         try KestrelVerifyRunner.expect(
-            harness.state.asset(forID: winnerID)?.pickState == .picked,
-            "Expected winner \(winnerID) pickState == .picked after Keep Only This, got \(String(describing: harness.state.asset(forID: winnerID)?.pickState))"
+            harness.state.asset(forID: winnerID)?.pickState == .undecided,
+            "Expected winner \(winnerID) pickState to remain .undecided after Keep Only This (retired PickState must not mutate), got \(String(describing: harness.state.asset(forID: winnerID)?.pickState))"
         )
         try KestrelVerifyRunner.expect(
             harness.state.selectedAssetID == winnerID,
@@ -3645,7 +3775,7 @@ enum KestrelUIExperienceChecks {
                 && memState.groups.map(\.id) == ["g-k-1", "g-k-2", "g-k-3"]
                 && memState.group(forID: "g-k-2")?.kind == .single
                 && memState.group(forID: "g-k-2")?.assetIDs == ["k-b3"]
-                && memState.asset(forID: "k-b3")?.pickState == .picked
+                && memState.asset(forID: "k-b3")?.pickState == .undecided
                 && memState.stagedPhotoDeletionCount == 4,
             "Delta Undo setup (Keep Only This) unexpected state: groups=\(memState.groups.map(\.id)), staged=\(memState.stagedPhotoDeletionCount)"
         )
@@ -3698,7 +3828,7 @@ enum KestrelUIExperienceChecks {
         try KestrelVerifyRunner.expect(
             memState.group(forID: "g-k-2")?.kind == .single
                 && memState.group(forID: "g-k-2")?.assetIDs == ["k-b3"]
-                && memState.asset(forID: "k-b3")?.pickState == .picked
+                && memState.asset(forID: "k-b3")?.pickState == .undecided
                 && memState.stagedPhotoDeletionCount == 4,
             "First O(k) Delta Redo failed to re-apply Keep Only This"
         )
@@ -4766,14 +4896,6 @@ enum KestrelUIExperienceChecks {
                 let id = "a\(nextAssetIndex)"
                 let filename = "K\(nextAssetIndex).\(ext)"
                 let isFav = (fIdx == 0) && (gIdx % 25 == 0)
-                let pick: PickState
-                if fIdx == 0 && gIdx % 10 == 0 {
-                    pick = .picked
-                } else if fIdx == frameCount - 1 && gIdx % 17 == 0 {
-                    pick = .rejected
-                } else {
-                    pick = .undecided
-                }
 
                 assets100k.append(
                     PhotoAsset(
@@ -4781,7 +4903,6 @@ enum KestrelUIExperienceChecks {
                         filename: filename,
                         origin: .photoLibrary(localIdentifier: id),
                         metadata: groupMeta,
-                        pickState: pick,
                         isFavorite: isFav,
                         sharpnessScore: fIdx == 0 ? 88.0 : 72.0,
                         speciesLabel: nil,

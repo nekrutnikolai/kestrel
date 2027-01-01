@@ -125,7 +125,7 @@ public struct GearUsageBin: Identifiable, Equatable, Hashable, Sendable {
 public struct ShootInsightsSnapshot: Equatable, Sendable {
     public let totalPhotos: Int
     public let totalGroups: Int
-    public let pickedPhotos: Int
+    public let favoritePhotos: Int
     public let staleGPSExcludedCount: Int
     public let mapClusters: [SightingMapCluster]
     public let speciesBins: [SpeciesDistributionBin]
@@ -139,7 +139,7 @@ public struct ShootInsightsSnapshot: Equatable, Sendable {
     public static let empty = ShootInsightsSnapshot(
         totalPhotos: 0,
         totalGroups: 0,
-        pickedPhotos: 0,
+        favoritePhotos: 0,
         staleGPSExcludedCount: 0,
         mapClusters: [],
         speciesBins: [],
@@ -152,7 +152,7 @@ public struct ShootInsightsSnapshot: Equatable, Sendable {
     public init(
         totalPhotos: Int,
         totalGroups: Int,
-        pickedPhotos: Int,
+        favoritePhotos: Int,
         staleGPSExcludedCount: Int,
         mapClusters: [SightingMapCluster],
         speciesBins: [SpeciesDistributionBin],
@@ -162,7 +162,7 @@ public struct ShootInsightsSnapshot: Equatable, Sendable {
     ) {
         self.totalPhotos = totalPhotos
         self.totalGroups = totalGroups
-        self.pickedPhotos = pickedPhotos
+        self.favoritePhotos = favoritePhotos
         self.staleGPSExcludedCount = staleGPSExcludedCount
         self.mapClusters = mapClusters
         self.speciesBins = speciesBins
@@ -203,7 +203,7 @@ public enum ShootInsightsAggregator {
         guard !groups.isEmpty else { return .empty }
 
         var totalPhotos = 0
-        var pickedPhotos = 0
+        var favoritePhotos = 0
         var staleGPSCount = 0
 
         // Spatial grid (~0.005 deg ~= 500 m) for lightweight deterministic clustering,
@@ -249,8 +249,8 @@ public enum ShootInsightsAggregator {
                     firstMember = member
                 }
                 memberCount &+= 1
-                if member.pickState == .picked {
-                    pickedPhotos &+= 1
+                if member.isFavorite {
+                    favoritePhotos &+= 1
                 }
 
                 // 1. Group-level Species & Family Sighting tally (1 burst = 1 wildlife sighting).
@@ -441,7 +441,7 @@ public enum ShootInsightsAggregator {
         return ShootInsightsSnapshot(
             totalPhotos: totalPhotos,
             totalGroups: groups.count,
-            pickedPhotos: pickedPhotos,
+            favoritePhotos: favoritePhotos,
             staleGPSExcludedCount: staleGPSCount,
             mapClusters: mapClusters,
             speciesBins: speciesBins,

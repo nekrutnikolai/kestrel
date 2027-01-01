@@ -661,11 +661,11 @@ final class InspectorSpeciesController {
     }
 }
 
-/// Compact Apple Photos–inspired Info & Triage Inspector (`I` / `⌥⌘I`).
+/// Compact Apple Photos–inspired Info Inspector (`I` / `⌥⌘I`).
 ///
 /// Features a calm Wildlife Species header at the top (with interactive candidate popover,
 /// burst propagation with Undo, iNaturalist reference links, and strict opt-in online verification),
-/// paired with a clean file/date header, optical summary strip, triage flag control, and EV slider
+/// paired with a clean file/date header, Favorite & Trash controls, optical summary strip, and EV slider
 /// per Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
 public struct InspectorView: View {
     @Bindable var state: KestrelAppState
@@ -688,7 +688,7 @@ public struct InspectorView: View {
                     Divider()
                     headerCard(for: asset)
                     Divider()
-                    triageSection(for: asset)
+                    actionsSection(for: asset)
                     opticsCard(for: asset)
                     exposureSection
                     if let lat = asset.metadata.latitude, let lon = asset.metadata.longitude {
@@ -1165,23 +1165,33 @@ public struct InspectorView: View {
         }
     }
 
-    private func triageSection(for asset: PhotoAsset) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Flag")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-
-            Picker("Flag", selection: Binding(
-                get: { asset.pickState },
-                set: { state.setPickState($0) }
-            )) {
-                Text("Pick").tag(PickState.picked)
-                Text("None").tag(PickState.undecided)
-                Text("Reject").tag(PickState.rejected)
+    private func actionsSection(for asset: PhotoAsset) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                state.toggleFavorite(forAssetID: asset.id)
+            } label: {
+                Label(
+                    asset.isFavorite ? "Favorited" : "Favorite",
+                    systemImage: asset.isFavorite ? "heart.fill" : "heart"
+                )
+                .foregroundStyle(asset.isFavorite ? Color.pink : Color.primary)
+                .frame(maxWidth: .infinity)
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .accessibilityLabel("Photo triage flag")
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help(asset.isFavorite ? "Unfavorite Photo (.)" : "Favorite Photo (.)")
+            .accessibilityLabel(asset.isFavorite ? "Unfavorite photo" : "Favorite photo")
+
+            Button(role: .destructive) {
+                state.deleteSelectedPhotoOrGroup(confirmLocalTrash: state.confirmLocalTrashWithDialog)
+            } label: {
+                Label("Trash", systemImage: "trash")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help("Move selected photo to Trash (⌫)")
+            .accessibilityLabel("Move photo to Trash")
         }
     }
 

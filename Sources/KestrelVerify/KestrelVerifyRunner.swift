@@ -318,7 +318,7 @@ struct KestrelVerifyRunner {
             let a3 = PhotoAsset(
                 id: "s3", filename: "K3.JPG", origin: .localFile(URL(fileURLWithPath: "/tmp/nonexistent3.JPG")),
                 metadata: EXIFMetadata(cameraModel: "ILCE-1", lensModel: "FE 90mm", focalLengthMM: 90, pixelWidth: 4000, pixelHeight: 3000, isRAW: false),
-                pickState: .picked,
+                isFavorite: true,
                 speciesLabel: "Osprey"
             )
             state.assets = [a1, a2, a3]
@@ -332,6 +332,7 @@ struct KestrelVerifyRunner {
             // Verify ShootInsightsAggregator counts species by Sightings (1 burst of 2 frames = 1 sighting, not 2):
             let insights = state.currentInsightsSnapshot
             try expect(insights.hasValidGeotags && insights.mapClusters.count == 1, "Expected 1 map cluster")
+            try expect(insights.favoritePhotos == 1 && state.favoriteAssetCount == 1, "Expected 1 favorite photo across Insights and KestrelAppState")
             let kestrelBin = insights.speciesBins.first { $0.label == "American Kestrel" }
             try expect(kestrelBin?.sightingGroupCount == 1 && kestrelBin?.totalFrameCount == 2, "Species distribution must count Sightings (Groups), not raw burst frames")
 

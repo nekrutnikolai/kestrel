@@ -44,12 +44,10 @@ public enum SidebarSource: Hashable, Sendable {
 public enum GroupFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "All Groups"
     case favorites = "Favorites"
-    case picked = "Picked"
     case bursts = "Bursts"
     case focusStacks = "Focus Stacks"
     case panoramas = "Panoramas"
     case singles = "Singles"
-    case rejected = "Rejected"
 
     public var id: String { rawValue }
 
@@ -58,12 +56,10 @@ public enum GroupFilter: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .all: return "square.grid.2x2"
         case .favorites: return "heart"
-        case .picked: return "checkmark.circle"
         case .bursts: return "square.stack.3d.down.right"
         case .focusStacks: return "camera.metering.multispot"
         case .panoramas: return "pano"
         case .singles: return "photo"
-        case .rejected: return "xmark.circle"
         }
     }
 }
@@ -557,7 +553,7 @@ public final class KestrelAppState {
     @ObservationIgnored private var cachedFlatIndexByID: [String: Int]?
     @ObservationIgnored private var cachedGroupCountsByFilter: [GroupFilter: Int]?
     @ObservationIgnored private var cachedSuggestionChips: [SearchSuggestionChip]?
-    @ObservationIgnored private var cachedSummaryCounts: (picked: Int, rejected: Int, favorite: Int, hasMixedFormats: Bool)?
+    @ObservationIgnored private var cachedSummaryCounts: (favorites: Int, hasMixedFormats: Bool)?
     @ObservationIgnored private var cachedUnscannedWildlifeGroupCount: Int?
     @ObservationIgnored private var cachedInsightsSnapshot: ShootInsightsSnapshot?
     private enum MergedMasterCacheKind: Equatable {
@@ -1312,7 +1308,7 @@ public final class KestrelAppState {
             }
         } catch {
             Self.logger.error("SidecarCatalog failed to open: \(error.localizedDescription)")
-            self.errorMessage = "Catalog unavailable (picks won't persist across restarts): \(error.localizedDescription)"
+            self.errorMessage = "Catalog unavailable (favorites and metadata won't persist across restarts): \(error.localizedDescription)"
         }
 
         self.modelPackStatus = await services.speciesID.modelPackStatus()
@@ -1426,20 +1422,19 @@ public final class KestrelAppState {
             return true
         }
 
-        // Shift+Command+Delete (`⇧⌘⌫` / `⇧⌘⌦`) stages any remaining rejected photos and commits all
-        // staged Apple Photos deletions in a single macOS confirmation prompt.
+        // Shift+Command+Delete (`⇧⌘⌫` / `⇧⌘⌦`) commits all staged Apple Photos deletions
+        // in a single macOS confirmation prompt.
         if (event.keyCode == 51 || event.keyCode == 117),
            shortcutMods == [.command, .shift],
            !stagedPhotoDeletions.isEmpty {
-            commitRejectedAndStagedPhotoDeletions(confirmLocalTrash: confirmLocalTrashWithDialog)
+            triggerCommitStagedPhotoDeletions()
             return true
         }
 
         guard !assets.isEmpty else { return false }
 
-        // Bare Delete (`⌫` = 51 / Forward Delete `⌦` = 117), Command+Delete (`⌘⌫`),
-        // Option+Delete (`⌥⌫` / `⌥⌦` keep only winner in multi-frame group), and
-        // Shift/Shift+Command+Delete (`⇧⌫` / `⇧⌘⌫`) safe reversible deletion shortcuts.
+        // Bare Delete (`⌫` = 51 / Forward Delete `⌦` = 117), Command+Delete (`⌘⌫`), and
+        // Option+Delete (`⌥⌫` / `⌥⌦` keep only winner in multi-frame group) safe reversible deletion shortcuts.
         if event.keyCode == 51 || event.keyCode == 117 {
             let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
             if modifiers == [.option] {
@@ -1455,10 +1450,6 @@ public final class KestrelAppState {
                     return true
                 }
                 return false
-            }
-            if modifiers == [.shift] || modifiers == [.command, .shift] {
-                deleteAllRejectedAssets(confirmLocalTrash: confirmLocalTrashWithDialog)
-                return true
             }
             if modifiers.isEmpty || modifiers == [.command] {
                 deleteSelectedPhotoOrGroup(confirmLocalTrash: confirmLocalTrashWithDialog)
@@ -1604,21 +1595,12 @@ public final class KestrelAppState {
         case "g":
             workspaceMode = (workspaceMode == .gallery) ? .loupe : .gallery
             return true
-        case "p":
-            setPickState(.picked, advance: true)
-            return true
-        case "x":
-            setPickState(.rejected, advance: true)
-            return true
-        case "u":
-            setPickState(.undecided)
-            return true
         case ".":
             toggleFavorite()
             return true
         case "f":
-            showFocusPeaking.toggle()
-            showTransientHUD(showFocusPeaking ? "Focus Peaking On" : "Focus Peaking Off")
+            guard cleanModifiers.isEmpty else { return false }
+            toggleFavorite()
             return true
         case "z":
             toggleZoom100()
@@ -1642,24 +1624,17 @@ public final class KestrelAppState {
 
     // MARK: - Derived Window Chrome, Insights & Collections
 
-    private func resolvedSummaryCounts() -> (picked: Int, rejected: Int, favorite: Int, hasMixedFormats: Bool) {
+    private func resolvedSummaryCounts() -> (favorites: Int, hasMixedFormats: Bool) {
         _ = (assets.count, groups.count)
         if let cached = cachedSummaryCounts {
             return cached
         }
-        var picked = 0
-        var rejected = 0
-        var favorite = 0
+        var favorites = 0
         var sawRAW = false
         var sawStandard = false
         for item in assets {
-            switch item.pickState {
-            case .picked: picked &+= 1
-            case .rejected: rejected &+= 1
-            case .undecided: break
-            }
             if item.isFavorite {
-                favorite &+= 1
+                favorites &+= 1
             }
             if item.metadata.isRAW {
                 sawRAW = true
@@ -1668,9 +1643,7 @@ public final class KestrelAppState {
             }
         }
         let built = (
-            picked: picked,
-            rejected: rejected,
-            favorite: favorite,
+            favorites: favorites,
             hasMixedFormats: sawRAW && sawStandard
         )
         cachedSummaryCounts = built
@@ -1683,7 +1656,7 @@ public final class KestrelAppState {
     }
 
     /// Calm Apple Photos-style window subtitle (`"412 Photos · 68 Groups"`),
-    /// omitting redundant Picked counts already shown in the Sidebar.
+    /// omitting redundant filter counts already shown in the Sidebar.
     ///
     /// Note:
     ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
@@ -1740,19 +1713,9 @@ public final class KestrelAppState {
         return families.sorted()
     }
 
-    /// Number of assets currently flagged as `.picked` in the active source (`O(1)` memoized).
-    public var pickedAssetCount: Int {
-        resolvedSummaryCounts().picked
-    }
-
-    /// Number of assets currently flagged as `.rejected` in the active source (`O(1)` memoized).
-    public var rejectedAssetCount: Int {
-        resolvedSummaryCounts().rejected
-    }
-
     /// Number of assets currently marked as favorite (`isFavorite == true`) in the active source (`O(1)` memoized).
     public var favoriteAssetCount: Int {
-        resolvedSummaryCounts().favorite
+        resolvedSummaryCounts().favorites
     }
 
     /// Live group count for a smart `GroupFilter` row in the sidebar `Media Groups` section.
@@ -1769,12 +1732,10 @@ public final class KestrelAppState {
         }
         let lookup = assetsByIDSnapshot
         var favCount = 0
-        var pickedCount = 0
         var burstsCount = 0
         var stacksCount = 0
         var panosCount = 0
         var singlesCount = 0
-        var rejectedCount = 0
 
         for grp in groups {
             switch grp.kind {
@@ -1783,30 +1744,18 @@ public final class KestrelAppState {
             case .panorama: panosCount += 1
             case .single: singlesCount += 1
             }
-            var sawFav = false
-            var sawPicked = false
-            var sawRejected = false
-            for assetID in grp.assetIDs {
-                guard let item = lookup[assetID] else { continue }
-                if !sawFav && item.isFavorite { sawFav = true }
-                if !sawPicked && item.pickState == .picked { sawPicked = true }
-                if !sawRejected && item.pickState == .rejected { sawRejected = true }
-                if sawFav && sawPicked && sawRejected { break }
+            if grp.assetIDs.contains(where: { lookup[$0]?.isFavorite == true }) {
+                favCount += 1
             }
-            if sawFav { favCount += 1 }
-            if sawPicked { pickedCount += 1 }
-            if sawRejected { rejectedCount += 1 }
         }
 
         let built: [GroupFilter: Int] = [
             .all: groups.count,
             .favorites: favCount,
-            .picked: pickedCount,
             .bursts: burstsCount,
             .focusStacks: stacksCount,
             .panoramas: panosCount,
-            .singles: singlesCount,
-            .rejected: rejectedCount
+            .singles: singlesCount
         ]
         cachedGroupCountsByFilter = built
         return built[filter] ?? 0
@@ -1838,7 +1787,7 @@ public final class KestrelAppState {
         return false
     }
 
-    /// Concise human-readable description of the active subset scope (e.g., `"RAW · Picked"`, `"Search: \"bird\""`).
+    /// Concise human-readable description of the active subset scope (e.g., `"RAW · Favorites"`, `"Search: \"bird\""`).
     public var activeScopeSummary: String {
         var parts: [String] = []
         if case let .photosAlbum(album) = activeSource,
@@ -1904,10 +1853,6 @@ public final class KestrelAppState {
             base = groups.filter { grp in
                 grp.assetIDs.contains { lookup[$0]?.isFavorite == true }
             }
-        case .picked:
-            base = groups.filter { grp in
-                grp.assetIDs.contains { lookup[$0]?.pickState == .picked }
-            }
         case .bursts:
             base = groups.filter { $0.kind == .burst }
         case .focusStacks:
@@ -1916,10 +1861,6 @@ public final class KestrelAppState {
             base = groups.filter { $0.kind == .panorama }
         case .singles:
             base = groups.filter { $0.kind == .single }
-        case .rejected:
-            base = groups.filter { grp in
-                grp.assetIDs.contains { lookup[$0]?.pickState == .rejected }
-            }
         }
 
         if let family = speciesFamilyFilterLabel {
@@ -2973,60 +2914,6 @@ public final class KestrelAppState {
         }
     }
 
-    /// Updates the non-destructive culling `PickState` (`.picked`, `.rejected`, or `.undecided`) on a photo
-    /// with full `UndoManager` support and `SidecarCatalog` WAL SQLite persistence.
-    ///
-    /// Args:
-    ///   state: Desired `PickState` flag.
-    ///   targetID: Optional specific `PhotoAsset.id` (defaults to `selectedAssetID`).
-    ///   advance: When `true`, automatically advances to the next visible photo after applying the flag.
-    public func setPickState(_ state: PickState, forAssetID targetID: String? = nil, advance: Bool = false) {
-        guard let id = targetID ?? selectedAssetID,
-              let idx = assetIndexByID[id],
-              assets.indices.contains(idx) else { return }
-        let previousState = assets[idx].pickState
-        guard previousState != state else {
-            if advance { selectAdjacentAsset(offset: 1) }
-            return
-        }
-
-        undoManager.registerUndo(withTarget: self) { target in
-            target.setPickState(previousState, forAssetID: id, advance: false)
-        }
-
-        mutateAssetInPlace(at: idx) { $0.pickState = state }
-        let asset = assets[idx]
-        let activeCatalog = catalog
-
-        switch state {
-        case .picked: showTransientHUD("Picked")
-        case .rejected: showTransientHUD("Rejected")
-        case .undecided: showTransientHUD("Unflagged")
-        }
-
-        Task {
-            guard let activeCatalog else {
-                self.errorMessage = "Catalog is unavailable; triage state could not be saved to disk."
-                return
-            }
-            do {
-                try await activeCatalog.saveState(
-                    assetID: asset.id,
-                    pickState: state,
-                    sharpnessScore: asset.sharpnessScore,
-                    speciesLabel: asset.speciesLabel
-                )
-            } catch {
-                Self.logger.error("Failed to save pick state for \(asset.id): \(error.localizedDescription)")
-                self.errorMessage = "Failed to save triage flag: \(error.localizedDescription)"
-            }
-        }
-
-        if advance && id == selectedAssetID {
-            selectAdjacentAsset(offset: 1)
-        }
-    }
-
     // MARK: - Live Bi-Directional Favoriting & Safe Reversible Deletion
 
     private var defaultTargetAssetIDForAction: String? {
@@ -3342,7 +3229,6 @@ public final class KestrelAppState {
 
     private func stageApplePhotosDeletionsInMemory(
         photoTargets: [PhotoAsset],
-        winnerPickUpgrade: (assetID: String, previousState: PickState)? = nil,
         registerUndo: Bool = true
     ) -> [StagedPhotoDeletionRecord] {
         guard !photoTargets.isEmpty else { return [] }
@@ -3386,31 +3272,13 @@ public final class KestrelAppState {
             nextNeighborAssetID: neighbors.assetID
         )
 
-        if let upgrade = winnerPickUpgrade,
-           let idx = assetIndexByID[upgrade.assetID],
-           assets.indices.contains(idx) {
-            mutateAssetInPlace(at: idx) { $0.pickState = .picked }
-            let updatedAsset = assets[idx]
-            Task {
-                if let activeCatalog = try? await self.resolveCatalog() {
-                    try? await activeCatalog.saveState(
-                        assetID: updatedAsset.id,
-                        pickState: .picked,
-                        sharpnessScore: updatedAsset.sharpnessScore,
-                        speciesLabel: updatedAsset.speciesLabel
-                    )
-                }
-            }
-        }
-
         if registerUndo {
             undoManager.setActionName("Stage Delete")
             undoManager.registerUndo(withTarget: self) { target in
                 target.undoStagedPhotoDeletion(
                     records: records,
                     stagedTargets: photoTargets,
-                    priorDelta: priorDelta,
-                    winnerPickRevert: winnerPickUpgrade
+                    priorDelta: priorDelta
                 )
             }
         }
@@ -3421,8 +3289,7 @@ public final class KestrelAppState {
     private func undoStagedPhotoDeletion(
         records: [StagedPhotoDeletionRecord],
         stagedTargets: [PhotoAsset],
-        priorDelta: StagedDeletionDeltaUndo,
-        winnerPickRevert: (assetID: String, previousState: PickState)?
+        priorDelta: StagedDeletionDeltaUndo
     ) {
         let stagedIDs = records.map(\.assetID)
         let stagedIDSet = Set(stagedIDs)
@@ -3446,10 +3313,6 @@ public final class KestrelAppState {
             guard presentAssetIDs.insert(restored.id).inserted else { continue }
             let clampedIndex = min(max(0, entry.index), nextAssets.count)
             nextAssets.insert(restored, at: clampedIndex)
-        }
-        if let revert = winnerPickRevert,
-           let winnerIdx = nextAssets.firstIndex(where: { $0.id == revert.assetID }) {
-            nextAssets[winnerIdx].pickState = revert.previousState
         }
         assets = nextAssets
 
@@ -3492,19 +3355,6 @@ public final class KestrelAppState {
         }
         setGroupsAsSystemUpdate(sanitizeGroupsAgainstLiveAssets(nextGroups))
 
-        if let revert = winnerPickRevert, let revertedAsset = asset(forID: revert.assetID) {
-            Task {
-                if let activeCatalog = try? await self.resolveCatalog() {
-                    try? await activeCatalog.saveState(
-                        assetID: revertedAsset.id,
-                        pickState: revert.previousState,
-                        sharpnessScore: revertedAsset.sharpnessScore,
-                        speciesLabel: revertedAsset.speciesLabel
-                    )
-                }
-            }
-        }
-
         isUpdatingMultiSelectionInternally = true
         selectedGroupID = priorDelta.selectedGroupID
         selectedAssetID = priorDelta.selectedAssetID
@@ -3536,25 +3386,18 @@ public final class KestrelAppState {
 
         undoManager.setActionName("Stage Delete")
         undoManager.registerUndo(withTarget: self) { target in
-            target.redoStagedPhotoDeletion(
-                stagedTargets: stagedTargets,
-                winnerPickUpgrade: winnerPickRevert
-            )
+            target.redoStagedPhotoDeletion(stagedTargets: stagedTargets)
         }
 
         let noun = records.count == 1 ? "Photo" : "Photos"
         showTransientHUD("Undid Delete (\(records.count) \(noun))")
     }
 
-    private func redoStagedPhotoDeletion(
-        stagedTargets: [PhotoAsset],
-        winnerPickUpgrade: (assetID: String, previousState: PickState)?
-    ) {
+    private func redoStagedPhotoDeletion(stagedTargets: [PhotoAsset]) {
         let liveTargets = stagedTargets.compactMap { asset(forID: $0.id) ?? stagedAssetSnapshotsByID[$0.id] }
         let targetsToStage = liveTargets.isEmpty ? stagedTargets : liveTargets
         let records = stageApplePhotosDeletionsInMemory(
             photoTargets: targetsToStage,
-            winnerPickUpgrade: winnerPickUpgrade,
             registerUndo: true
         )
         guard !records.isEmpty else { return }
@@ -3882,18 +3725,6 @@ public final class KestrelAppState {
         showTransientHUD("Restored \(idsToRestore.count) \(noun)")
     }
 
-    private func commitRejectedAndStagedPhotoDeletions(confirmLocalTrash: Bool) {
-        Task {
-            let rejectedIDs = assets.filter { $0.pickState == .rejected }.map(\.id)
-            if !rejectedIDs.isEmpty {
-                _ = await deleteAssets(ids: rejectedIDs, confirmLocalTrash: confirmLocalTrash)
-            }
-            if !stagedPhotoDeletions.isEmpty {
-                _ = await commitStagedPhotoDeletions()
-            }
-        }
-    }
-
     /// Deletes all currently selected groups in `Gallery` mode or all currently selected photos
     /// in `Loupe` mode (`⌫` / `⌦` / `⌘⌫`).
     ///
@@ -3917,19 +3748,7 @@ public final class KestrelAppState {
         }
     }
 
-    /// Batch-deletes every photo currently marked as `.rejected` (`X`) (`⇧⌫` / `⇧⌘⌫`).
-    ///
-    /// Args:
-    ///   confirmLocalTrash: Whether to show a confirmation dialog for local filesystem photos.
-    public func deleteAllRejectedAssets(confirmLocalTrash: Bool = true) {
-        let rejectedIDs = assets.filter { $0.pickState == .rejected }.map(\.id)
-        guard !rejectedIDs.isEmpty else { return }
-        Task {
-            _ = await deleteAssets(ids: rejectedIDs, confirmLocalTrash: confirmLocalTrash)
-        }
-    }
-
-    /// Keeps a single winning photo in a multi-frame group (marking it `.picked`) and safely deletes
+    /// Keeps a single winning photo in a multi-frame group untouched and safely deletes
     /// or stages all other frames in that group for Apple Photos Recently Deleted or macOS Trash.
     ///
     /// Args:
@@ -3943,7 +3762,7 @@ public final class KestrelAppState {
     ///
     /// Note:
     ///   Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
-    ///   for reversible photo culling with single-step Undo/Redo across staged deletions and winner flags.
+    ///   for reversible photo culling with single-step Undo/Redo across staged deletions.
     @discardableResult
     public func keepOnlyAssetInGroup(
         winnerAssetID: String? = nil,
@@ -3988,15 +3807,8 @@ public final class KestrelAppState {
         }
 
         if stageApplePhotosDeletions && allOtherArePhotoLibrary {
-            let priorWinnerPick = asset(forID: winnerID)?.pickState
-            let winnerUpgrade: (assetID: String, previousState: PickState)? =
-                (priorWinnerPick != nil && priorWinnerPick != .picked)
-                ? (winnerID, priorWinnerPick!)
-                : nil
-
             let records = stageApplePhotosDeletionsInMemory(
                 photoTargets: otherTargets,
-                winnerPickUpgrade: winnerUpgrade,
                 registerUndo: true
             )
             guard !records.isEmpty else { return 0 }
@@ -4016,10 +3828,6 @@ public final class KestrelAppState {
 
         let deletedCount = await deleteAssets(ids: otherIDs, confirmLocalTrash: confirmLocalTrash)
         guard deletedCount > 0 else { return 0 }
-
-        if asset(forID: winnerID)?.pickState != .picked {
-            setPickState(.picked, forAssetID: winnerID, advance: false)
-        }
 
         isCompareModeActive = false
         compareCandidateAssetID = nil
@@ -4042,7 +3850,7 @@ public final class KestrelAppState {
     /// (for example while working inside the `.bursts` filter).
     ///
     /// Args:
-    ///   winnerID: Surviving winning `PhotoAsset.id` that was marked `.picked`.
+    ///   winnerID: Surviving winning `PhotoAsset.id`.
     ///   preCullNextGroupID: Adjacent `PhotoGroup.id` computed from `filteredGroups` prior to culling.
     ///
     /// Note:
@@ -7015,7 +6823,7 @@ public final class KestrelAppState {
             }
         } catch {
             Self.logger.error("Failed to read catalog states: \(error.localizedDescription)")
-            self.errorMessage = "Could not load saved picks from catalog: \(error.localizedDescription)"
+            self.errorMessage = "Could not load saved metadata from catalog: \(error.localizedDescription)"
             return loaded
         }
     }

@@ -9,7 +9,7 @@ Kestrel is designed to feel like a first-party Apple pro utility—calm, dark-ne
 1. **Group-First, Not Grid-First:** Open a 600-photo shoot and see ~45 digestible *groups* instead of 600 repetitive thumbnails.
 2. **Zero-Friction Triage:** You should be able to cull an entire wildlife shoot with one hand on the keyboard and zero modal interruptions.
 3. **Color-Neutral Canvas:** Use macOS system materials (vibrant translucent sidebar/toolbar) paired with a neutral-gray, Display P3 color-managed Metal viewport so UI chrome never biases exposure or white-balance judgment.
-4. **Non-Destructive Confidence:** Rejects are flagged (dimmed/hidden), never silently deleted; focus stacks and panoramas always preserve their source brackets.
+4. **Non-Destructive Confidence:** Culls stage reversibly into **Staged Trash** (or Apple Photos *Recently Deleted* / macOS *Trash*) with full `⌘Z` / `⌃Z` Undo—never silently erased; focus stacks and panoramas always preserve their source brackets.
 
 ---
 
@@ -29,8 +29,8 @@ A centered Apple Photos–style segmented control in the unified toolbar switche
 │                  │         or Sightings Map & Insights            │ Falco sparverius   │
 │ MEDIA GROUPS     │                                                │                    │
 │ ▸ Favorites   ♥  │            [ 100% · Fit · Peaking ]            │ SONY A1 · 200-600G │
-│ ▸ Rejected    ✕  │────────────────────────────────────────────────│ 600mm f/5.6 1/2000 │
-│ ▸ Staged Trash 2 │  [★1] [ 2 ] [ 3 ] [ 4 ]  ← Burst Filmstrip     │ [♥] [Pick|Reject]  │
+│ ▸ Staged Trash 2 │────────────────────────────────────────────────│ 600mm f/5.6 1/2000 │
+│                  │  [★1] [ 2 ] [ 3 ] [ 4 ]  ← Burst Filmstrip     │ [♥ Favorite]       │
 │                  │   ═══  ───   ───   ───     + Sharpness Bars    │ [Move to Trash]    │
 │ FOLDERS      [+] │                                                │                    │
 │ ▸ Bosque Shoot   │                                                │                    │
@@ -39,28 +39,28 @@ A centered Apple Photos–style segmented control in the unified toolbar switche
 
 ### Column 1 — Clean, Fixed-Size Library Sidebar (Zero Per-Photo or Taxonomic Wall Clutter)
 - **Apple Photos Albums:** Defaults to **`All Photos`** (full library, newest-first progressive background scoring) alongside user albums and smart collections. Clicking the active album or **`All Photos`** in `Insights` (`⌘3`) resets any active drill-down filter to show whole-library analytics.
-- **Media Groups:** Quick triage filters for **`Favorites`** (`♥`), **`Rejected`** (`✕`), and contextual **`Staged Trash`** (appears automatically when `>= 1` Apple Photos deletion is staged—keeping the top window toolbar completely clutter-free—with a review popover offering per-item **`Restore`**, **`Restore All`**, and single-batch **`Empty…`** / `⇧⌘⌫`).
+- **Media Groups:** Quick triage filters for **`Favorites`** (`♥`) and contextual **`Staged Trash`** (appears automatically when `>= 1` Apple Photos deletion is staged—keeping the top window toolbar completely clutter-free—with a review popover offering per-item **`Restore`**, **`Restore All`**, and single-batch **`Empty…`** / `⇧⌘⌫`).
 - **Folders (`+`):** Header **`+`** button opens a local RAW shoot folder or SD card (`⌘O`), followed by recent local directories.
 - **Intentionally Excluded from Sidebar:** Individual photo/group rows and raw Latin taxonomic family walls (`-idae` / `-aceae`) are excluded from the sidebar so it stays compact and predictable at 100,000+ photo scale. Taxonomic exploration lives in **`⌘F` Toolbar Search** (`"bird"`, `"plant"`, `"owl"`, `"Falconidae"`) and **`Insights` (`⌘3`)** (`Species | Families` toggle).
 
 ### Decluttered Apple Photos–Style Top Window Toolbar
-- **Truly Centered Workspace Switcher & Simplified Subtitle:** Removing `Open Folder` (moved to Sidebar `Folders +`), `Staged Trash` (moved to Sidebar `Media Groups`), and `Focus Peaking` / `1:1 Zoom` (available on the Loupe floating HUD and `F` / `Space` / `Z` shortcuts) lets **`Gallery` (`⌘1`) | `Loupe` (`⌘2`) | `Insights` (`⌘3`)** sit cleanly centered, paired with a calm two-part window subtitle (`"248 Photos · 42 Groups"`).
+- **Truly Centered Workspace Switcher & Simplified Subtitle:** Removing `Open Folder` (moved to Sidebar `Folders +`), `Staged Trash` (moved to Sidebar `Media Groups`), and `Focus Peaking` / `1:1 Zoom` (available on the Loupe floating HUD, View menu, and `Space` / `Z` shortcuts) lets **`Gallery` (`⌘1`) | `Loupe` (`⌘2`) | `Insights` (`⌘3`)** sit cleanly centered, paired with a calm two-part window subtitle (`"248 Photos · 42 Groups"`).
 - **Single Unified Activity Ring (`UnifiedActivityToolbarView`):** Consolidates Wildlife Identification and Sequential Background Focus Stack / Panorama Merges into one compact toolbar control with zero idle text bloat:
   - **Idle:** A single crisp `sparkles` icon button (accessibility label **`"Identify Wildlife"`**) that launches an offline BioCLIP 2.5 Neural Engine scan across unscanned sightings on click.
   - **Active (Wildlife Scan and/or Background Merges):** Morphs smoothly in place into a `16×16` determinate circular progress ring with short live status/ETA (`~35s left`, `Stacking 14 · 62%`). Clicking opens one unified activity popover showing the active Wildlife Scan progress bar, item count, and **Stop** button alongside the sequential Focus Stack / Panorama merge queue (thumbnail, stage label, **`View`**, **`Cancel`**, queued items, and recently completed **`View Result`** entries). When a background merge finishes while you are viewing another photo or tab, a brief `.ultraThinMaterial` floating completion capsule with a one-click **`View`** button appears cleanly at the bottom of `Gallery`, `Loupe`, or `Insights`.
-- **Unclipped Concise Search (`⌘F`):** Native toolbar search field with concise **`"Search…"`** placeholder so text never clips on 13–14″ displays, supporting natural biological kinds (`"bird"`, `"plant"`, `"animal"`, `"insect"`), vernacular wildlife groups (`"owl"`, `"raptor"`, `"duck"`, `"cactus"`), coarse Apple Vision scene tags (`"flower"`, `"mountain"`, `"sunset"`), EXIF optics (`"600mm"`, `"Sony"`), and triage state (`"favorite"`, `"picked"`), complete with live quick-filter suggestion chips.
+- **Unclipped Concise Search (`⌘F`):** Native toolbar search field with concise **`"Search…"`** placeholder so text never clips on 13–14″ displays, supporting natural biological kinds (`"bird"`, `"plant"`, `"animal"`, `"insect"`), vernacular wildlife groups (`"owl"`, `"raptor"`, `"duck"`, `"cactus"`), coarse Apple Vision scene tags (`"flower"`, `"mountain"`, `"sunset"`), EXIF optics (`"600mm"`, `"Sony"`), and triage state (`"favorite"`), complete with live quick-filter suggestion chips.
 - **Instant Staged Apple Photos Deletion (Sidebar `Media Groups → Staged Trash`):** Because macOS PhotoKit displays a system TCC confirmation dialog on every `PHAssetChangeRequest.deleteAssets` call, Kestrel stages Apple Photos deletions instantaneously by default (configurable in **`Settings (⌘,) → Deletion & Trash`**) so you can cull hundreds of frames with zero modal popups. Deleted photos hide immediately across **Gallery**, **Loupe**, and **Insights**, persist safely in SQLite `SidecarCatalog` across album switches and restarts, and support full **`⌘Z` / `⌃Z` Undo** and **`⇧⌘Z` / `⌃Y` Redo**. Committing via Sidebar **`Staged Trash → Empty…`** or **`⇧⌘⌫`** sends all staged deletions to Apple Photos *Recently Deleted* in **one single macOS confirmation**; quitting (**`⌘Q`**) while deletions remain staged presents a clean three-option macOS confirmation (**`Delete from Photos & Quit`**, **`Keep Staged & Quit`**, or **`Cancel`**).
 
 ### Column 2 — Metal-Backed Stage + Group Filmstrip
 Adapts cleanly to the active group type and supports **cursor-anchored zoom & zero-copy APFS `clonefile` PhotoKit RAW loading**: trackpad pinch magnification, `⌥`/`⌘`-scroll wheel zoom, and double-click `1:1` inspection all anchor smoothly onto the pointer location on both RAW and merged Focus Stack / Panorama canvases, while high-zoom RAW upgrades stage full-resolution PhotoKit originals via zero-copy APFS `clonefile` for fast, pixelation-free eye inspection.
 - **Burst Triage Mode:**
   - Large GPU-accelerated viewport with instant switching between frames in the burst.
-  - **1-Click Burst Culling (`Keep Only This` / `Keep Only Winner` / `⌥⌫`):** Once you spot the keeper in the Loupe Burst HUD (or via **`Keep Only Winner`** in the 2-Up Synced Compare bar, **`Keep Only Current Frame (⌥⌫)`** in any multi-frame group's `⋯` menu, or `⌥⌫`), one click marks that frame **Picked**, collapses the burst cleanly, exits Compare Mode if active, and reversibly moves all remaining frames in the group to **Apple Photos *Recently Deleted*** or **macOS *Trash***.
+  - **1-Click Burst Culling (`Keep Only This` / `Keep Only Winner` / `⌥⌫`):** Once you spot the keeper in the Loupe Burst HUD (or via **`Keep Only Winner`** in the 2-Up Synced Compare bar, **`Keep Only Current Frame (⌥⌫)`** in any multi-frame group's `⋯` menu, or `⌥⌫`), one click keeps that winning frame, collapses the burst cleanly, exits Compare Mode if active, and reversibly stages or moves all remaining frames in the group to **Apple Photos *Recently Deleted*** or **macOS *Trash***.
   - **Bottom Filmstrip:** Shows every frame in the burst with a mini subject-sharpness bar, a gold star on Kestrel's auto-recommended keeper, and native macOS multi-selection (`⌘-Click` non-contiguous toggle, `⇧-Click` / `⇧-Arrow` contiguous range, `⌘A` select all frames in group). Selecting `> 1` frames reveals top-leading accent checkmarks, a multi-select context menu (**`Delete N Selected Photos…`** / **`Deselect Others`**), and a compact leading `.ultraThinMaterial` batch-selection pill (**`N Selected · Delete · ×`**) that never obscures thumbnails.
   - **Synced 100% Compare (`C`):** Splits the canvas into 2-up locked-pan/locked-zoom loupes automatically centered on the **detected animal/eye bounding box**—so comparing eye sharpness across near-identical frames takes one keypress, with a **`Keep Only Winner`** action right in the Compare bar. Switching to another group automatically exits Compare Mode and clears the pinned candidate so Group A's candidate never leaks into Group B.
 - **Focus Stack Mode (Burst-First Policy, Zero Slider Bloat):**
   - Promoted only when `>= 3` locked frames (`< 1.5%` translation) demonstrate global sharpness stability and a true bidirectional spatial focus-plane sweep across depth zones; all other sequences remain `.burst` by default.
-  - Live slice scrubber + optional **Focus-Peaking Heatmap** (`F`) showing which areas of each slice are tack-sharp, plus a 1-click **`Not a Stack`** Loupe HUD override that reverts the group to `.burst`, locks `groupKindOverride` in SQLite, and logs structured feedback (and **`Keep Only Current Frame (⌥⌫)`** in the `⋯` menu if you decide to keep a single frame instead of merging).
+  - Live slice scrubber + optional **Focus-Peaking Heatmap** showing which areas of each slice are tack-sharp, plus a 1-click **`Not a Stack`** Loupe HUD override that reverts the group to `.burst`, locks `groupKindOverride` in SQLite, and logs structured feedback (and **`Keep Only Current Frame (⌥⌫)`** in the `⋯` menu if you decide to keep a single frame instead of merging).
   - Checkboxes on filmstrip slices to exclude wind-blurred frames, plus a clean 2-option **`Natural` | `Detailed`** fusion toggle (no technical tuning sliders):
     - **`Natural`** *(Guided-Filter Depth Map)*: Smooth continuous depth surface preserving exact single-slice color and noise-free creamy bokeh.
     - **`Detailed`** *(Edge-Aware Extended-Linear Pyramid)*: Symmetric running-max softmax with automatic MAD bokeh noise gating for tack-sharp intersecting bristles, feathers, and complex 3D macro.
@@ -88,31 +88,29 @@ Every common action is bound to standard macOS / photography muscle memory and m
 | `⌘F` | Focus toolbar **Search** (all single-key triage and bare `⌫` shortcuts are suppressed while search holds focus) |
 | `←` / `→` | Step previous / next photo freely backward and forward across group boundaries in Loupe (entering Loupe automatically releases `⌘F` search text focus so arrow keys never stall on the toolbar search field) |
 | `↑` / `↓` or `Tab` / `⇧Tab` | Previous / next group |
-| `P` / `X` / `U` | Toggle **Pick** (keeper), **Reject**, or **Unflag** on current frame |
-| `.` | Toggle **Favorite** (`♥`, synced live to Apple Photos `PHAsset.isFavorite`) |
-| `Return` | Open selected group in **Loupe** (Gallery) or **Commit Group** (Compare) |
-| `C` | Toggle **2-Up Synced 100% Compare** (auto-centered on detected subject; includes **`Keep Only Winner`**; switching groups automatically exits Compare and clears the pinned candidate) |
-| `⌥⌫` / `⌥⌦` | **Keep Only This / Keep Only Winner** — marks the active frame (or Compare winner) **Picked** and reversibly moves every other frame in the group to **Apple Photos *Recently Deleted*** or **macOS *Trash*** (also in the Loupe Burst HUD and multi-frame `⋯` group actions menu) |
+| `F` or `.` | Toggle **Favorite** (`♥`, synced live to Apple Photos `PHAsset.isFavorite`) |
+| `Return` | Open selected group in **Loupe** (Gallery) |
+| `C` | Toggle **2-Up Synced 100% Compare** (auto-centered on detected subject; includes **`Keep Only Winner`**, `♥` Favorite, `Swap`, and `Pin Left`; switching groups automatically exits Compare and clears the pinned candidate) |
+| `⌥⌫` / `⌥⌦` | **Keep Only This / Keep Only Winner** — keeps the active frame (or Compare winner) and reversibly stages/moves every other frame in the group to **Apple Photos *Recently Deleted*** or **macOS *Trash*** (also in the Loupe Burst HUD and multi-frame `⋯` group actions menu) |
 | `Space` or `Z` | Toggle **Fit ↔ 100% Loupe** (pinch, `⌥`/`⌘`-scroll, and double-click `1:1` zoom anchor directly onto the mouse cursor; supports two-finger trackpad scroll panning and click-drag panning while zoomed on both RAW and merged master canvases) |
-| `F` | Toggle **Focus-Peaking / Sharpness Heatmap** overlay |
 | `I` or `⌥⌘I` | Toggle collapsible **Info Inspector** (click identified **Wildlife Species** card in Loupe to toggle the zoom/pan-locked **Animal Bounding-Box & Species Name Callout** on the photo; `Esc` dismisses) |
 | `⌘-Click` / `⇧-Click` / `⇧-Arrow` | Multi-select non-contiguous (`⌘-Click`) or contiguous range (`⇧-Click` / `⇧-Arrow`) groups in **Gallery** or frames in the **Loupe Filmstrip** (reveals accent checkmarks, batch context menu, and floating batch **Delete** pill only while `> 1` items are selected) |
 | `⌘A` | Select all visible groups in **Gallery** or all frames in the active **Loupe Filmstrip** (`Esc` or clicking empty canvas clears multi-selection) |
-| `⌫` (`Delete`) or `⌘⌫` | Stage selected Apple Photos photo(s) (Loupe / Filmstrip multi-selection) or group(s) (Gallery multi-selection) into **Staged Trash** instantly with zero TCC popups (or move local files to **macOS Finder Trash**); `⇧⌫` deletes all Rejected; safely guarded while `⌘F` search or modals hold focus |
+| `⌫` (`Delete`) or `⌘⌫` | Stage selected Apple Photos photo(s) (Loupe / Filmstrip multi-selection) or group(s) (Gallery multi-selection) into **Staged Trash** instantly with zero TCC popups (or move local files to **macOS Finder Trash**); safely guarded while `⌘F` search or modals hold focus |
 | `⇧⌘⌫` | **Empty Staged Trash** — commit all staged Apple Photos deletions to Apple Photos *Recently Deleted* in one single macOS confirmation prompt (also via Sidebar **`Media Groups → Staged Trash`** or the **`⌘Q`** quit guard) |
 | `B` | Jump directly to **Best Auto-Ranked Frame** in current burst |
 | `⌘M` | Run primary group merge (**Merge Focus Stack** or **Stitch Panorama**) |
 | `⌘I` | Trigger **Wildlife Species ID** / focus species confirmation |
-| `⌘⇧E` | **Send Picks & Masters to Apple Photos** (or Export to Disk) |
-| `⌘Z` / `⌃Z` & `⇧⌘Z` / `⌃Y` | Full Undo / Redo across staged Apple Photos deletions, picks, rejects, favorites, group splits/merges, and species tags |
+| `⌘⇧E` | **Send Favorites & Masters to Apple Photos** (or Export to Disk) |
+| `⌘Z` / `⌃Z` & `⇧⌘Z` / `⌃Y` | Full Undo / Redo across staged Apple Photos deletions, favorites, group splits/merges, and species tags |
 
 ---
 
 ## 4. macOS Menu Bar, Toolbars & Settings
 
-- **Native Menu Bar:** `File` (Open Folder, Open SD Card, Connect Apple Photos, Import Picks to Photos, Export Masters), `Edit` (Undo/Redo, Pick/Reject, Group/Ungroup), `View` (Loupe, Compare, Focus Peaking, Clipping Warnings, Toggle Sidebar/Inspector), `Process` (Focus Stack, Stitch Panorama, Identify Wildlife, Verify Online), `Window`, `Help`.
+- **Native Menu Bar:** `File` (Open Folder, Open SD Card, Connect Apple Photos, Import Favorites to Photos, Export Masters), `Edit` (Undo/Redo, Favorite, Keep Only This, Delete, Group/Ungroup), `View` (Loupe, Compare, Focus Peaking, Clipping Warnings, Toggle Sidebar/Inspector), `Process` (Focus Stack, Stitch Panorama, Identify Wildlife, Verify Online), `Window`, `Help`.
 - **Standard macOS `Settings` Window (`⌘,`):**
-  1. **General:** Default source behavior, auto-advance on pick, confirmation rules.
+  1. **General:** Default source behavior, confirmation rules.
   2. **RAW & Performance:** Preview vs. full RAW loupe preference, export format defaults (16-bit TIFF / 10-bit HEIF / JPEG), Metal cache size limit, background indexing thermal policy.
   3. **Apple Photos & Deletion:** Default destination album naming, whether to import RAW + merged masters or masters only, tag/caption mapping, optional post-import source archive folder, **`Stage Apple Photos deletions into a single batch prompt`** (enabled by default for zero-interruption culling with `⌘Z` / `⌃Z` Undo and `⇧⌘⌫` / `⌘Q` batch commit), and local Finder Trash confirmation toggle.
   4. **Wildlife ID & Privacy:** Manage downloaded offline Core ML species packs (with automatic E5 compiled-cache cleanup), enable/disable offline geo-prior, explicit opt-in toggle for online lookup, provider selection (candidate-grounded BYO Vision-LLM key in macOS Keychain / BYO Pl@ntNet API for flora; read-only iNaturalist `/v1/taxa` reference links), coordinate fuzzing setting, and **`Export Feedback JSON…`** to export local `SidecarCatalog` misclassified group & wildlife species feedback records.
@@ -133,8 +131,8 @@ Every common action is bound to standard macOS / photography muscle memory and m
 To keep Kestrel feeling like a lightweight, fast native macOS creative instrument rather than a cluttered multi-panel dashboard:
 
 1. **Canvas-First Cold Launch:** Open directly to the Sidebar + Display P3 Metal Canvas (2-column) in `< 100 ms` with the Info Inspector collapsed by default (`I` or `⌥⌘I` opens it on demand) and zero splash/loading windows.
-2. **One Home Per Control:** Group filtering lives once in the toolbar/sidebar filter menu; viewport zoom (`Space`/`Z`) and focus peaking (`F`) live on the keyboard and whisper-quiet Pixelmator-style bottom-center Loupe HUD rather than crowding the left of the centered `Gallery | Loupe | Insights` switcher; Wildlife Identification and Background Merges share one unified toolbar Activity Ring; `Staged Trash` and `Folders +` live cleanly in the sidebar; and the bottom filmstrip auto-collapses on 1-frame Singles to maximize vertical canvas space.
-3. **Continuous One-Handed Culling Rhythm:** Window-level non-text key monitoring ensures `←`/`→`, `↑`/`↓`, `P`, `X`, `U`, `Space`, `Z`, `F`, and `I` work reliably even after clicking thumbnails or sidebar rows, and `←`/`→` steps seamlessly across group boundaries so you can cull an entire shoot continuously.
+2. **One Home Per Control:** Group filtering lives once in the toolbar/sidebar filter menu; viewport zoom (`Space`/`Z`) and focus peaking live on the keyboard, View menu, and whisper-quiet Pixelmator-style bottom-center Loupe HUD rather than crowding the left of the centered `Gallery | Loupe | Insights` switcher; Wildlife Identification and Background Merges share one unified toolbar Activity Ring; `Staged Trash` and `Folders +` live cleanly in the sidebar; and the bottom filmstrip auto-collapses on 1-frame Singles to maximize vertical canvas space.
+3. **Continuous One-Handed Culling Rhythm:** Window-level non-text key monitoring ensures `←`/`→`, `↑`/`↓`, `F`, `.`, `⌫`, `⌥⌫`, `Space`, `Z`, and `I` work reliably even after clicking thumbnails or sidebar rows, and `←`/`→` steps seamlessly across group boundaries so you can cull an entire shoot continuously.
 4. **Zero Telemetry Jargon:** Never flash bit-depth/pipeline badges (like `"16-bit GPU RAW"`) on photo navigation—show progress pills only for genuine iCloud network transfers.
 5. **Contextual Phase 1–4 Workflows (No Mode Wizards):** Burst Compare (`C` 2-up locked-pan/zoom), Focus Stack (`[Merge Stack]`), Panorama (`[Stitch]`), and Species ID (quiet header in Info Inspector with 1-click popover for alternates & opt-in online verify) activate contextually on the selected group inside the same single canvas.
 
@@ -150,7 +148,7 @@ Traditional photo grids dump 800 repetitive burst frames onto screen. Kestrel's 
     - **Burst:** `square.stack.3d.down.right` + count (e.g., `12`)
     - **Focus Stack:** `camera.metering.multispot` + slice count (e.g., `14`; upgrades in place to a `10×10 pt` circular progress ring `14 · 62%` while actively merging or `clock.fill` `14 · Queued` while waiting in the sequential queue; subtle accent tint once merged)
     - **Panorama:** `pano` + frame count (e.g., `5`; upgrades in place with the same mini progress ring or queued indicator during background stitching)
-  - **Keeper Cue:** Quiet green checkmark dot in the bottom-right corner only when a group contains ≥1 Picked keeper; whole-group rejects dim to `35%` opacity.
+  - **Keeper Cue:** Quiet heart (`♥`) indicator only when a group contains ≥1 Favorited photo; culled photos move cleanly out of view into reversible Staged Trash.
 - **Native Apple Photos Ergonomics:**
   - **Hover-Skimming:** Moving the pointer horizontally across a Burst or Focus Stack tile skims smoothly through its member frames in place without opening the group.
   - **Pinch / Slider Sizing & Aspect Toggle:** Trackpad pinch (or subtle toolbar size slider + Square/Aspect toggle) scales grid density smoothly from compact contact-sheet overview to large cards.
@@ -162,7 +160,7 @@ Traditional photo grids dump 800 repetitive burst frames onto screen. Kestrel's 
 
 ## 8. Insights & Sightings Map (`⌘3`) — Audited Minimalist Spec
 
-Accessible via **`Insights` (`⌘3`)** in the centered toolbar switcher and automatically scoped to the active shoot/album (and active toolbar filter, so toggling **`Picked`** instantly shows insights for your keepers only):
+Accessible via **`Insights` (`⌘3`)** in the centered toolbar switcher and automatically scoped to the active shoot/album (and active toolbar filter, so toggling **`Favorites`** instantly shows insights for your favorited keepers only):
 
 - **What Is Included (Actionable Visual Lenses, Not Dead Ink):**
   1. **Interactive Sightings Map (`MapKit`, Top ~55%):**

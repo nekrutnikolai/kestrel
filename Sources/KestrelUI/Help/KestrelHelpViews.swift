@@ -205,30 +205,29 @@ private enum KestrelHelpCatalog {
             return [
                 HelpFeatureCardModel(
                     id: "triage.culling",
-                    icon: "checkmark.circle",
+                    icon: "heart.fill",
                     accent: .green,
-                    title: "Single-Key Culling",
-                    badge: "Auto-Advance",
-                    summary: "Rapidly mark frames in Loupe or Gallery with immediate advance to the next photo.",
+                    title: "Favorites & Instant Culling",
+                    badge: "Apple Photos Sync",
+                    summary: "Mark standout frames as Favorites (♥) and move unwanted shots to Staged Trash without popup interruptions.",
                     bullets: [
-                        "P — Pick frame and advance to the next candidate.",
-                        "X — Reject frame and advance immediately.",
-                        "U — Clear Pick/Reject flag back to unmarked.",
-                        ". (Period) — Toggle Favorite directly in Apple Photos."
+                        "F or . (⌥⌘.) — Toggle Favorite (♥), synced 1:1 with Apple Photos Favorites.",
+                        "⌫ — Move selected photo(s) or group(s) to Staged Trash (instant, zero popup interruption).",
+                        "⌘Z / ⌃Z — Undo any Favorite toggle or Staged Trash deletion immediately."
                     ],
-                    shortcuts: ["P", "X", "U", "."]
+                    shortcuts: ["F", ".", "⌥⌘.", "⌫", "⌘Z"]
                 ),
                 HelpFeatureCardModel(
                     id: "triage.multiselect",
                     icon: "checklist",
                     accent: .accent,
                     title: "Multi-Select in Gallery & Filmstrip",
-                    badge: "Batch Actions",
-                    summary: "Select multiple groups in Gallery or frames in the Loupe Filmstrip to flag, compare, or trash together.",
+                    badge: "Batch Delete",
+                    summary: "Select multiple groups in Gallery or frames in the Loupe Filmstrip for batch delete or comparison.",
                     bullets: [
                         "⌘-Click — Toggle individual groups or frames.",
                         "⇧-Click — Select a contiguous range from the anchor.",
-                        "⌘A — Select all visible groups or frames."
+                        "⌘A — Select all visible groups or frames for batch delete."
                     ],
                     shortcuts: ["⌘-Click", "⇧-Click", "⌘A"]
                 ),
@@ -238,10 +237,10 @@ private enum KestrelHelpCatalog {
                     accent: .orange,
                     title: "Burst Winner Pruning",
                     badge: "⌥⌫ Keep Only This",
-                    summary: "Lock in the sharpest wildlife frame and sweep away the rest of the burst in one keystroke.",
+                    summary: "Keep the winning frame in a burst or 2-Up Compare and sweep away the rest in one keystroke.",
                     bullets: [
-                        "Marks the active frame Picked automatically.",
-                        "Stages every other frame in the burst for deletion.",
+                        "Keeps the active winning frame in your burst or 2-Up Compare.",
+                        "Moves all other burst frames to Staged Trash / Trash.",
                         "100% undoable with ⌘Z or ⌃Z at any point."
                     ],
                     shortcuts: ["⌥⌫", "⌘Z", "⌃Z"]
@@ -252,11 +251,11 @@ private enum KestrelHelpCatalog {
                     accent: .red,
                     title: "Staged Apple Photos Trash",
                     badge: "Single System Prompt",
-                    summary: "Press ⌫ to stage Apple Photos deletions locally in Kestrel's Sidebar Trash with zero dialog interruption.",
+                    summary: "Press ⌫ to move selected photo(s) or group(s) to Staged Trash locally with zero dialog interruption.",
                     bullets: [
-                        "Instant removal from your active workspace with O(k) Undo/Redo.",
+                        "Instant removal from your active workspace with O(k) Undo/Redo (⌘Z / ⌃Z).",
                         "Review staged frames anytime in Sidebar Trash before committing.",
-                        "Confirm Apple Photos' mandatory system sheet once on Empty… (⇧⌘⌫) or Quit."
+                        "Empty Staged Trash (⇧⌘⌫) in a single Apple Photos confirmation."
                     ],
                     shortcuts: ["⌫", "⇧⌘⌫", "⌘Z"]
                 )
@@ -316,9 +315,9 @@ private enum KestrelHelpCatalog {
                     bullets: [
                         "Left pane holds your Pinned Anchor; Right pane steps through Candidates.",
                         "Zooming or panning either frame moves both in lockstep.",
-                        "Compare eye sharpness across rapid telephoto bursts effortlessly."
+                        "Press F or . (⌥⌘.) to toggle Favorite (♥), or ⌥⌫ (Keep Only This) to trash other burst frames."
                     ],
-                    shortcuts: ["C", "⌥⌘C", "Esc"]
+                    shortcuts: ["C", "⌥⌘C", "⌥⌫", "Esc"]
                 )
             ]
 
@@ -520,7 +519,7 @@ private enum KestrelHelpCatalog {
                     summary: "All triage decisions and analysis stay synchronized locally without polluting source folders.",
                     bullets: [
                         "Stored at ~/Library/Application Support/Kestrel/catalog.sqlite.",
-                        "Persists picks, group overrides, staged trash, optical EXIF, and species predictions."
+                        "Persists Favorites sync state, group overrides, Staged Trash, optical EXIF, and species predictions."
                     ],
                     shortcuts: []
                 ),
@@ -629,19 +628,16 @@ private enum KestrelHelpCatalog {
         ),
         HelpShortcutGroupModel(
             id: "culling",
-            title: "Culling & Staged Trash",
-            icon: "checkmark.seal",
+            title: "Favorites & Staged Trash",
+            icon: "heart.circle",
             relevantModes: [.gallery, .loupe],
             rows: [
-                HelpShortcutRowModel(id: "cull.pick", keys: ["P"], title: "Pick & Advance", detail: "Mark keeper and move to next frame"),
-                HelpShortcutRowModel(id: "cull.reject", keys: ["X"], title: "Reject & Advance", detail: "Mark reject and move to next frame"),
-                HelpShortcutRowModel(id: "cull.unflag", keys: ["U"], title: "Clear Flag", detail: "Reset Pick or Reject status"),
-                HelpShortcutRowModel(id: "cull.fav", keys: ["."], title: "Toggle Apple Photos Favorite", detail: "Syncs heart state bi-directionally"),
-                HelpShortcutRowModel(id: "cull.keep", keys: ["⌥", "⌫"], title: "Keep Only This", detail: "Pick winner & stage rest of burst for trash"),
-                HelpShortcutRowModel(id: "cull.delete", keys: ["⌫"], title: "Stage for Trash / Delete", detail: "Instant staged Apple Photos trash"),
-                HelpShortcutRowModel(id: "cull.empty", keys: ["⇧", "⌘", "⌫"], title: "Empty Staged Trash…", detail: "Single-batch Apple Photos confirmation"),
-                HelpShortcutRowModel(id: "cull.selectall", keys: ["⌘", "A"], title: "Select All", detail: "Multi-select in Gallery or Filmstrip"),
-                HelpShortcutRowModel(id: "cull.undo", keys: ["⌘", "Z"], title: "Undo / Redo (⇧⌘Z)", detail: "Instant O(k) undo for flags & staged trash")
+                HelpShortcutRowModel(id: "cull.fav", keys: ["F", "."], title: "Toggle Favorite (♥) (or ⌥⌘.)", detail: "Synced 1:1 with Apple Photos Favorites"),
+                HelpShortcutRowModel(id: "cull.delete", keys: ["⌫"], title: "Move to Staged Trash", detail: "Instant, zero popup interruption"),
+                HelpShortcutRowModel(id: "cull.keep", keys: ["⌥", "⌫"], title: "Keep Only This", detail: "Keep winner & move other burst frames to Staged Trash"),
+                HelpShortcutRowModel(id: "cull.empty", keys: ["⇧", "⌘", "⌫"], title: "Empty Staged Trash", detail: "Single Apple Photos confirmation"),
+                HelpShortcutRowModel(id: "cull.selectall", keys: ["⌘", "A"], title: "Select All (⌘-Click / ⇧-Click)", detail: "Multi-select photos or groups for batch delete"),
+                HelpShortcutRowModel(id: "cull.undo", keys: ["⌘", "Z"], title: "Undo / Redo (⌃Z / ⇧⌘Z)", detail: "Instant undo for Favorites & Staged Trash")
             ]
         ),
         HelpShortcutGroupModel(
@@ -665,7 +661,7 @@ private enum KestrelHelpCatalog {
             relevantModes: [.gallery, .loupe, .insights],
             rows: [
                 HelpShortcutRowModel(id: "wf.search", keys: ["⌘", "F"], title: "Focus Search Field", detail: "Search species, coarse tags, camera, or focal length"),
-                HelpShortcutRowModel(id: "wf.export", keys: ["⇧", "⌘", "E"], title: "Export Picks & Masters", detail: "Send to Apple Photos or local folder"),
+                HelpShortcutRowModel(id: "wf.export", keys: ["⇧", "⌘", "E"], title: "Export Favorites & Merged Masters", detail: "Send to Apple Photos or local folder"),
                 HelpShortcutRowModel(id: "wf.shortcuts", keys: ["?"], title: "Keyboard Shortcuts Cheat Sheet (or ⌘/)", detail: "Compact two-column overlay"),
                 HelpShortcutRowModel(id: "wf.help", keys: ["⌘", "?"], title: "Open Kestrel Help", detail: "Searchable workflow guide & live diagnostics")
             ]
@@ -689,17 +685,16 @@ private enum KestrelHelpCatalog {
         ),
         HelpShortcutGroupModel(
             id: "compact.triage",
-            title: "Triage & Staged Trash",
-            icon: "checkmark.seal",
+            title: "Favorites & Staged Trash",
+            icon: "heart.circle",
             relevantModes: [.gallery, .loupe],
             rows: [
-                HelpShortcutRowModel(id: "ct.p", keys: ["P"], title: "Pick & Advance", detail: nil),
-                HelpShortcutRowModel(id: "ct.x", keys: ["X"], title: "Reject & Advance", detail: nil),
-                HelpShortcutRowModel(id: "ct.u", keys: ["U"], title: "Clear Flag", detail: nil),
-                HelpShortcutRowModel(id: "ct.dot", keys: ["."], title: "Toggle Favorite", detail: nil),
+                HelpShortcutRowModel(id: "ct.fav", keys: ["F", "."], title: "Toggle Favorite (♥) (⌥⌘.)", detail: nil),
+                HelpShortcutRowModel(id: "ct.del", keys: ["⌫"], title: "Move to Staged Trash", detail: nil),
                 HelpShortcutRowModel(id: "ct.keep", keys: ["⌥", "⌫"], title: "Keep Only This (Burst)", detail: nil),
-                HelpShortcutRowModel(id: "ct.del", keys: ["⌫"], title: "Stage Trash · ⇧⌘⌫ Empty", detail: nil),
-                HelpShortcutRowModel(id: "ct.undo", keys: ["⌘", "Z"], title: "Undo · ⌘A Select All", detail: nil)
+                HelpShortcutRowModel(id: "ct.empty", keys: ["⇧", "⌘", "⌫"], title: "Empty Staged Trash", detail: nil),
+                HelpShortcutRowModel(id: "ct.sel", keys: ["⌘", "A"], title: "Select All · ⌘/⇧-Click Multi", detail: nil),
+                HelpShortcutRowModel(id: "ct.undo", keys: ["⌘", "Z"], title: "Undo (⌃Z) · ⇧⌘Z Redo", detail: nil)
             ]
         )
     ]
@@ -726,7 +721,7 @@ private enum KestrelHelpCatalog {
             relevantModes: [.gallery, .loupe, .insights],
             rows: [
                 HelpShortcutRowModel(id: "cs.f", keys: ["⌘", "F"], title: "Biological & EXIF Search", detail: nil),
-                HelpShortcutRowModel(id: "cs.exp", keys: ["⇧", "⌘", "E"], title: "Export Picks & Masters", detail: nil),
+                HelpShortcutRowModel(id: "cs.exp", keys: ["⇧", "⌘", "E"], title: "Export Favorites & Masters", detail: nil),
                 HelpShortcutRowModel(id: "cs.q", keys: ["?"], title: "Shortcuts Sheet (or ⌘/)", detail: nil),
                 HelpShortcutRowModel(id: "cs.h", keys: ["⌘", "?"], title: "Open Kestrel Help Window", detail: nil)
             ]

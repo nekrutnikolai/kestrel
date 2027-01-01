@@ -3,7 +3,7 @@ import KestrelCore
 import SwiftUI
 
 /// Horizontal bottom filmstrip for multi-frame groups displaying calm Tier 1 thumbnails,
-/// verified burst "Best Shot" crown indicators, Pick/Reject triage flags, and native macOS
+/// verified burst "Best Shot" crown indicators, favorite badges, and native macOS
 /// `⌘-Click` / `⇧-Click` multi-selection with a compact batch-delete pill.
 ///
 /// Built with native focusable `Button` cells and VoiceOver accessibility traits per
@@ -163,7 +163,6 @@ private struct FilmstripItem: View {
                 }
                 .frame(width: 90, height: 80)
                 .clipped()
-                .opacity(asset.pickState == .rejected ? 0.35 : 1.0)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -204,24 +203,16 @@ private struct FilmstripItem: View {
                 }
                 .padding(4)
 
-                if asset.pickState != .undecided || asset.isFavorite {
+                if asset.isFavorite {
                     VStack {
                         Spacer()
                         HStack {
-                            if asset.pickState != .undecided {
-                                Image(systemName: asset.pickState == .picked ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundStyle(asset.pickState == .picked ? .green : .red)
-                                    .background(Circle().fill(.black.opacity(0.68)))
-                            }
                             Spacer()
-                            if asset.isFavorite {
-                                Image(systemName: "heart.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.pink)
-                                    .padding(2.5)
-                                    .background(Circle().fill(.black.opacity(0.68)))
-                            }
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(.pink)
+                                .padding(2.5)
+                                .background(Circle().fill(.black.opacity(0.68)))
                         }
                     }
                     .padding(4)
@@ -290,11 +281,6 @@ private struct FilmstripItem: View {
 
     private var accessibilitySummary: String {
         var parts: [String] = []
-        switch asset.pickState {
-        case .picked: parts.append("Picked")
-        case .rejected: parts.append("Rejected")
-        case .undecided: parts.append("Unflagged")
-        }
         if asset.isFavorite {
             parts.append("Favorited")
         }
@@ -308,11 +294,6 @@ private struct FilmstripItem: View {
     }
 
     private var borderColor: Color {
-        if isSelected { return .accentColor }
-        switch asset.pickState {
-        case .picked: return .green.opacity(0.75)
-        case .rejected: return .red.opacity(0.55)
-        case .undecided: return .primary.opacity(0.15)
-        }
+        isSelected ? .accentColor : .primary.opacity(0.15)
     }
 }

@@ -9,10 +9,7 @@ CONTENTS_DIR="${APP_BUNDLE}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
-JOBS_ARGS=()
-if [[ -n "${KESTREL_BUILD_JOBS:-}" ]]; then
-  JOBS_ARGS=(-j "${KESTREL_BUILD_JOBS}")
-fi
+JOBS_ARGS=(-j "${KESTREL_BUILD_JOBS:-4}")
 
 echo "==> Building KestrelApp (${CONFIG})..."
 swift build --package-path "${ROOT_DIR}" --build-system native --disable-sandbox "${JOBS_ARGS[@]}" -c "${CONFIG}" --product KestrelApp
@@ -116,9 +113,9 @@ cat > "${CONTENTS_DIR}/Info.plist" <<'PLIST'
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSPhotoLibraryUsageDescription</key>
-  <string>Kestrel reads your Apple Photos albums to group bursts, focus stacks, and panoramas, and saves your selected picks and merged masters back to Apple Photos.</string>
+  <string>Kestrel reads your Apple Photos albums to group bursts, focus stacks, and panoramas, and saves your favorites and merged masters back to Apple Photos.</string>
   <key>NSPhotoLibraryAddUsageDescription</key>
-  <string>Kestrel imports your selected RAW picks and merged focus stacks or panoramas into Apple Photos.</string>
+  <string>Kestrel imports your favorite RAW photos and merged focus stacks or panoramas into Apple Photos.</string>
   <key>CFBundleDocumentTypes</key>
   <array>
     <dict>

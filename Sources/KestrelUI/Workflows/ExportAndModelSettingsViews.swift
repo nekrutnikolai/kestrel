@@ -213,7 +213,7 @@ final class ExportPicksController {
     func seedDefaultAlbumNameIfNeeded(state: KestrelAppState) {
         if albumName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let base = state.windowTitle
-            albumName = (base == "Kestrel" || base.isEmpty) ? "Kestrel Picks" : "\(base) — Picks"
+            albumName = (base == "Kestrel" || base.isEmpty) ? "Kestrel Favorites" : "\(base) — Favorites"
         }
     }
 
@@ -313,10 +313,10 @@ final class ExportPicksController {
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     func startExport(state: KestrelAppState) {
-        let pickedAssets = state.assets.filter { $0.pickState == .picked }
+        let favoriteAssets = state.assets.filter(\.isFavorite)
         let mergedMasters = collectMergedMasters(from: state)
-        guard !pickedAssets.isEmpty || !mergedMasters.isEmpty else {
-            exportErrorMessage = "Mark at least one photo as Picked or merge a Focus Stack/Panorama first."
+        guard !favoriteAssets.isEmpty || !mergedMasters.isEmpty else {
+            exportErrorMessage = "Mark at least one photo as a Favorite (♥) or merge a Focus Stack/Panorama first."
             return
         }
 
@@ -324,7 +324,7 @@ final class ExportPicksController {
         switch destinationMode {
         case .applePhotos:
             let trimmed = albumName.trimmingCharacters(in: .whitespacesAndNewlines)
-            destination = .applePhotosAlbum(albumTitle: trimmed.isEmpty ? "Kestrel Picks" : trimmed)
+            destination = .applePhotosAlbum(albumTitle: trimmed.isEmpty ? "Kestrel Favorites" : trimmed)
         case .localFolder:
             guard let folderURL = selectedFolderURL else {
                 exportErrorMessage = "Choose a destination folder first."
@@ -334,7 +334,7 @@ final class ExportPicksController {
         }
 
         let request = ExportRequest(
-            pickedAssets: pickedAssets,
+            pickedAssets: favoriteAssets,
             mergedMasters: mergedMasters,
             destination: destination,
             masterFormat: state.preferredExportFormat,
@@ -382,7 +382,7 @@ final class ExportPicksController {
     }
 }
 
-/// Compact Apple-native popover/sheet (`⌘⇧E`) for sending picked photos and merged masters
+/// Compact Apple-native popover/sheet (`⌘⇧E`) for sending Favorite photos and merged masters
 /// to an Apple Photos album or exporting to a local folder.
 ///
 /// Adheres to Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
@@ -405,24 +405,27 @@ public struct ExportPicksPopoverView: View {
     }
 
     public var body: some View {
-        let pickedCount = state.pickedAssetCount
+        let favoriteCount = state.favoriteAssetCount
         let masterCount = state.focusStackResults.keys.reduce(into: 0) { count, groupID in
             if state.group(forID: groupID) != nil { count += 1 }
         } + state.panoramaResults.keys.reduce(into: 0) { count, groupID in
             if state.group(forID: groupID) != nil { count += 1 }
         }
-        let totalCount = pickedCount + masterCount
+        let totalCount = favoriteCount + masterCount
         let canExport = totalCount > 0
             && !controller.isExporting
             && (controller.destinationMode == .applePhotos || controller.selectedFolderURL != nil)
 
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Export Picks & Masters")
+                Text("Export Favorites & Merged Masters")
                     .font(.headline)
-                Text(summaryLine(pickedCount: pickedCount, masterCount: masterCount))
+                Text(summaryLine(favoriteCount: favoriteCount, masterCount: masterCount))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(totalCount > 0 ? Color.secondary : Color.orange)
+                Text("Focus Stacks & Panoramas also save automatically to \"Kestrel Masters\".")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             Divider()
@@ -549,13 +552,13 @@ public struct ExportPicksPopoverView: View {
         }
     }
 
-    private func summaryLine(pickedCount: Int, masterCount: Int) -> String {
-        let photoWord = pickedCount == 1 ? "Picked Photo" : "Picked Photos"
+    private func summaryLine(favoriteCount: Int, masterCount: Int) -> String {
+        let photoWord = favoriteCount == 1 ? "Favorite Photo" : "Favorite Photos"
         let masterWord = masterCount == 1 ? "Merged Master" : "Merged Masters"
         if masterCount > 0 {
-            return "\(pickedCount) \(photoWord) (+ \(masterCount) \(masterWord))"
+            return "Favorite Photos (\(favoriteCount)) · \(masterCount) \(masterWord)"
         }
-        return "\(pickedCount) \(photoWord)"
+        return "\(favoriteCount) \(photoWord)"
     }
 
     private func closePopover() {
