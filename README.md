@@ -8,7 +8,14 @@
 
 <h1 align="center">Kestrel</h1>
 
-**Kestrel** is a native, Apple Silicon hardware-accelerated macOS photography app for **group-first RAW triage**, **sub-8 ms arrow-key scrubbing at 100,000+ photo scale**, **Metal focus stacking**, **panorama stitching**, **biological & scene search (`⌘F`)**, and **offline Neural Engine wildlife species identification**—designed strictly around [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines).
+<p align="center">
+  <strong>Meet Kestrel, the photos app built for outdoor photography.</strong><br>
+  Turn thousands of bursts, focus stacks, and panoramas into keepers—right on top of your Apple Photos library, with instant arrow-key scrubbing and offline wildlife ID on Apple Silicon.
+</p>
+
+<p align="center">
+  <a href="https://developer.apple.com/design/human-interface-guidelines">Apple HIG Native</a> · Metal Focus Stacking &amp; Panoramas · Biological Search (<code>⌘F</code>) · 100% Offline Neural Engine Wildlife ID
+</p>
 
 > **Status:** v0.2.0 Local Release (`dist/Kestrel.app` & `dist/Kestrel-Installer.pkg`) — Built, Decoupled & Verified via `KestrelVerify` on Apple M2 Metal GPU + 100% Neural Engine
 > **Design & Code Standards:** UI follows [Apple's Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines); `KestrelUI` is 100% decoupled from backend compute/ML/PhotoKit modules via `KestrelCore` contracts; Swift source code uses Google-style docstrings (`Args:`, `Returns:`, `Throws:`, `Note:`).
