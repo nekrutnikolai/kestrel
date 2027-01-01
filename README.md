@@ -157,3 +157,9 @@ At runtime, `SpeciesModelPackManager` automatically discovers the model pack wit
 - **[Architectural Decision Records](docs/DECISIONS.md)** — Key engineering trade-offs (Apple Photos workflow, RAW decoding, Core ML ANE model distribution, SQLite WAL sidecar persistence, opt-in online lookup privacy).
 - **[Species ID & Apple Silicon Core ML Research](docs/SPECIES_ID_RESEARCH.md)** — Comparative evaluation of BioCLIP 2.5 Huge, MegaDetector, SpeciesNet, iNat21, spatiotemporal geo-priors, and candidate-grounded online verification.
 - **[Empirical BioCLIP 2.5 ANE Benchmarks](docs/research/species-id/README.md)** — Measured M2 Neural Engine throughput (`14.8 crops/s`, `100% ANE` placement), calibration (`softmax(50 * cos + 0.3 * ln(1 + obs))`), and 4-part split conversion pipeline.
+
+---
+
+## License
+
+Copyright (c) 2026 Nikolai Nekrutenko. Released under the **[Kestrel Non-Commercial License 1.0](LICENSE)** — free for personal, educational, academic research, and non-profit use. Commercial use requires prior written permission from the copyright holder. Photographs and merged masters created with Kestrel remain solely your property.

@@ -1214,6 +1214,15 @@ private struct KestrelLoupeColumnView: View {
                             WildlifeSubjectHighlightOverlay(state: state)
                         }
                     }
+                    .task(id: "\(state.selectedGroupID ?? "")|\(state.selectedAssetID ?? "")") {
+                        if state.selectedGroup?.kind == .panorama,
+                           let groupID = state.selectedGroupID {
+                            await state.hydrateLinkedMergedMaster(forGroupID: groupID)
+                        }
+                        if let assetID = state.selectedAssetID {
+                            await state.hydrateLinkedMergedMaster(forAssetID: assetID)
+                        }
+                    }
                 } else if state.isLoadingSource {
                     ProgressView()
                         .controlSize(.regular)

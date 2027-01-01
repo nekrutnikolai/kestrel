@@ -35,6 +35,67 @@ public protocol ViewportSurfaceProvider: Sendable {
         onDoubleClick: @escaping () -> Void,
         onHighZoomRequested: @escaping () -> Void
     ) -> AnyView
+
+    /// Builds a 120 Hz tiled GPU viewport surface for deep-zoom panoramas (or single-image GPU
+    /// inspection when `pyramidDirectory` / `manifest` are `nil`).
+    ///
+    /// Args:
+    ///   pyramidDirectory: Disk directory containing `manifest.json` and `tiles/L<level>/<col>_<row>.jpg`.
+    ///   manifest: Parsed `PanoramaTilePyramidManifest` describing full native dimensions and mip levels.
+    ///   fallbackImage: CoreAnimation-safe base preview `CGImage` drawn instantly behind streaming tiles
+    ///     (or alone when no pyramid is supplied, e.g., for the Alignment & Seams diagnostic map).
+    ///   zoomScale: Two-way binding controlling viewport magnification (`1.0` = Aspect-Fit).
+    ///   panOffset: Two-way binding controlling normalized `[-maxPan, maxPan]` pan offset.
+    ///   drawableSize: Two-way binding reporting physical backing-pixel size of the viewport.
+    ///   exposureEV: Linear exposure adjustment in stops (`EV`).
+    ///   focusPeaking: Whether high-frequency edge focus peaking is enabled.
+    ///   accessibilityDescription: VoiceOver accessibility label describing the displayed image.
+    ///   onDoubleClick: Callback toggled on double-click (`Fit <-> true 1:1 native panorama resolution`).
+    ///
+    /// Returns:
+    ///   Type-erased SwiftUI `AnyView` hosting the interactive tiled GPU viewport surface.
+    func makeTiledViewport(
+        pyramidDirectory: URL?,
+        manifest: PanoramaTilePyramidManifest?,
+        fallbackImage: CGImage?,
+        zoomScale: Binding<Float>,
+        panOffset: Binding<SIMD2<Float>>,
+        drawableSize: Binding<CGSize>,
+        exposureEV: Float,
+        focusPeaking: Bool,
+        accessibilityDescription: String,
+        onDoubleClick: @escaping () -> Void
+    ) -> AnyView
+}
+
+public extension ViewportSurfaceProvider {
+    /// Default fallback delegating tiled viewports to `makeViewport` with `fallbackImage`.
+    func makeTiledViewport(
+        pyramidDirectory: URL?,
+        manifest: PanoramaTilePyramidManifest?,
+        fallbackImage: CGImage?,
+        zoomScale: Binding<Float>,
+        panOffset: Binding<SIMD2<Float>>,
+        drawableSize: Binding<CGSize>,
+        exposureEV: Float,
+        focusPeaking: Bool,
+        accessibilityDescription: String,
+        onDoubleClick: @escaping () -> Void
+    ) -> AnyView {
+        _ = (pyramidDirectory, manifest)
+        return makeViewport(
+            frame: nil,
+            fallbackImage: fallbackImage,
+            zoomScale: zoomScale,
+            panOffset: panOffset,
+            drawableSize: drawableSize,
+            exposureEV: exposureEV,
+            focusPeaking: focusPeaking,
+            accessibilityDescription: accessibilityDescription,
+            onDoubleClick: onDoubleClick,
+            onHighZoomRequested: {}
+        )
+    }
 }
 
 /// Pure-SwiftUI fallback viewport surface used in SwiftUI Previews, headless tests, and non-Metal VMs.

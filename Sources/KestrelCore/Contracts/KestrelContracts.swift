@@ -408,6 +408,167 @@ public enum GallerySortOrder: String, CaseIterable, Identifiable, Codable, Senda
     public var id: String { rawValue }
 }
 
+/// Metadata manifest describing a disk-backed deep-zoom tile pyramid for ultra-wide panoramas.
+///
+/// Level `0` stores full `1:1` native sensor tiles (`tileSize × tileSize`), while higher level
+/// indices downsample by `2^level` down to a compact overview fitting comfortably in a single
+/// Metal texture or CoreAnimation preview layer.
+public struct PanoramaTilePyramidManifest: Codable, Sendable, Equatable {
+    public let width: Int
+    public let height: Int
+    public let tileSize: Int
+    public let levelCount: Int
+    public let colorSpaceName: String
+    public let fileExtension: String
+
+    /// Creates a panorama deep-zoom tile pyramid manifest.
+    ///
+    /// Args:
+    ///   width: Native full-resolution level-0 pixel width.
+    ///   height: Native full-resolution level-0 pixel height.
+    ///   tileSize: Square tile edge size in pixels (typically `1024`).
+    ///   levelCount: Total mip level count (`>= 1`, where `0` is full `1:1` native resolution).
+    ///   colorSpaceName: Encoded tile color space identifier (`"displayP3"`).
+    ///   fileExtension: Tile file extension without leading dot (`"jpg"`).
+    public init(
+        width: Int,
+        height: Int,
+        tileSize: Int = 1_024,
+        levelCount: Int,
+        colorSpaceName: String = "displayP3",
+        fileExtension: String = "jpg"
+    ) {
+        self.width = max(1, width)
+        self.height = max(1, height)
+        self.tileSize = max(128, tileSize)
+        self.levelCount = max(1, levelCount)
+        self.colorSpaceName = colorSpaceName
+        self.fileExtension = fileExtension
+    }
+
+    /// Returns pixel dimensions and `(cols, rows)` tile grid counts for mip `level`.
+    ///
+    /// Args:
+    ///   level: Zero-based mip level clamped to `0 ..< levelCount`.
+    ///
+    /// Returns:
+    ///   Tuple `(width, height, cols, rows)` for the requested mip level.
+    public func levelDimensions(level: Int) -> (width: Int, height: Int, cols: Int, rows: Int) {
+        let clamped = max(0, min(levelCount - 1, level))
+        let divisor = 1 << clamped
+        let lw = max(1, Int((Double(width) / Double(divisor)).rounded(.up)))
+        let lh = max(1, Int((Double(height) / Double(divisor)).rounded(.up)))
+        let cols = max(1, (lw + tileSize - 1) / tileSize)
+        let rows = max(1, (lh + tileSize - 1) / tileSize)
+        return (lw, lh, cols, rows)
+    }
+
+    /// Returns the tile file URL for `(level, col, row)` under `directory`.
+    ///
+    /// Args:
+    ///   directory: Root tile pyramid directory containing `manifest.json` and `tiles/`.
+    ///   level: Zero-based mip level index.
+    ///   col: Zero-based column tile index.
+    ///   row: Zero-based row tile index.
+    ///
+    /// Returns:
+    ///   File URL `<directory>/tiles/L<level>/<col>_<row>.<fileExtension>`.
+    public func tileFileURL(in directory: URL, level: Int, col: Int, row: Int) -> URL {
+        directory
+            .appendingPathComponent("tiles", isDirectory: true)
+            .appendingPathComponent("L\(level)", isDirectory: true)
+            .appendingPathComponent("\(col)_\(row).\(fileExtension)", isDirectory: false)
+    }
+
+    /// Loads `manifest.json` from a tile pyramid directory, returning `nil` if absent or unreadable.
+    public static func load(from directory: URL) -> PanoramaTilePyramidManifest? {
+        let url = directory.appendingPathComponent("manifest.json", isDirectory: false)
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(PanoramaTilePyramidManifest.self, from: data)
+    }
+}
+
+/// Persisted diagnostic and deep-zoom artifact record linking a computed Focus Stack or Panorama
+/// master to both its originating `PhotoGroup` and its exported Apple Photos / disk master asset.
+public struct MergedMasterRecord: Identifiable, Codable, Sendable, Equatable {
+    public var id: String { masterID }
+    public let masterID: String
+    public let sourceGroupID: String
+    public let sourceAssetIDs: [String]
+    public let exportedAssetID: String?
+    public let kind: GroupKind
+    public let projection: PanoramaProjection?
+    public let pixelWidth: Int
+    public let pixelHeight: Int
+    public let matchedFeatureCount: Int
+    public let fusedSliceCount: Int
+    public let elapsedSeconds: Double
+    public let alignmentMapPath: String?
+    public let coverageMapPath: String?
+    public let displayPreviewPath: String?
+    public let tilePyramidDir: String?
+    public let createdAt: Date
+
+    /// Creates a persisted merged-master record.
+    public init(
+        masterID: String,
+        sourceGroupID: String,
+        sourceAssetIDs: [String],
+        exportedAssetID: String? = nil,
+        kind: GroupKind,
+        projection: PanoramaProjection? = nil,
+        pixelWidth: Int,
+        pixelHeight: Int,
+        matchedFeatureCount: Int = 0,
+        fusedSliceCount: Int = 0,
+        elapsedSeconds: Double = 0.0,
+        alignmentMapPath: String? = nil,
+        coverageMapPath: String? = nil,
+        displayPreviewPath: String? = nil,
+        tilePyramidDir: String? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.masterID = masterID
+        self.sourceGroupID = sourceGroupID
+        self.sourceAssetIDs = sourceAssetIDs
+        self.exportedAssetID = exportedAssetID
+        self.kind = kind
+        self.projection = projection
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.matchedFeatureCount = matchedFeatureCount
+        self.fusedSliceCount = fusedSliceCount
+        self.elapsedSeconds = elapsedSeconds
+        self.alignmentMapPath = alignmentMapPath
+        self.coverageMapPath = coverageMapPath
+        self.displayPreviewPath = displayPreviewPath
+        self.tilePyramidDir = tilePyramidDir
+        self.createdAt = createdAt
+    }
+
+    /// Returns a copy with `exportedAssetID` linked after auto-save or manual export finishes.
+    public func withExportedAssetID(_ identifier: String) -> MergedMasterRecord {
+        MergedMasterRecord(
+            masterID: masterID,
+            sourceGroupID: sourceGroupID,
+            sourceAssetIDs: sourceAssetIDs,
+            exportedAssetID: identifier,
+            kind: kind,
+            projection: projection,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            matchedFeatureCount: matchedFeatureCount,
+            fusedSliceCount: fusedSliceCount,
+            elapsedSeconds: elapsedSeconds,
+            alignmentMapPath: alignmentMapPath,
+            coverageMapPath: coverageMapPath,
+            displayPreviewPath: displayPreviewPath,
+            tilePyramidDir: tilePyramidDir,
+            createdAt: createdAt
+        )
+    }
+}
+
 /// Output produced by `PanoramaService` after stitching a panorama sweep.
 public struct PanoramaResult: @unchecked Sendable {
     public let groupID: String
@@ -424,6 +585,10 @@ public struct PanoramaResult: @unchecked Sendable {
     public let elapsedSeconds: Double
     /// `true` once the heavy 16-bit `stitchedImage` export buffer has been released in favor of `displayPreviewImage`.
     public let isCompactedForPreview: Bool
+    /// Optional disk-backed deep-zoom tile pyramid directory containing `manifest.json` and `tiles/L<k>/`.
+    public let tilePyramidURL: URL?
+    /// Optional persisted PNG URL for `alignmentMapImage` so diagnostics survive album switches and relaunches.
+    public let alignmentMapURL: URL?
 
     /// Creates a stitched panorama result.
     ///
@@ -438,6 +603,8 @@ public struct PanoramaResult: @unchecked Sendable {
     ///   matchedFeatureCount: Total number of inlier feature correspondences used across frame overlaps.
     ///   displayPreviewImage: Optional `<= 8,192 px` CoreAnimation-safe canvas preview.
     ///   isCompactedForPreview: Whether the heavy 16-bit export buffer has been compacted after auto-save.
+    ///   tilePyramidURL: Optional disk directory holding the full-resolution `1024 px` tile pyramid.
+    ///   alignmentMapURL: Optional persisted file URL for the diagnostic alignment map image.
     public init(
         groupID: String,
         stitchedImage: CGImage,
@@ -448,7 +615,9 @@ public struct PanoramaResult: @unchecked Sendable {
         alignmentMapImage: CGImage? = nil,
         matchedFeatureCount: Int = 0,
         displayPreviewImage: CGImage? = nil,
-        isCompactedForPreview: Bool = false
+        isCompactedForPreview: Bool = false,
+        tilePyramidURL: URL? = nil,
+        alignmentMapURL: URL? = nil
     ) {
         self.groupID = groupID
         self.stitchedImage = stitchedImage
@@ -460,10 +629,34 @@ public struct PanoramaResult: @unchecked Sendable {
         self.pixelHeight = pixelHeight
         self.elapsedSeconds = elapsedSeconds
         self.isCompactedForPreview = isCompactedForPreview
+        self.tilePyramidURL = tilePyramidURL
+        self.alignmentMapURL = alignmentMapURL
+    }
+
+    /// Returns a copy carrying persisted tile-pyramid and alignment-map URLs.
+    public func withPersistedArtifacts(
+        tilePyramidURL: URL? = nil,
+        alignmentMapURL: URL? = nil
+    ) -> PanoramaResult {
+        PanoramaResult(
+            groupID: groupID,
+            stitchedImage: stitchedImage,
+            resolvedProjection: resolvedProjection,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            elapsedSeconds: elapsedSeconds,
+            alignmentMapImage: alignmentMapImage,
+            matchedFeatureCount: matchedFeatureCount,
+            displayPreviewImage: displayPreviewImage,
+            isCompactedForPreview: isCompactedForPreview,
+            tilePyramidURL: tilePyramidURL ?? self.tilePyramidURL,
+            alignmentMapURL: alignmentMapURL ?? self.alignmentMapURL
+        )
     }
 
     /// Releases the heavy 16-bit `stitchedImage` export buffer once saved to `"Kestrel Masters"`, retaining
-    /// the lightweight `<= 8,192 px` `displayPreviewImage` and `alignmentMapImage` for instant Loupe viewing.
+    /// the lightweight `<= 8,192 px` `displayPreviewImage`, `alignmentMapImage`, and persisted artifact URLs
+    /// for instant Loupe viewing.
     public func compactedForPreviewRetention() -> PanoramaResult {
         guard !isCompactedForPreview, let preview = displayPreviewImage else { return self }
         return PanoramaResult(
@@ -476,7 +669,9 @@ public struct PanoramaResult: @unchecked Sendable {
             alignmentMapImage: alignmentMapImage,
             matchedFeatureCount: matchedFeatureCount,
             displayPreviewImage: preview,
-            isCompactedForPreview: true
+            isCompactedForPreview: true,
+            tilePyramidURL: tilePyramidURL,
+            alignmentMapURL: alignmentMapURL
         )
     }
 }

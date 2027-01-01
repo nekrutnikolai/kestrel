@@ -266,11 +266,44 @@ public final class ContextualWorkflowController {
     /// Content-preserving boundary warp strength in `0.0 ... 1.0` (`0% ... 100%`) that smoothly
     /// pulls curved panorama borders toward the rectangular frame without cropping.
     public var panoramaBoundaryWarp: Double = 0.0
-    /// Active canvas inspection mode for stitched panoramas (`.result` vs `.alignmentMap`).
+    /// Active canvas inspection mode fallback for stitched panoramas (`.result` vs `.alignmentMap`).
     ///
-    /// Follows Apple's Human Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines)
-    /// to mirror Focus Stack's inline canvas preview switcher.
+    /// Kept as a global fallback alongside `panoramaPreviewModeByGroupID` so programmatic callers
+    /// and verification tests setting `panoramaPreviewMode` directly continue to drive the HUD
+    /// immediately per Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
     public var panoramaPreviewMode: PanoramaPreviewMode = .result
+    /// Per-group (and per-exported-master) canvas inspection modes preserving each panorama's
+    /// chosen `.result` vs `.alignmentMap` view independently when switching groups.
+    public var panoramaPreviewModeByGroupID: [String: PanoramaPreviewMode] = [:]
+
+    /// Returns the active canvas inspection mode for the specified group or exported master key.
+    ///
+    /// Falls back to `panoramaPreviewMode` when no explicit per-key override has been recorded,
+    /// preserving each panorama group's inspection mode across navigation per Apple's Human
+    /// Interface Guidelines (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   key: Originating `PhotoGroup.id` or exported `MergedMasterRecord.masterID`.
+    ///
+    /// Returns:
+    ///   The resolved `PanoramaPreviewMode` (`.result` by default).
+    public func panoramaPreviewMode(for key: String) -> PanoramaPreviewMode {
+        panoramaPreviewModeByGroupID[key] ?? panoramaPreviewMode
+    }
+
+    /// Updates the canvas inspection mode for a specific group or exported master key without
+    /// clobbering other groups' selections.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   mode: Desired `PanoramaPreviewMode` (`.result` or `.alignmentMap`).
+    ///   key: Originating `PhotoGroup.id` or exported `MergedMasterRecord.masterID`.
+    public func setPanoramaPreviewMode(_ mode: PanoramaPreviewMode, for key: String) {
+        panoramaPreviewModeByGroupID[key] = mode
+    }
     /// Whether the compact Panorama Geometry & Warp tuning popover is currently presented.
     public var isPanoramaAdjustPopoverPresented: Bool = false
     public var isStitchingPanorama: Bool = false
@@ -389,6 +422,7 @@ public final class ContextualWorkflowController {
         cancelAllActiveAndQueuedJobs(state: state)
         clearFinishedJobs()
         hiddenMergedGroupIDs.removeAll()
+        panoramaPreviewModeByGroupID.removeAll()
         savingMasterGroupIDs.removeAll()
         savedMasterGroupIDs.removeAll()
         isPanoramaAdjustPopoverPresented = false
@@ -737,23 +771,46 @@ public final class ContextualWorkflowController {
                     let targetGroupID = self.resolveTargetGroupID(for: jobSnapshot, in: state)
                     state.storePanoramaResult(result, for: targetGroupID)
                     state.markMergedMasterUnsaved(for: targetGroupID)
+                    var effectiveResult = result
+                    let masterID = UUID().uuidString
+                    if let persistedRecord = await MergedMasterArtifactStore.persistPanoramaArtifacts(
+                        masterID: masterID,
+                        groupID: targetGroupID,
+                        sourceAssetIDs: request.assets.map(\.id),
+                        result: result
+                    ) {
+                        let updatedResult = result.withPersistedArtifacts(
+                            tilePyramidURL: persistedRecord.tilePyramidDir.map {
+                                URL(fileURLWithPath: $0, isDirectory: true)
+                            },
+                            alignmentMapURL: persistedRecord.alignmentMapPath.map {
+                                URL(fileURLWithPath: $0, isDirectory: false)
+                            }
+                        )
+                        effectiveResult = updatedResult
+                        state.storePanoramaResult(updatedResult, for: targetGroupID)
+                        state.recordPersistedPanorama(persistedRecord)
+                    }
+                    try Task.checkCancellation()
+                    guard self.activeWorkerJobID == jobID else { return }
+
                     self.savedMasterGroupIDs.remove(targetGroupID)
                     self.savedMasterGroupIDs.remove(jobSnapshot.groupID)
                     state.savedMasterIdentifierByGroupID.removeValue(forKey: targetGroupID)
                     state.savedMasterIdentifierByGroupID.removeValue(forKey: jobSnapshot.groupID)
                     self.hiddenMergedGroupIDs.remove(targetGroupID)
                     self.hiddenMergedGroupIDs.remove(jobSnapshot.groupID)
-                    if self.panoramaPreviewMode != .alignmentMap {
-                        self.panoramaPreviewMode = .result
+                    if self.panoramaPreviewMode(for: targetGroupID) != .alignmentMap {
+                        self.setPanoramaPreviewMode(.result, for: targetGroupID)
                     }
 
-                    let summary = "Panorama (\(result.resolvedProjection.rawValue))"
+                    let summary = "Panorama (\(effectiveResult.resolvedProjection.rawValue))"
                     self.finishRunningJob(
                         id: jobID,
                         state: .completed(summary: summary)
                     )
                     if state.workspaceMode == .loupe && state.selectedGroupID == targetGroupID {
-                        state.showTransientHUD("Panorama Stitched (\(result.resolvedProjection.rawValue))")
+                        state.showTransientHUD("Panorama Stitched (\(effectiveResult.resolvedProjection.rawValue))")
                     } else {
                         state.showCompletedMergeBanner(
                             groupID: targetGroupID,
@@ -770,7 +827,7 @@ public final class ContextualWorkflowController {
                             groupAssetIDs: request.assets.map(\.id),
                             refAsset: refAsset,
                             focusResult: nil,
-                            panoramaResult: result,
+                            panoramaResult: effectiveResult,
                             isAutomatic: true,
                             state: state
                         )
@@ -911,6 +968,7 @@ public final class ContextualWorkflowController {
             savedMasterGroupIDs.insert(targetGroupID)
             if let createdID = result.createdMasterIdentifiers.first {
                 state.savedMasterIdentifierByGroupID[targetGroupID] = createdID
+                state.linkExportedMergedMasterIdentifier(createdID, forGroupID: targetGroupID)
             }
             state.markMergedMasterSavedAndCompactIfBackground(for: targetGroupID)
             if !isLocalFileOrigin {
@@ -1241,36 +1299,115 @@ public struct ContextualGroupWorkflowHUD: View {
 
     public var body: some View {
         if let group = state.selectedGroup, shouldDisplayHUD(for: group) {
-            HStack(spacing: 12) {
-                switch group.kind {
-                case .focusBracket:
-                    focusStackControls(for: group)
-                case .panorama:
-                    panoramaControls(for: group)
-                case .burst, .single:
-                    multiFrameBurstControls(for: group)
+            if let linked = activeLinkedPanoramaMaster, state.panoramaResults[group.id] == nil {
+                exportedPanoramaMasterControls(for: linked)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                    )
+                    .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Exported panorama master controls")
+            } else {
+                HStack(spacing: 12) {
+                    switch group.kind {
+                    case .focusBracket:
+                        focusStackControls(for: group)
+                    case .panorama:
+                        panoramaControls(for: group)
+                    case .burst, .single:
+                        multiFrameBurstControls(for: group)
+                    }
+
+                    Divider()
+                        .frame(height: 16)
+
+                    groupActionsMenu(for: group)
                 }
-
-                Divider()
-                    .frame(height: 16)
-
-                groupActionsMenu(for: group)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+                )
+                .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("\(group.kind.displayName) workflow controls")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-            )
-            .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel("\(group.kind.displayName) workflow controls")
         }
     }
 
+    private var activeLinkedPanoramaMaster: MergedMasterRecord? {
+        guard let linked = state.activeLinkedMergedMasterForSelectedAsset(),
+              linked.kind == .panorama else {
+            return nil
+        }
+        return linked
+    }
+
     private func shouldDisplayHUD(for group: PhotoGroup) -> Bool {
-        group.kind == .focusBracket || group.kind == .panorama || group.count > 1
+        group.kind == .focusBracket
+            || group.kind == .panorama
+            || group.count > 1
+            || activeLinkedPanoramaMaster != nil
+    }
+
+    /// Compact `Result | Alignment` inspection capsule for an already-exported `"Kestrel Masters"`
+    /// panorama linked to its persisted tile pyramid and diagnostic alignment map.
+    ///
+    /// Designed per Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) to stay minimal by omitting
+    /// re-stitch, reclassification, and save actions on finalized masters.
+    ///
+    /// Args:
+    ///   linked: Persisted `MergedMasterRecord` linked to the active exported panorama asset.
+    ///
+    /// Returns:
+    ///   A compact `HStack` containing metadata readout and a per-master `Result | Alignment` picker.
+    private func exportedPanoramaMasterControls(for linked: MergedMasterRecord) -> some View {
+        let hasAlignmentMap = linked.alignmentMapPath != nil
+        let projectionLabel = linked.projection?.rawValue ?? "Stitched"
+        return HStack(spacing: 10) {
+            Label {
+                Text("Panorama · \(projectionLabel) · \(linked.pixelWidth) × \(linked.pixelHeight)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .lineLimit(1)
+            } icon: {
+                Image(systemName: "pano")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+
+            Divider().frame(height: 14)
+
+            Picker("Panorama Preview", selection: Binding(
+                get: { controller.panoramaPreviewMode(for: linked.masterID) },
+                set: { newMode in
+                    controller.setPanoramaPreviewMode(newMode, for: linked.masterID)
+                }
+            )) {
+                ForEach(PanoramaPreviewMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+            .frame(width: 138)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(!hasAlignmentMap && controller.panoramaPreviewMode(for: linked.masterID) == .result)
+            .help(
+                hasAlignmentMap
+                    ? "Switch between full-resolution tiled panorama and diagnostic Alignment, Seams & Matched Features map"
+                    : "Alignment map unavailable for this exported panorama master"
+            )
+            .accessibilityLabel("Panorama preview mode")
+        }
     }
 
     // MARK: - Focus Stack HUD Controls
@@ -1567,11 +1704,14 @@ public struct ContextualGroupWorkflowHUD: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
             } else {
-                if stitchedResult != nil {
+                if let stitchedResult {
+                    let hasAlignmentMap = stitchedResult.alignmentMapImage != nil
+                        || stitchedResult.alignmentMapURL != nil
+                        || state.linkedMergedMastersByGroupID[group.id]?.alignmentMapPath != nil
                     Picker("Panorama Preview", selection: Binding(
-                        get: { controller.panoramaPreviewMode },
+                        get: { controller.panoramaPreviewMode(for: group.id) },
                         set: { newMode in
-                            controller.panoramaPreviewMode = newMode
+                            controller.setPanoramaPreviewMode(newMode, for: group.id)
                             controller.hiddenMergedGroupIDs.remove(group.id)
                         }
                     )) {
@@ -1584,7 +1724,12 @@ public struct ContextualGroupWorkflowHUD: View {
                     .controlSize(.small)
                     .frame(width: 138)
                     .fixedSize(horizontal: true, vertical: false)
-                    .help("Switch between stitched panorama and diagnostic Alignment, Seams & Matched Features map")
+                    .disabled(!hasAlignmentMap && controller.panoramaPreviewMode(for: group.id) == .result)
+                    .help(
+                        hasAlignmentMap
+                            ? "Switch between stitched panorama and diagnostic Alignment, Seams & Matched Features map"
+                            : "Alignment map unavailable for this stitch"
+                    )
                     .accessibilityLabel("Panorama preview mode")
 
                     Button {
@@ -1992,6 +2137,12 @@ public struct MergedMasterCanvasOverlay: View {
             } else if let panoResult = state.panoramaResults[groupID] {
                 panoramaOverlay(result: panoResult)
             }
+        } else if state.selectedGroupID.flatMap({ state.panoramaResults[$0] }) == nil,
+                  let linked = state.activeLinkedMergedMasterForSelectedAsset(),
+                  linked.kind == .panorama,
+                  controller.panoramaPreviewMode(for: linked.masterID) == .alignmentMap
+                      || linked.tilePyramidDir != nil {
+            linkedPanoramaOverlay(record: linked)
         }
     }
 
@@ -2120,16 +2271,67 @@ public struct MergedMasterCanvasOverlay: View {
     // MARK: - Stitched Panorama Result & Diagnostic Alignment Map
 
     @ViewBuilder
+    private func panoramaViewportSurface(
+        pyramidDirectory: URL?,
+        manifest: PanoramaTilePyramidManifest?,
+        fallbackImage: CGImage?,
+        exposureEV: Float,
+        focusPeaking: Bool,
+        accessibilityLabel: String
+    ) -> some View {
+        if state.viewportProvider is FallbackViewportSurfaceProvider, let cg = fallbackImage {
+            zoomableImage(cg, accessibilityLabel: accessibilityLabel)
+        } else {
+            state.viewportProvider.makeTiledViewport(
+                pyramidDirectory: manifest != nil ? pyramidDirectory : nil,
+                manifest: manifest,
+                fallbackImage: fallbackImage,
+                zoomScale: $state.zoomScale,
+                panOffset: $state.panOffset,
+                drawableSize: $state.viewportDrawableSize,
+                exposureEV: exposureEV,
+                focusPeaking: focusPeaking,
+                accessibilityDescription: accessibilityLabel,
+                onDoubleClick: { state.toggleZoom100() }
+            )
+        }
+    }
+
+    /// Renders a live stitched `PanoramaResult` over the 120 Hz Metal tiled viewport in `.result`
+    /// mode and the diagnostic Alignment, Seams & Matched Features map in `.alignmentMap` mode.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   result: Active `PanoramaResult` for the currently selected panorama group.
+    ///
+    /// Returns:
+    ///   Dark-chrome viewport overlay displaying the tiled panorama or alignment map with status badge.
+    @ViewBuilder
     private func panoramaOverlay(result: PanoramaResult) -> some View {
+        let previewMode = controller.panoramaPreviewMode(for: result.groupID)
+        let linkedRecord = state.linkedMergedMastersByGroupID[result.groupID]
+
         ZStack(alignment: .topLeading) {
             Color(red: 0.118, green: 0.118, blue: 0.125)
 
-            switch controller.panoramaPreviewMode {
+            switch previewMode {
             case .result:
-                zoomableImage(
-                    result.displayPreviewImage ?? result.stitchedImage,
+                let pyramidURL = result.tilePyramidURL
+                    ?? linkedRecord?.tilePyramidDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                let manifest = state.manifestForTilePyramid(at: pyramidURL)
+                let fallbackCG = result.displayPreviewImage ?? result.stitchedImage
+
+                panoramaViewportSurface(
+                    pyramidDirectory: pyramidURL,
+                    manifest: manifest,
+                    fallbackImage: fallbackCG,
+                    exposureEV: state.exposureEV,
+                    focusPeaking: state.showFocusPeaking,
                     accessibilityLabel: "Stitched \(result.resolvedProjection.rawValue) panorama"
                 )
+
                 Text("\(result.resolvedProjection.rawValue) · \(result.pixelWidth) × \(result.pixelHeight)")
                     .font(.caption.monospacedDigit().weight(.medium))
                     .padding(.horizontal, 10)
@@ -2139,51 +2341,138 @@ public struct MergedMasterCanvasOverlay: View {
                     .allowsHitTesting(false)
 
             case .alignmentMap:
-                zoomableImage(
-                    result.alignmentMapImage ?? result.displayPreviewImage ?? result.stitchedImage,
+                let alignmentPath = result.alignmentMapURL?.path ?? linkedRecord?.alignmentMapPath
+                let alignmentCG = result.alignmentMapImage
+                    ?? state.cachedArtifactImage(atPath: alignmentPath)
+                    ?? result.displayPreviewImage
+                    ?? result.stitchedImage
+
+                panoramaViewportSurface(
+                    pyramidDirectory: nil,
+                    manifest: nil,
+                    fallbackImage: alignmentCG,
+                    exposureEV: 0.0,
+                    focusPeaking: false,
                     accessibilityLabel: "Panorama alignment seams and matched features map"
                 )
-                HStack(spacing: 8) {
-                    Text("Alignment & Seams · \(result.matchedFeatureCount) matched features · \(result.resolvedProjection.rawValue)")
-                        .font(.caption.monospacedDigit().weight(.medium))
 
-                    Divider()
-                        .frame(height: 11)
-
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color.cyan)
-                            .frame(width: 6, height: 6)
-                        Text("Seams")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color.yellow)
-                            .frame(width: 6, height: 6)
-                        Text("RANSAC Matches")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
-                )
-                .padding(14)
-                .allowsHitTesting(false)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(
-                    "Alignment and seams diagnostic map, \(result.matchedFeatureCount) matched RANSAC features, \(result.resolvedProjection.rawValue) projection"
+                alignmentBadgeCapsule(
+                    matchedFeatureCount: result.matchedFeatureCount,
+                    projectionLabel: result.resolvedProjection.rawValue
                 )
             }
         }
         .environment(\.colorScheme, .dark)
+    }
+
+    /// Renders an exported `"Kestrel Masters"` panorama using its persisted disk-backed tile
+    /// pyramid (full `1:1` `L0` streaming on Metal) or persisted Alignment & Seams diagnostic map.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   record: Persisted `MergedMasterRecord` linked to the active exported panorama asset.
+    ///
+    /// Returns:
+    ///   Dark-chrome tiled Metal viewport overlay with projection/dimension or alignment legend capsule.
+    @ViewBuilder
+    private func linkedPanoramaOverlay(record: MergedMasterRecord) -> some View {
+        let previewMode = controller.panoramaPreviewMode(for: record.masterID)
+        let projectionLabel = record.projection?.rawValue ?? "Panorama"
+
+        ZStack(alignment: .topLeading) {
+            Color(red: 0.118, green: 0.118, blue: 0.125)
+
+            switch previewMode {
+            case .result:
+                let pyramidURL = record.tilePyramidDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
+                let manifest = state.manifestForTilePyramid(at: pyramidURL)
+                let fallbackCG = state.cachedArtifactImage(atPath: record.displayPreviewPath)
+                    ?? state.activeFallbackImage
+
+                panoramaViewportSurface(
+                    pyramidDirectory: pyramidURL,
+                    manifest: manifest,
+                    fallbackImage: fallbackCG,
+                    exposureEV: state.exposureEV,
+                    focusPeaking: state.showFocusPeaking,
+                    accessibilityLabel: "Stitched \(projectionLabel) panorama"
+                )
+
+                Text("\(projectionLabel) · \(record.pixelWidth) × \(record.pixelHeight)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(14)
+                    .allowsHitTesting(false)
+
+            case .alignmentMap:
+                let alignmentCG = state.cachedArtifactImage(atPath: record.alignmentMapPath)
+                    ?? state.cachedArtifactImage(atPath: record.displayPreviewPath)
+                    ?? state.activeFallbackImage
+
+                panoramaViewportSurface(
+                    pyramidDirectory: nil,
+                    manifest: nil,
+                    fallbackImage: alignmentCG,
+                    exposureEV: 0.0,
+                    focusPeaking: false,
+                    accessibilityLabel: "Panorama alignment seams and matched features map"
+                )
+
+                alignmentBadgeCapsule(
+                    matchedFeatureCount: record.matchedFeatureCount,
+                    projectionLabel: projectionLabel
+                )
+            }
+        }
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func alignmentBadgeCapsule(
+        matchedFeatureCount: Int,
+        projectionLabel: String
+    ) -> some View {
+        HStack(spacing: 8) {
+            Text("Alignment & Seams · \(matchedFeatureCount) matched features · \(projectionLabel)")
+                .font(.caption.monospacedDigit().weight(.medium))
+
+            Divider()
+                .frame(height: 11)
+
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(Color.cyan)
+                    .frame(width: 6, height: 6)
+                Text("Seams")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(Color.yellow)
+                    .frame(width: 6, height: 6)
+                Text("RANSAC Matches")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
+        )
+        .padding(14)
+        .allowsHitTesting(false)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "Alignment and seams diagnostic map, \(matchedFeatureCount) matched RANSAC features, \(projectionLabel) projection"
+        )
     }
 
     private func zoomableImage(

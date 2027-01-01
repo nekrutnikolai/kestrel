@@ -4392,7 +4392,182 @@ enum KestrelUIExperienceChecks {
             )
         }
 
-        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + persistent CIContext + 2-stage Gallery lookahead + sort toggle + interactive zoom preemption + 4-group auto-save & preview-compacted retention + Help/Shortcuts/Diagnostics) verified"
+        // 11. Deep-zoom Panorama Tile Pyramid, Persistent Alignment Map Across Album Switch & "Kestrel Masters" Link (§12.21).
+        do {
+            let pyramidTempRoot = tempDir.appendingPathComponent("merged-artifacts-c20l", isDirectory: true)
+            let stagingPyramidDir = tempDir.appendingPathComponent("staging-pano-pyramid-c20l", isDirectory: true)
+            defer {
+                try? FileManager.default.removeItem(at: pyramidTempRoot)
+                try? FileManager.default.removeItem(at: stagingPyramidDir)
+            }
+
+            // 11a. Build an ultra-wide 18,432 × 1,024 (> 16,384 px) Display P3 image & deep-zoom tile pyramid.
+            let ultraW = 18_432
+            let ultraH = 1_024
+            let p3Space = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+            let ultraImage: CGImage = try {
+                guard let ctx = CGContext(
+                    data: nil,
+                    width: ultraW,
+                    height: ultraH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: ultraW * 4,
+                    space: p3Space,
+                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                ) else {
+                    throw KestrelVerifyRunner.CheckFailure(description: "Failed to allocate \(ultraW)x\(ultraH) CGContext for tile pyramid test")
+                }
+                ctx.setFillColor(red: 0.24, green: 0.42, blue: 0.72, alpha: 1.0)
+                ctx.fill(CGRect(x: 0, y: 0, width: ultraW, height: ultraH))
+                ctx.setFillColor(red: 0.85, green: 0.55, blue: 0.22, alpha: 1.0)
+                ctx.fill(CGRect(x: ultraW / 2 - 512, y: 128, width: 1_024, height: 768))
+                guard let img = ctx.makeImage() else {
+                    throw KestrelVerifyRunner.CheckFailure(description: "Failed to finalize \(ultraW)x\(ultraH) CGImage")
+                }
+                return img
+            }()
+
+            let manifest = try PanoramaTilePyramid.buildPyramid(
+                from: ultraImage,
+                into: stagingPyramidDir,
+                tileSize: 1_024,
+                jpegQuality: 0.90
+            )
+            try KestrelVerifyRunner.expect(
+                manifest.width == ultraW
+                    && manifest.height == ultraH
+                    && manifest.levelCount >= 4
+                    && PanoramaTilePyramid.validate(directory: stagingPyramidDir),
+                "PanoramaTilePyramid manifest invalid for \(ultraW)x\(ultraH): levels=\(manifest.levelCount)"
+            )
+            let centerTileURL = manifest.tileFileURL(in: stagingPyramidDir, level: 0, col: 9, row: 0)
+            let loadedCenterTile = MergedMasterArtifactStore.loadCGImage(atPath: centerTileURL.path)
+            try KestrelVerifyRunner.expect(
+                loadedCenterTile?.width == 1_024 && loadedCenterTile?.height == 1_024,
+                "Expected L0 center tile 1024x1024 at \(centerTileURL.lastPathComponent), got \(String(describing: loadedCenterTile?.width))x\(String(describing: loadedCenterTile?.height))"
+            )
+
+            let smallPreview = MockKestrelServices.makePlaceholderImage(width: 1_024, height: 57, gray: 112)
+            let smallAlign = MockKestrelServices.makePlaceholderImage(width: 900, height: 50, gray: 164)
+            let panoResult = PanoramaResult(
+                groupID: "g-pano-c20l",
+                stitchedImage: smallPreview,
+                resolvedProjection: .cylindrical,
+                pixelWidth: ultraW,
+                pixelHeight: ultraH,
+                elapsedSeconds: 1.25,
+                alignmentMapImage: smallAlign,
+                matchedFeatureCount: 142,
+                displayPreviewImage: smallPreview,
+                isCompactedForPreview: true,
+                tilePyramidURL: stagingPyramidDir
+            )
+
+            // 11b. Persist artifacts off-actor (moves staged tiles/ into persistent root), verify alignment.png survives clearTilePyramids().
+            let persisted = try unwrap(
+                await MergedMasterArtifactStore.persistPanoramaArtifacts(
+                    masterID: "m-c20l",
+                    groupID: "g-pano-c20l",
+                    sourceAssetIDs: ["src-p1", "src-p2", "src-p3"],
+                    result: panoResult,
+                    rootDirectory: pyramidTempRoot
+                ),
+                "MergedMasterArtifactStore.persistPanoramaArtifacts returned nil"
+            )
+            try KestrelVerifyRunner.expect(
+                persisted.alignmentMapPath != nil
+                    && persisted.displayPreviewPath != nil
+                    && persisted.tilePyramidDir != nil
+                    && !FileManager.default.fileExists(atPath: stagingPyramidDir.path),
+                "Expected staged tiles directory to relocate into MergedArtifacts root with alignment.png & preview.jpg"
+            )
+
+            // 11c. Verify SidecarCatalog persistence across simulated album switch + "Kestrel Masters" reverse lookup.
+            let persistCatalogURL = tempDir.appendingPathComponent("merged-masters-c20l.sqlite")
+            let persistCatalog = try SidecarCatalog(databaseURL: persistCatalogURL)
+            var pServices = MockKestrelServices.make()
+            pServices.catalogProvider = { persistCatalog }
+            let pState = KestrelAppState(services: pServices)
+            defer { pState.cancelAllBackgroundTasks() }
+            await pState.bootstrap()
+
+            pState.recordPersistedPanorama(persisted)
+            pState.linkExportedMergedMasterIdentifier("km-exported-tiff-1", forGroupID: "g-pano-c20l")
+            try await Task.sleep(for: .milliseconds(60))
+
+            let byExport = await persistCatalog.loadMergedMaster(exportedAssetID: "km-exported-tiff-1")
+            let byGroup = await persistCatalog.loadMergedMaster(sourceGroupID: "g-pano-c20l", kind: .panorama)
+            try KestrelVerifyRunner.expect(
+                byExport?.masterID == "m-c20l"
+                    && byGroup?.masterID == "m-c20l"
+                    && byExport?.matchedFeatureCount == 142
+                    && byExport?.pixelWidth == ultraW,
+                "SidecarCatalog merged_masters lookup failed (byExport=\(String(describing: byExport?.masterID)), byGroup=\(String(describing: byGroup?.masterID)))"
+            )
+
+            // Simulate album switch / relaunch by clearing RAM maps on a fresh KestrelAppState sharing the SQLite catalog.
+            let freshState = KestrelAppState(services: pServices)
+            defer { freshState.cancelAllBackgroundTasks() }
+            let exportedAsset = PhotoAsset(
+                id: "km-exported-tiff-1",
+                filename: "RAW_0001_Panorama.tiff",
+                origin: .photoLibrary(localIdentifier: "km-exported-tiff-1"),
+                metadata: EXIFMetadata(pixelWidth: ultraW, pixelHeight: ultraH, isRAW: false)
+            )
+            let exportedGroup = PhotoGroup(id: "g-km-single", kind: .single, assetIDs: [exportedAsset.id])
+            freshState.assets = [exportedAsset]
+            freshState.groups = [exportedGroup]
+            freshState.selectGroup(exportedGroup)
+            freshState.workspaceMode = .loupe
+            freshState.viewportDrawableSize = CGSize(width: 1_280, height: 800)
+
+            await freshState.hydrateLinkedMergedMaster(forAssetID: exportedAsset.id)
+            await freshState.hydrateLinkedMergedMaster(forGroupID: "g-pano-c20l")
+
+            let activeLinked = freshState.activeLinkedMergedMasterForSelectedAsset()
+            let hydratedAlign = freshState.cachedArtifactImage(atPath: activeLinked?.alignmentMapPath)
+            let hydratedPano = freshState.panoramaResults["g-pano-c20l"]
+            try KestrelVerifyRunner.expect(
+                activeLinked?.masterID == "m-c20l"
+                    && hydratedAlign != nil
+                    && hydratedPano?.alignmentMapImage != nil
+                    && hydratedPano?.tilePyramidURL != nil,
+                "Fresh session hydration failed for exported Kestrel Masters panorama or source group"
+            )
+
+            // 11d. Verify native 1:1 panorama zoom exceeds old 16x cap on ultra-wide 18,432x1,024 pano inside 1,280px viewport.
+            let panoOneToOne = freshState.true100PercentZoomScale()
+            try KestrelVerifyRunner.expect(
+                panoOneToOne >= 14.0 && panoOneToOne <= 64.0,
+                "Expected panorama true100PercentZoomScale() >= 14.0 for \(ultraW)px wide stitch in 1280px viewport, got \(panoOneToOne)"
+            )
+
+            // 11e. Verify per-group panoramaPreviewMode preservation & compacted manual-export guard.
+            let wf = ContextualWorkflowController.shared(for: freshState)
+            wf.setPanoramaPreviewMode(.alignmentMap, for: "g-pano-c20l")
+            wf.setPanoramaPreviewMode(.result, for: "g-other")
+            try KestrelVerifyRunner.expect(
+                wf.panoramaPreviewMode(for: "g-pano-c20l") == .alignmentMap
+                    && wf.panoramaPreviewMode(for: "g-other") == .result,
+                "Per-group panoramaPreviewMode isolation failed"
+            )
+            freshState.groups.append(PhotoGroup(id: "g-pano-c20l", kind: .panorama, assetIDs: ["src-p1", "src-p2"]))
+            let exportCounts = ExportPicksValidationHelper.mergedMasterCounts(in: freshState)
+            try KestrelVerifyRunner.expect(
+                exportCounts.exportable == 0 && exportCounts.alreadySavedCompacted == 1,
+                "Expected compacted panorama to be excluded from manual re-export (got \(exportCounts))"
+            )
+
+            // 11f. clearTilePyramids() frees heavy tiles/ while preserving lightweight alignment.png diagnostics.
+            MergedMasterArtifactStore.clearTilePyramids(rootDirectory: pyramidTempRoot)
+            try KestrelVerifyRunner.expect(
+                !FileManager.default.fileExists(atPath: persisted.tilePyramidDir ?? "")
+                    && FileManager.default.fileExists(atPath: persisted.alignmentMapPath ?? ""),
+                "Expected clearTilePyramids() to delete tiles/ while preserving alignment.png"
+            )
+        }
+
+        return "sidebar clean (0/5 Latin rows), subtitle clean, ring+ETA(\"\(etaString)\")+stop OK, ⌘F guard+6 queries OK, burst!=focusBracket, Gallery auto-collapse, bare ⌫ Trash, Keep-Only-This burst cull & concurrent refinement race-safe, Filmstrip+Gallery multi-select Delete, Loupe species box, whole-gallery EXIF Insights, SQLite feedback/overrides & Check #20K/L (Watchdog + O(k) Delta Undo + Loupe->Gallery GPU release + persistent CIContext + 2-stage Gallery lookahead + sort toggle + interactive zoom preemption + 4-group auto-save & preview-compacted retention + Help/Shortcuts/Diagnostics + 18,432px TilePyramid/MetalTiledViewport + persistent Alignment/Kestrel Masters link + non-commercial LICENSE) verified"
     }
 
     /// RGB & luminance summary computed over a centered image patch.

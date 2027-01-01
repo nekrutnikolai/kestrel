@@ -240,6 +240,16 @@ public final class KestrelAppState {
     /// Returned Apple Photos identifier (or saved file identifier) for each group's persisted
     /// `"Kestrel Masters"` output, keyed by `PhotoGroup.id`.
     public var savedMasterIdentifierByGroupID: [String: String] = [:]
+    /// Persisted diagnostic and deep-zoom merged master records indexed by exported asset ID.
+    public var linkedMergedMastersByExportedAssetID: [String: MergedMasterRecord] = [:]
+    /// Persisted diagnostic and deep-zoom merged master records indexed by originating `PhotoGroup.id`.
+    public var linkedMergedMastersByGroupID: [String: MergedMasterRecord] = [:]
+    @ObservationIgnored private var mergedArtifactImageCache: [String: CGImage] = [:]
+    @ObservationIgnored private var mergedArtifactImageLRU: [String] = []
+    @ObservationIgnored private var tilePyramidManifestCache: [String: PanoramaTilePyramidManifest] = [:]
+    @ObservationIgnored private var tilePyramidManifestLRU: [String] = []
+    private let maxCachedMergedArtifactImages = 12
+    private let maxCachedTilePyramidManifests = 24
     public var speciesPredictions: [String: SpeciesPrediction] = [:] {
         didSet {
             guard !isBatchMutatingSpeciesPredictions else { return }
@@ -429,6 +439,10 @@ public final class KestrelAppState {
     public func resetPreviewAndGPUCaches() {
         services.imageRenderer.clearCaches()
         services.photoSource.trimTransientCaches(keepFocusedOnly: false)
+        clearMergedArtifactImageCache()
+        tilePyramidManifestCache.removeAll()
+        tilePyramidManifestLRU.removeAll()
+        MergedMasterArtifactStore.clearTilePyramids()
         showTransientHUD("Preview & GPU Caches Cleared")
     }
 
@@ -833,6 +847,351 @@ public final class KestrelAppState {
         syncAndBoundCombinedMergedMasterCaches()
     }
 
+    // MARK: - Persisted Merged Master Artifacts & Deep-Zoom Manifests
+
+    /// Records a persisted panorama `MergedMasterRecord` in memory and SQLite, updating any cached
+    /// `PanoramaResult` with the persisted `alignment.png` and `tiles/` URLs.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) so diagnostic alignment
+    /// previews remain available after export, album switches, and relaunches.
+    ///
+    /// Args:
+    ///   record: Persisted `MergedMasterRecord` returned by `MergedMasterArtifactStore`.
+    public func recordPersistedPanorama(_ record: MergedMasterRecord) {
+        linkedMergedMastersByGroupID[record.sourceGroupID] = record
+        if let exported = record.exportedAssetID, !exported.isEmpty {
+            linkedMergedMastersByExportedAssetID[exported] = record
+        }
+        if let existing = panoramaResults[record.sourceGroupID] {
+            let tileURL = record.tilePyramidDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            let alignmentURL = record.alignmentMapPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+            let wasPruning = isPruningBoundedResultCache
+            isPruningBoundedResultCache = true
+            panoramaResults[record.sourceGroupID] = existing.withPersistedArtifacts(
+                tilePyramidURL: tileURL,
+                alignmentMapURL: alignmentURL
+            )
+            isPruningBoundedResultCache = wasPruning
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let cat = try? await self.resolveCatalog()
+            try? await cat?.saveMergedMasterRecord(record)
+        }
+    }
+
+    /// Links an exported Apple Photos or disk asset identifier to the group's persisted master record
+    /// so opening `"Kestrel Masters"` reconnects its Alignment & Deep-Zoom diagnostics.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   exportedAssetID: Returned Apple Photos `localIdentifier` or saved file path identifier.
+    ///   groupID: Originating `PhotoGroup.id`.
+    public func linkExportedMergedMasterIdentifier(_ exportedAssetID: String, forGroupID groupID: String) {
+        guard !exportedAssetID.isEmpty else { return }
+        savedMasterIdentifierByGroupID[groupID] = exportedAssetID
+        guard let existing = linkedMergedMastersByGroupID[groupID] else { return }
+        let updated = existing.withExportedAssetID(exportedAssetID)
+        linkedMergedMastersByGroupID[groupID] = updated
+        linkedMergedMastersByExportedAssetID[exportedAssetID] = updated
+        let masterID = updated.masterID
+        Task { [weak self] in
+            guard let self else { return }
+            let cat = try? await self.resolveCatalog()
+            try? await cat?.updateMergedMasterExportedAssetID(
+                masterID: masterID,
+                exportedAssetID: exportedAssetID
+            )
+        }
+    }
+
+    /// Hydrates a persisted `MergedMasterRecord` matching an exported asset ID (or its PhotoKit /
+    /// local file origin identifier) and warms its `alignment.png` and `preview.jpg` caches off `@MainActor`.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   assetID: Target `PhotoAsset.id` to resolve.
+    public func hydrateLinkedMergedMaster(forAssetID assetID: String) async {
+        guard !assetID.isEmpty else { return }
+        let matchedAsset = asset(forID: assetID)
+        let candidates = matchedAsset.map { candidateExportedAssetIDs(for: $0) } ?? [assetID]
+
+        var resolvedRecord: MergedMasterRecord?
+        for candidate in candidates {
+            if let cached = linkedMergedMastersByExportedAssetID[candidate] {
+                resolvedRecord = cached
+                break
+            }
+        }
+
+        if resolvedRecord == nil {
+            guard let cat = try? await resolveCatalog() else { return }
+            for candidate in candidates {
+                if let loaded = await cat.loadMergedMaster(exportedAssetID: candidate) {
+                    resolvedRecord = loaded
+                    break
+                }
+            }
+        }
+
+        guard let record = resolvedRecord else { return }
+        linkedMergedMastersByGroupID[record.sourceGroupID] = record
+        linkedMergedMastersByExportedAssetID[assetID] = record
+        if let exported = record.exportedAssetID, !exported.isEmpty {
+            linkedMergedMastersByExportedAssetID[exported] = record
+        }
+        for candidate in candidates {
+            linkedMergedMastersByExportedAssetID[candidate] = record
+        }
+
+        await preloadArtifactImagesIfUncached(for: record)
+    }
+
+    /// Hydrates persisted panorama artifacts (`preview.jpg`, `alignment.png`, and `tiles/` URL) for
+    /// `groupID` from SQLite and disk off `@MainActor` without marking `unsavedMergedGroupIDs`.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines) so previously stitched sweeps
+    /// retain their Alignment & Deep-Zoom viewer across album switches and relaunches.
+    ///
+    /// Args:
+    ///   groupID: Originating `PhotoGroup.id`.
+    public func hydrateLinkedMergedMaster(forGroupID groupID: String) async {
+        guard !groupID.isEmpty else { return }
+        if let existing = panoramaResults[groupID], existing.alignmentMapImage != nil {
+            return
+        }
+
+        let record: MergedMasterRecord?
+        if let cached = linkedMergedMastersByGroupID[groupID], cached.kind == .panorama {
+            record = cached
+        } else {
+            guard let cat = try? await resolveCatalog() else { return }
+            record = await cat.loadMergedMaster(sourceGroupID: groupID, kind: .panorama)
+        }
+        guard let record else { return }
+
+        linkedMergedMastersByGroupID[groupID] = record
+        if let exported = record.exportedAssetID, !exported.isEmpty {
+            linkedMergedMastersByExportedAssetID[exported] = record
+        }
+
+        let previewPath = record.displayPreviewPath
+        let alignmentPath = record.alignmentMapPath
+        let needsPreview = panoramaResults[groupID] == nil
+            && previewPath.map { mergedArtifactImageCache[$0] == nil } == true
+        let needsAlignment = alignmentPath.map { mergedArtifactImageCache[$0] == nil } == true
+
+        let decoded: (preview: CGImage?, alignment: CGImage?) = await Task.detached(priority: .utility) {
+            let p = needsPreview ? MergedMasterArtifactStore.loadCGImage(atPath: previewPath) : nil
+            let a = needsAlignment ? MergedMasterArtifactStore.loadCGImage(atPath: alignmentPath) : nil
+            return (p, a)
+        }.value
+
+        if let p = decoded.preview, let path = previewPath {
+            cacheMergedArtifactImage(p, forPath: path)
+        }
+        if let a = decoded.alignment, let path = alignmentPath {
+            cacheMergedArtifactImage(a, forPath: path)
+        }
+
+        let loadedPreview = previewPath.flatMap { decoded.preview ?? mergedArtifactImageCache[$0] }
+        let loadedAlignment = alignmentPath.flatMap { decoded.alignment ?? mergedArtifactImageCache[$0] }
+        let tileURL = record.tilePyramidDir.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        let alignmentURL = record.alignmentMapPath.map { URL(fileURLWithPath: $0, isDirectory: false) }
+
+        if let current = panoramaResults[groupID] {
+            if current.alignmentMapImage == nil || current.tilePyramidURL == nil || current.alignmentMapURL == nil {
+                let updated = PanoramaResult(
+                    groupID: current.groupID,
+                    stitchedImage: current.stitchedImage,
+                    resolvedProjection: current.resolvedProjection,
+                    pixelWidth: current.pixelWidth,
+                    pixelHeight: current.pixelHeight,
+                    elapsedSeconds: current.elapsedSeconds,
+                    alignmentMapImage: current.alignmentMapImage ?? loadedAlignment,
+                    matchedFeatureCount: current.matchedFeatureCount,
+                    displayPreviewImage: current.displayPreviewImage ?? loadedPreview,
+                    isCompactedForPreview: current.isCompactedForPreview,
+                    tilePyramidURL: current.tilePyramidURL ?? tileURL,
+                    alignmentMapURL: current.alignmentMapURL ?? alignmentURL
+                )
+                let wasPruning = isPruningBoundedResultCache
+                isPruningBoundedResultCache = true
+                panoramaResults[groupID] = updated
+                isPruningBoundedResultCache = wasPruning
+            }
+        } else if let preview = loadedPreview {
+            let hydrated = PanoramaResult(
+                groupID: groupID,
+                stitchedImage: preview,
+                resolvedProjection: record.projection ?? .auto,
+                pixelWidth: record.pixelWidth,
+                pixelHeight: record.pixelHeight,
+                elapsedSeconds: record.elapsedSeconds,
+                alignmentMapImage: loadedAlignment,
+                matchedFeatureCount: record.matchedFeatureCount,
+                displayPreviewImage: preview,
+                isCompactedForPreview: true,
+                tilePyramidURL: tileURL,
+                alignmentMapURL: alignmentURL
+            )
+            storePanoramaResult(hydrated, for: groupID)
+        }
+    }
+
+    /// Returns the persisted `MergedMasterRecord` linked to `selectedAsset`, if any.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Returns:
+    ///   The matching `MergedMasterRecord`, or `nil` when the selected photo is not a linked master.
+    public func activeLinkedMergedMasterForSelectedAsset() -> MergedMasterRecord? {
+        guard let asset = selectedAsset else { return nil }
+        for candidate in candidateExportedAssetIDs(for: asset) {
+            if let record = linkedMergedMastersByExportedAssetID[candidate] {
+                return record
+            }
+        }
+        return nil
+    }
+
+    /// Returns a decoded `alignment.png` or `preview.jpg` image from the bounded 12-entry LRU cache,
+    /// loading from disk via `MergedMasterArtifactStore` on a cache miss.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   path: Absolute file path to the persisted image artifact.
+    ///
+    /// Returns:
+    ///   Cached or freshly decoded `CGImage`, or `nil` if unavailable.
+    public func cachedArtifactImage(atPath path: String?) -> CGImage? {
+        guard let path, !path.isEmpty else { return nil }
+        if let cached = mergedArtifactImageCache[path] {
+            if let idx = mergedArtifactImageLRU.firstIndex(of: path) {
+                mergedArtifactImageLRU.remove(at: idx)
+            }
+            mergedArtifactImageLRU.append(path)
+            return cached
+        }
+        guard let loaded = MergedMasterArtifactStore.loadCGImage(atPath: path) else {
+            return nil
+        }
+        cacheMergedArtifactImage(loaded, forPath: path)
+        return loaded
+    }
+
+    /// Loads and caches a deep-zoom `PanoramaTilePyramidManifest` from a tile pyramid directory.
+    ///
+    /// Follows Apple's Human Interface Guidelines
+    /// (https://developer.apple.com/design/human-interface-guidelines).
+    ///
+    /// Args:
+    ///   url: Directory URL containing `manifest.json` and `tiles/`.
+    ///
+    /// Returns:
+    ///   Decoded `PanoramaTilePyramidManifest`, or `nil` if missing or unreadable.
+    public func manifestForTilePyramid(at url: URL?) -> PanoramaTilePyramidManifest? {
+        guard let url else { return nil }
+        let key = url.standardizedFileURL.path
+        if let cached = tilePyramidManifestCache[key] {
+            if let idx = tilePyramidManifestLRU.firstIndex(of: key) {
+                tilePyramidManifestLRU.remove(at: idx)
+            }
+            tilePyramidManifestLRU.append(key)
+            return cached
+        }
+        guard let loaded = PanoramaTilePyramidManifest.load(from: url) else {
+            return nil
+        }
+        tilePyramidManifestCache[key] = loaded
+        tilePyramidManifestLRU.append(key)
+        while tilePyramidManifestCache.count > maxCachedTilePyramidManifests, !tilePyramidManifestLRU.isEmpty {
+            let victim = tilePyramidManifestLRU.removeFirst()
+            tilePyramidManifestCache.removeValue(forKey: victim)
+        }
+        return loaded
+    }
+
+    private func candidateExportedAssetIDs(for asset: PhotoAsset) -> [String] {
+        var ids: [String] = [asset.id]
+        switch asset.origin {
+        case let .photoLibrary(localID):
+            if !localID.isEmpty, localID != asset.id {
+                ids.append(localID)
+            }
+        case let .localFile(url):
+            let path = url.path
+            if !path.isEmpty, path != asset.id {
+                ids.append(path)
+            }
+        }
+        return ids
+    }
+
+    private func cacheMergedArtifactImage(_ image: CGImage, forPath path: String) {
+        mergedArtifactImageCache[path] = image
+        if let idx = mergedArtifactImageLRU.firstIndex(of: path) {
+            mergedArtifactImageLRU.remove(at: idx)
+        }
+        mergedArtifactImageLRU.append(path)
+        while mergedArtifactImageCache.count > maxCachedMergedArtifactImages, !mergedArtifactImageLRU.isEmpty {
+            let victim = mergedArtifactImageLRU.removeFirst()
+            mergedArtifactImageCache.removeValue(forKey: victim)
+        }
+    }
+
+    private func clearMergedArtifactImageCache() {
+        mergedArtifactImageCache.removeAll()
+        mergedArtifactImageLRU.removeAll()
+    }
+
+    private func preloadArtifactImagesIfUncached(for record: MergedMasterRecord) async {
+        let previewPath = record.displayPreviewPath
+        let alignmentPath = record.alignmentMapPath
+        let shouldLoadPreview = previewPath.map { mergedArtifactImageCache[$0] == nil } == true
+        let shouldLoadAlignment = alignmentPath.map { mergedArtifactImageCache[$0] == nil } == true
+        guard shouldLoadPreview || shouldLoadAlignment else { return }
+
+        let loaded: (preview: CGImage?, alignment: CGImage?) = await Task.detached(priority: .utility) {
+            let p = shouldLoadPreview ? MergedMasterArtifactStore.loadCGImage(atPath: previewPath) : nil
+            let a = shouldLoadAlignment ? MergedMasterArtifactStore.loadCGImage(atPath: alignmentPath) : nil
+            return (p, a)
+        }.value
+
+        if let p = loaded.preview, let path = previewPath {
+            cacheMergedArtifactImage(p, forPath: path)
+        }
+        if let a = loaded.alignment, let path = alignmentPath {
+            cacheMergedArtifactImage(a, forPath: path)
+        }
+    }
+
+    private func activePanoramaNativeDimensions() -> (width: Int, height: Int)? {
+        if let gid = selectedGroupID,
+           let pano = panoramaResults[gid],
+           pano.pixelWidth > 0,
+           pano.pixelHeight > 0,
+           ContextualWorkflowController.shared(for: self).isShowingMergedOverlay(for: gid, state: self) {
+            return (pano.pixelWidth, pano.pixelHeight)
+        }
+        if let linked = activeLinkedMergedMasterForSelectedAsset(),
+           linked.kind == .panorama,
+           linked.pixelWidth > 0,
+           linked.pixelHeight > 0 {
+            return (linked.pixelWidth, linked.pixelHeight)
+        }
+        return nil
+    }
+
     /// Applies batch updates or removals to `speciesPredictions`, enforcing the `1,024`-entry LRU cap with a single cache invalidation.
     func applySpeciesPredictionUpdates(_ updates: [String: SpeciesPrediction?]) {
         guard !updates.isEmpty else { return }
@@ -1135,6 +1494,9 @@ public final class KestrelAppState {
         services.photoSource.trimTransientCaches(keepFocusedOnly: level < .critical)
 
         // 3. Trim @MainActor caches while preserving the active group, selection & visible gallery scroll buffer.
+        clearMergedArtifactImageCache()
+        tilePyramidManifestCache.removeAll()
+        tilePyramidManifestLRU.removeAll()
         let thumbnailTrimCap = (workspaceMode == .gallery) ? 288 : 96
         if thumbnails.count > thumbnailTrimCap {
             var protectedThumbIDs = Set<String>()
@@ -1305,6 +1667,17 @@ public final class KestrelAppState {
             mergePersistedStagedDeletions(persistedStaged)
             if let count = try? await opened.classificationFeedbackCount() {
                 self.savedFeedbackCount = count
+            }
+            let persistedMasters = await opened.loadAllMergedMasters()
+            for record in persistedMasters {
+                if linkedMergedMastersByGroupID[record.sourceGroupID] == nil {
+                    linkedMergedMastersByGroupID[record.sourceGroupID] = record
+                }
+                if let exported = record.exportedAssetID,
+                   !exported.isEmpty,
+                   linkedMergedMastersByExportedAssetID[exported] == nil {
+                    linkedMergedMastersByExportedAssetID[exported] = record
+                }
             }
         } catch {
             Self.logger.error("SidecarCatalog failed to open: \(error.localizedDescription)")
@@ -2227,6 +2600,10 @@ public final class KestrelAppState {
                    savedMasterIdentifierByGroupID[ownerID] == nil {
                     savedMasterIdentifierByGroupID[ownerID] = savedID
                 }
+                if let linked = linkedMergedMastersByGroupID[groupID],
+                   linkedMergedMastersByGroupID[ownerID] == nil {
+                    linkedMergedMastersByGroupID[ownerID] = linked
+                }
             }
         }
 
@@ -2239,9 +2616,6 @@ public final class KestrelAppState {
         workflow.hiddenMergedGroupIDs.remove(targetGroup.id)
         if focusStackResults[targetGroup.id] != nil {
             workflow.focusPreviewMode = .result
-        }
-        if panoramaResults[targetGroup.id] != nil {
-            workflow.panoramaPreviewMode = .result
         }
         isCompareModeActive = false
         resetViewportTransform()
@@ -5288,8 +5662,16 @@ public final class KestrelAppState {
     }
 
     public func true100PercentZoomScale() -> Float {
-        let fit = currentAspectFitScale()
         let drawW = max(Float(viewportDrawableSize.width), 1)
+        let drawH = max(Float(viewportDrawableSize.height), 1)
+        if let panoSize = activePanoramaNativeDimensions() {
+            let viewAspect = drawW / drawH
+            let imgAspect = Float(panoSize.width) / Float(panoSize.height)
+            let fitX: Float = (imgAspect > viewAspect) ? 1.0 : (imgAspect / viewAspect)
+            let fittedPixelW = max(1.0, drawW * fitX)
+            return max(1.5, min(64.0, Float(panoSize.width) / fittedPixelW))
+        }
+        let fit = currentAspectFitScale()
         let nativeW: Float
         if let mw = selectedAsset?.metadata.pixelWidth, mw > 0 {
             nativeW = Float(mw)
@@ -6933,6 +7315,9 @@ public final class KestrelAppState {
         lastGalleryPrefetchAnchorIndex = -100
         services.photoSource.clearSourceCaches()
         services.imageRenderer.clearCaches()
+        clearMergedArtifactImageCache()
+        tilePyramidManifestCache.removeAll()
+        tilePyramidManifestLRU.removeAll()
         undoManager.removeAllActions()
         assets = []
         userLockedGroupAssetIDs.removeAll()

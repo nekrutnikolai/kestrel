@@ -173,6 +173,25 @@ public final class WildlifePreferencesStore {
     }
 }
 
+public enum ExportPicksValidationHelper {
+    /// Returns counts of full-resolution exportable merged masters vs. compacted preview-only entries
+    /// already auto-saved to `"Kestrel Masters"`.
+    @MainActor
+    public static func mergedMasterCounts(in state: KestrelAppState) -> (exportable: Int, alreadySavedCompacted: Int) {
+        var exportable = 0
+        var compacted = 0
+        for (groupID, result) in state.focusStackResults {
+            guard state.group(forID: groupID) != nil else { continue }
+            if result.isCompactedForPreview { compacted += 1 } else { exportable += 1 }
+        }
+        for (groupID, result) in state.panoramaResults {
+            guard state.group(forID: groupID) != nil else { continue }
+            if result.isCompactedForPreview { compacted += 1 } else { exportable += 1 }
+        }
+        return (exportable, compacted)
+    }
+}
+
 /// `@MainActor` observable controller backing `ExportPicksPopoverView` without `@State` macros.
 @MainActor
 @Observable
@@ -231,18 +250,50 @@ final class ExportPicksController {
         }
     }
 
-    /// Builds `MergedMasterExportItem` payloads for all computed Focus Stacks and Panoramas.
+    /// Counts merged Focus Stack and Panorama results split into exportable full-resolution
+    /// buffers vs. preview-compacted masters already auto-saved to `"Kestrel Masters"`.
     ///
     /// Args:
     ///   state: Shared `KestrelAppState` coordinator.
     ///
     /// Returns:
-    ///   Array of merged master items ready for export.
+    ///   Tuple `(exportable, alreadySavedInMasters)`.
+    func countExportableAndCompactedMasters(from state: KestrelAppState) -> (exportable: Int, alreadySavedInMasters: Int) {
+        var exportable = 0
+        var alreadySaved = 0
+
+        for (groupID, result) in state.focusStackResults where state.group(forID: groupID) != nil {
+            if result.isCompactedForPreview {
+                alreadySaved += 1
+            } else {
+                exportable += 1
+            }
+        }
+
+        for (groupID, result) in state.panoramaResults where state.group(forID: groupID) != nil {
+            if result.isCompactedForPreview {
+                alreadySaved += 1
+            } else {
+                exportable += 1
+            }
+        }
+
+        return (exportable, alreadySaved)
+    }
+
+    /// Builds `MergedMasterExportItem` payloads for all full-resolution (non-compacted) computed
+    /// Focus Stacks and Panoramas, skipping preview-compacted buffers already saved in `"Kestrel Masters"`.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    ///
+    /// Returns:
+    ///   Array of full-resolution merged master items ready for export.
     func collectMergedMasters(from state: KestrelAppState) -> [MergedMasterExportItem] {
         var items: [MergedMasterExportItem] = []
 
         for (groupID, result) in state.focusStackResults {
-            guard let group = state.group(forID: groupID) else { continue }
+            guard !result.isCompactedForPreview, let group = state.group(forID: groupID) else { continue }
             let refAsset = state.asset(forID: group.primaryAssetID)
             let baseName = refAsset.map { ($0.filename as NSString).deletingPathExtension } ?? groupID
             var keywords = ["Kestrel", "Focus Stack"]
@@ -259,7 +310,7 @@ final class ExportPicksController {
         }
 
         for (groupID, result) in state.panoramaResults {
-            guard let group = state.group(forID: groupID) else { continue }
+            guard !result.isCompactedForPreview, let group = state.group(forID: groupID) else { continue }
             let refAsset = state.asset(forID: group.primaryAssetID)
             let baseName = refAsset.map { ($0.filename as NSString).deletingPathExtension } ?? groupID
             var keywords = ["Kestrel", "Panorama"]
@@ -316,7 +367,12 @@ final class ExportPicksController {
         let favoriteAssets = state.assets.filter(\.isFavorite)
         let mergedMasters = collectMergedMasters(from: state)
         guard !favoriteAssets.isEmpty || !mergedMasters.isEmpty else {
-            exportErrorMessage = "Mark at least one photo as a Favorite (♥) or merge a Focus Stack/Panorama first."
+            let counts = countExportableAndCompactedMasters(from: state)
+            if counts.alreadySavedInMasters > 0 {
+                exportErrorMessage = "Merged masters are already saved at full resolution in \"Kestrel Masters\" (skipped here to avoid exporting previews). Mark a photo as a Favorite (♥) to export additional photos."
+            } else {
+                exportErrorMessage = "Mark at least one photo as a Favorite (♥) or merge a Focus Stack/Panorama first."
+            }
             return
         }
 
@@ -406,11 +462,9 @@ public struct ExportPicksPopoverView: View {
 
     public var body: some View {
         let favoriteCount = state.favoriteAssetCount
-        let masterCount = state.focusStackResults.keys.reduce(into: 0) { count, groupID in
-            if state.group(forID: groupID) != nil { count += 1 }
-        } + state.panoramaResults.keys.reduce(into: 0) { count, groupID in
-            if state.group(forID: groupID) != nil { count += 1 }
-        }
+        let masterCounts = controller.countExportableAndCompactedMasters(from: state)
+        let masterCount = masterCounts.exportable
+        let alreadySavedMasterCount = masterCounts.alreadySavedInMasters
         let totalCount = favoriteCount + masterCount
         let canExport = totalCount > 0
             && !controller.isExporting
@@ -420,10 +474,18 @@ public struct ExportPicksPopoverView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Export Favorites & Merged Masters")
                     .font(.headline)
-                Text(summaryLine(favoriteCount: favoriteCount, masterCount: masterCount))
+                Text(summaryLine(
+                    favoriteCount: favoriteCount,
+                    masterCount: masterCount,
+                    alreadySavedMasterCount: alreadySavedMasterCount
+                ))
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(totalCount > 0 ? Color.secondary : Color.orange)
-                Text("Focus Stacks & Panoramas also save automatically to \"Kestrel Masters\".")
+                    .foregroundStyle((totalCount > 0 || alreadySavedMasterCount > 0) ? Color.secondary : Color.orange)
+                Text(
+                    alreadySavedMasterCount > 0
+                        ? "Full-resolution copies of \(alreadySavedMasterCount) compacted merged \(alreadySavedMasterCount == 1 ? "master are" : "masters are") already saved in \"Kestrel Masters\" and skipped here so previews are never exported."
+                        : "Focus Stacks & Panoramas also save automatically to \"Kestrel Masters\"."
+                )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -552,13 +614,20 @@ public struct ExportPicksPopoverView: View {
         }
     }
 
-    private func summaryLine(favoriteCount: Int, masterCount: Int) -> String {
+    private func summaryLine(favoriteCount: Int, masterCount: Int, alreadySavedMasterCount: Int) -> String {
         let photoWord = favoriteCount == 1 ? "Favorite Photo" : "Favorite Photos"
         let masterWord = masterCount == 1 ? "Merged Master" : "Merged Masters"
+        var parts: [String] = []
         if masterCount > 0 {
-            return "Favorite Photos (\(favoriteCount)) · \(masterCount) \(masterWord)"
+            parts.append("Favorite Photos (\(favoriteCount))")
+            parts.append("\(masterCount) \(masterWord)")
+        } else {
+            parts.append("\(favoriteCount) \(photoWord)")
         }
-        return "\(favoriteCount) \(photoWord)"
+        if alreadySavedMasterCount > 0 {
+            parts.append("\(alreadySavedMasterCount) in Kestrel Masters")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func closePopover() {

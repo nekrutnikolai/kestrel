@@ -234,6 +234,28 @@ public actor SidecarCatalog {
             filename TEXT NOT NULL,
             staged_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS merged_masters (
+            master_id TEXT PRIMARY KEY NOT NULL,
+            source_group_id TEXT NOT NULL,
+            source_asset_ids_json TEXT NOT NULL,
+            exported_asset_id TEXT,
+            kind TEXT NOT NULL,
+            projection TEXT,
+            pixel_width INTEGER NOT NULL,
+            pixel_height INTEGER NOT NULL,
+            matched_feature_count INTEGER NOT NULL DEFAULT 0,
+            fused_slice_count INTEGER NOT NULL DEFAULT 0,
+            elapsed_seconds REAL NOT NULL DEFAULT 0,
+            alignment_map_path TEXT,
+            coverage_map_path TEXT,
+            display_preview_path TEXT,
+            tile_pyramid_dir TEXT,
+            created_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_merged_masters_exported_asset_id
+            ON merged_masters(exported_asset_id);
+        CREATE INDEX IF NOT EXISTS idx_merged_masters_source_group_id
+            ON merged_masters(source_group_id);
         """
         var errMsg: UnsafeMutablePointer<CChar>?
         let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
@@ -1048,5 +1070,229 @@ public actor SidecarCatalog {
             sqlite3_free(errMsg)
             throw CatalogError.statementFailed(msg)
         }
+    }
+
+    // MARK: - Merged Masters & Diagnostic Artifacts (Panoramas & Focus Stacks)
+
+    /// Persists or replaces a `MergedMasterRecord` linking a generated Panorama or Focus Stack
+    /// master to its originating group and optional exported Apple Photos / disk identifier.
+    ///
+    /// Args:
+    ///   record: Metadata and local artifact paths to persist.
+    ///
+    /// Throws:
+    ///   `CatalogError` if encoding or executing the upsert fails.
+    public func saveMergedMasterRecord(_ record: MergedMasterRecord) throws {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        let assetIDsData = try JSONEncoder().encode(record.sourceAssetIDs)
+        let assetIDsJSON = String(data: assetIDsData, encoding: .utf8) ?? "[]"
+
+        let sql = """
+        INSERT OR REPLACE INTO merged_masters (
+            master_id, source_group_id, source_asset_ids_json, exported_asset_id,
+            kind, projection, pixel_width, pixel_height, matched_feature_count,
+            fused_slice_count, elapsed_seconds, alignment_map_path, coverage_map_path,
+            display_preview_path, tile_pyramid_dir, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, record.masterID, -1, transient)
+        sqlite3_bind_text(stmt, 2, record.sourceGroupID, -1, transient)
+        sqlite3_bind_text(stmt, 3, assetIDsJSON, -1, transient)
+        Self.bindOptionalText(stmt, index: 4, value: record.exportedAssetID, transient: transient)
+        sqlite3_bind_text(stmt, 5, record.kind.rawValue, -1, transient)
+        Self.bindOptionalText(stmt, index: 6, value: record.projection?.rawValue, transient: transient)
+        sqlite3_bind_int(stmt, 7, Int32(record.pixelWidth))
+        sqlite3_bind_int(stmt, 8, Int32(record.pixelHeight))
+        sqlite3_bind_int(stmt, 9, Int32(record.matchedFeatureCount))
+        sqlite3_bind_int(stmt, 10, Int32(record.fusedSliceCount))
+        sqlite3_bind_double(stmt, 11, record.elapsedSeconds)
+        Self.bindOptionalText(stmt, index: 12, value: record.alignmentMapPath, transient: transient)
+        Self.bindOptionalText(stmt, index: 13, value: record.coverageMapPath, transient: transient)
+        Self.bindOptionalText(stmt, index: 14, value: record.displayPreviewPath, transient: transient)
+        Self.bindOptionalText(stmt, index: 15, value: record.tilePyramidDir, transient: transient)
+        sqlite3_bind_double(stmt, 16, record.createdAt.timeIntervalSince1970)
+
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Updates `exported_asset_id` for an existing `merged_masters` entry after save/export completes.
+    public func updateMergedMasterExportedAssetID(masterID: String, exportedAssetID: String) throws {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        let sql = "UPDATE merged_masters SET exported_asset_id = ?1 WHERE master_id = ?2;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, exportedAssetID, -1, transient)
+        sqlite3_bind_text(stmt, 2, masterID, -1, transient)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    /// Looks up the most recent `MergedMasterRecord` linked to an exported Apple Photos or disk identifier.
+    public func loadMergedMaster(exportedAssetID: String) -> MergedMasterRecord? {
+        guard let db, !exportedAssetID.isEmpty else { return nil }
+        let sql = """
+        SELECT master_id, source_group_id, source_asset_ids_json, exported_asset_id,
+               kind, projection, pixel_width, pixel_height, matched_feature_count,
+               fused_slice_count, elapsed_seconds, alignment_map_path, coverage_map_path,
+               display_preview_path, tile_pyramid_dir, created_at
+        FROM merged_masters
+        WHERE exported_asset_id = ?1
+        ORDER BY created_at DESC
+        LIMIT 1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, exportedAssetID, -1, transient)
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Self.decodeMergedMasterRow(stmt)
+    }
+
+    /// Looks up the most recent `MergedMasterRecord` for `sourceGroupID` (and optional `kind`).
+    public func loadMergedMaster(sourceGroupID: String, kind: GroupKind? = nil) -> MergedMasterRecord? {
+        guard let db, !sourceGroupID.isEmpty else { return nil }
+        let sql: String
+        if kind != nil {
+            sql = """
+            SELECT master_id, source_group_id, source_asset_ids_json, exported_asset_id,
+                   kind, projection, pixel_width, pixel_height, matched_feature_count,
+                   fused_slice_count, elapsed_seconds, alignment_map_path, coverage_map_path,
+                   display_preview_path, tile_pyramid_dir, created_at
+            FROM merged_masters
+            WHERE source_group_id = ?1 AND kind = ?2
+            ORDER BY created_at DESC
+            LIMIT 1;
+            """
+        } else {
+            sql = """
+            SELECT master_id, source_group_id, source_asset_ids_json, exported_asset_id,
+                   kind, projection, pixel_width, pixel_height, matched_feature_count,
+                   fused_slice_count, elapsed_seconds, alignment_map_path, coverage_map_path,
+                   display_preview_path, tile_pyramid_dir, created_at
+            FROM merged_masters
+            WHERE source_group_id = ?1
+            ORDER BY created_at DESC
+            LIMIT 1;
+            """
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return nil }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, sourceGroupID, -1, transient)
+        if let kind {
+            sqlite3_bind_text(stmt, 2, kind.rawValue, -1, transient)
+        }
+        guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+        return Self.decodeMergedMasterRow(stmt)
+    }
+
+    /// Loads all persisted `MergedMasterRecord` rows ordered newest-first.
+    public func loadAllMergedMasters(limit: Int = 500) -> [MergedMasterRecord] {
+        guard let db else { return [] }
+        let sql = """
+        SELECT master_id, source_group_id, source_asset_ids_json, exported_asset_id,
+               kind, projection, pixel_width, pixel_height, matched_feature_count,
+               fused_slice_count, elapsed_seconds, alignment_map_path, coverage_map_path,
+               display_preview_path, tile_pyramid_dir, created_at
+        FROM merged_masters
+        ORDER BY created_at DESC
+        LIMIT ?1;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, Int32(max(1, limit)))
+        var rows: [MergedMasterRecord] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let rec = Self.decodeMergedMasterRow(stmt) {
+                rows.append(rec)
+            }
+        }
+        return rows
+    }
+
+    /// Removes a single `merged_masters` entry by `master_id`.
+    public func deleteMergedMaster(masterID: String) throws {
+        guard let db else { throw CatalogError.openFailed("Database handle is closed") }
+        let sql = "DELETE FROM merged_masters WHERE master_id = ?1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        sqlite3_bind_text(stmt, 1, masterID, -1, transient)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
+        }
+    }
+
+    private static func bindOptionalText(
+        _ stmt: OpaquePointer,
+        index: Int32,
+        value: String?,
+        transient: sqlite3_destructor_type
+    ) {
+        if let value {
+            sqlite3_bind_text(stmt, index, value, -1, transient)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private static func optionalColumnText(_ stmt: OpaquePointer, _ index: Int32) -> String? {
+        guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
+              let ptr = sqlite3_column_text(stmt, index) else {
+            return nil
+        }
+        return String(cString: ptr)
+    }
+
+    private static func decodeMergedMasterRow(_ stmt: OpaquePointer) -> MergedMasterRecord? {
+        guard let masterID = optionalColumnText(stmt, 0),
+              let sourceGroupID = optionalColumnText(stmt, 1),
+              let idsJSON = optionalColumnText(stmt, 2),
+              let kindRaw = optionalColumnText(stmt, 4),
+              let kind = GroupKind(rawValue: kindRaw) else {
+            return nil
+        }
+        let ids: [String] = idsJSON.data(using: .utf8)
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
+        let exportedID = optionalColumnText(stmt, 3)
+        let proj = optionalColumnText(stmt, 5).flatMap { PanoramaProjection(rawValue: $0) }
+        return MergedMasterRecord(
+            masterID: masterID,
+            sourceGroupID: sourceGroupID,
+            sourceAssetIDs: ids,
+            exportedAssetID: exportedID,
+            kind: kind,
+            projection: proj,
+            pixelWidth: Int(sqlite3_column_int(stmt, 6)),
+            pixelHeight: Int(sqlite3_column_int(stmt, 7)),
+            matchedFeatureCount: Int(sqlite3_column_int(stmt, 8)),
+            fusedSliceCount: Int(sqlite3_column_int(stmt, 9)),
+            elapsedSeconds: sqlite3_column_double(stmt, 10),
+            alignmentMapPath: optionalColumnText(stmt, 11),
+            coverageMapPath: optionalColumnText(stmt, 12),
+            displayPreviewPath: optionalColumnText(stmt, 13),
+            tilePyramidDir: optionalColumnText(stmt, 14),
+            createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 15))
+        )
     }
 }

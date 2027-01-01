@@ -342,6 +342,56 @@ struct LiveMetalViewportProvider: ViewportSurfaceProvider {
             }
         )
     }
+
+    /// Creates a 120 Hz Display P3 tiled GPU viewport for deep-zoom panoramas or single-image
+    /// GPU inspection when `pyramidDirectory` / `manifest` are `nil`.
+    ///
+    /// Args:
+    ///   pyramidDirectory: Root directory containing `manifest.json` and `tiles/L<level>/<col>_<row>.jpg`.
+    ///   manifest: Parsed `PanoramaTilePyramidManifest` describing full native dimensions and mip levels.
+    ///   fallbackImage: CoreAnimation-safe base preview `CGImage` drawn underneath streaming tiles.
+    ///   zoomScale: Two-way binding controlling viewport magnification (`1.0` = Aspect-Fit).
+    ///   panOffset: Two-way binding controlling normalized NDC pan offset.
+    ///   drawableSize: Two-way binding reporting physical backing-pixel dimensions of the `MTKView`.
+    ///   exposureEV: Linear exposure adjustment in stops (`EV`).
+    ///   focusPeaking: Whether high-frequency edge focus peaking is enabled.
+    ///   accessibilityDescription: VoiceOver accessibility label describing the displayed image.
+    ///   onDoubleClick: Optional callback notified on double-click (`Fit <-> true 1:1 native panorama resolution`).
+    ///
+    /// Returns:
+    ///   Type-erased SwiftUI `AnyView` hosting `MetalTiledImageViewport`.
+    func makeTiledViewport(
+        pyramidDirectory: URL?,
+        manifest: PanoramaTilePyramidManifest?,
+        fallbackImage: CGImage?,
+        zoomScale: Binding<Float>,
+        panOffset: Binding<SIMD2<Float>>,
+        drawableSize: Binding<CGSize>,
+        exposureEV: Float,
+        focusPeaking: Bool,
+        accessibilityDescription: String,
+        onDoubleClick: @escaping () -> Void
+    ) -> AnyView {
+        AnyView(
+            MetalTiledImageViewport(
+                metalContext: metalContext,
+                pyramidDirectory: pyramidDirectory,
+                manifest: manifest,
+                fallbackImage: fallbackImage,
+                zoomScale: zoomScale,
+                panOffset: panOffset,
+                drawableSize: drawableSize,
+                exposureEV: exposureEV,
+                focusPeaking: focusPeaking,
+                accessibilityDescription: accessibilityDescription,
+                onDoubleClick: onDoubleClick
+            )
+            .transaction { tx in
+                tx.disablesAnimations = true
+                tx.animation = nil
+            }
+        )
+    }
 }
 
 /// Bridges `PhotosLibraryService` + `FolderScanner` + `AppleRAWDecoder` into `PhotoSourceService`.

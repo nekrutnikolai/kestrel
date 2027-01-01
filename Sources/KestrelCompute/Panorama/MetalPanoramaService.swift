@@ -41,6 +41,10 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
     /// (`https://developer.apple.com/design/human-interface-guidelines`).
     public static let maxDisplayPreviewDimension: Int = 8_192
 
+    /// Minimum longest-edge panorama dimension (`4,096 px`) triggering generation of a disk-backed
+    /// deep-zoom JPEG tile pyramid for true `1:1` 120 Hz Metal viewport inspection.
+    public static let minTiledPyramidDimension: Int = 4_096
+
     private let metalContext: MetalContext?
     private let imageLoader: ImageLoader
     private let blenderLock = NSLock()
@@ -425,6 +429,22 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             displayPreviewImage = nil
         }
 
+        // Build a disk-backed deep-zoom tile pyramid while `finalImage` is still hot in memory so
+        // ultra-wide panoramas (> 4,096 px) pan and zoom smoothly at true 1:1 native resolution.
+        var tilePyramidURL: URL?
+        if max(finalImage.width, finalImage.height) > Self.minTiledPyramidDimension {
+            try Task.checkCancellation()
+            onProgress("Building Deep-Zoom Tile Pyramid", 0.975)
+            let pyramidDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("kestrel-pano-tiles-\(UUID().uuidString)", isDirectory: true)
+            do {
+                _ = try PanoramaTilePyramid.buildPyramid(from: finalImage, into: pyramidDir)
+                tilePyramidURL = pyramidDir
+            } catch {
+                try? FileManager.default.removeItem(at: pyramidDir)
+            }
+        }
+
         // Render diagnostic Alignment & Matched-Features Viewer overlay matching final warp & crop.
         // Reuse the already-downscaled 8-bit Display P3 preview when available to avoid re-rasterizing
         // the full-resolution 16-bit master a second time.
@@ -451,7 +471,8 @@ public final class MetalPanoramaService: PanoramaService, @unchecked Sendable {
             elapsedSeconds: elapsed,
             alignmentMapImage: alignmentOverlay.image,
             matchedFeatureCount: alignmentOverlay.matchedFeatureCount,
-            displayPreviewImage: displayPreviewImage
+            displayPreviewImage: displayPreviewImage,
+            tilePyramidURL: tilePyramidURL
         )
     }
 
