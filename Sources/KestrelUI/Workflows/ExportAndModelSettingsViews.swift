@@ -35,7 +35,11 @@ public final class WildlifePreferencesStore {
     public var manifestURLString: String = ""
     public var isManagingModelPack: Bool = false
     public var isModelPackPromptPresented: Bool = false
+    public var isRemoveModelConfirmPresented: Bool = false
     public var isAdvancedManifestExpanded: Bool = false
+    public var lastAttemptedManifestURL: URL?
+    public var lastDownloadFailed: Bool = false
+    public var hasPendingDownloadCache: Bool = false
     public var downloadProgressFraction: Double = 0.0
     public var modelStatusMessage: String?
 
@@ -176,6 +180,8 @@ public final class WildlifePreferencesStore {
     public func downloadModelPack(from url: URL, state: KestrelAppState) {
         let opID = UUID()
         downloadOperationID = opID
+        lastAttemptedManifestURL = url
+        lastDownloadFailed = false
         isManagingModelPack = true
         downloadProgressFraction = 0.0
         modelStatusMessage = nil
@@ -209,6 +215,8 @@ public final class WildlifePreferencesStore {
                 guard self.downloadOperationID == opID else { return }
                 state.modelPackStatus = status
                 self.downloadProgressFraction = 1.0
+                self.lastDownloadFailed = false
+                self.hasPendingDownloadCache = false
                 self.isManagingModelPack = false
                 self.downloadTask = nil
                 self.modelStatusMessage = "Wildlife model pack ready."
@@ -216,14 +224,105 @@ public final class WildlifePreferencesStore {
                 guard self.downloadOperationID == opID else { return }
                 self.isManagingModelPack = false
                 self.downloadProgressFraction = 0.0
+                self.lastDownloadFailed = false
                 self.downloadTask = nil
                 state.modelPackStatus = await speciesService.modelPackStatus()
+                self.hasPendingDownloadCache = await speciesService.hasPendingDownloadCache()
             } catch {
                 guard self.downloadOperationID == opID else { return }
                 state.modelPackStatus = .failed(error.localizedDescription)
                 self.isManagingModelPack = false
                 self.downloadProgressFraction = 0.0
+                self.lastDownloadFailed = true
                 self.downloadTask = nil
+                self.modelStatusMessage = error.localizedDescription
+                self.hasPendingDownloadCache = await speciesService.hasPendingDownloadCache()
+            }
+        }
+    }
+
+    /// Retries the most recently attempted model pack manifest URL, falling back to the default release URL.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    public func retryLastModelDownload(state: KestrelAppState) {
+        downloadModelPack(
+            from: lastAttemptedManifestURL ?? KestrelReleaseDefaults.defaultModelPackManifestURL,
+            state: state
+        )
+    }
+
+    /// Refreshes whether interrupted `.download-cache-*` files exist on disk.
+    public func refreshPendingDownloadCache(state: KestrelAppState) {
+        let speciesService = state.services.speciesID
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.hasPendingDownloadCache = await speciesService.hasPendingDownloadCache()
+        }
+    }
+
+    /// Clears interrupted partial download staging files left by a failed or cancelled download.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    public func clearPendingModelDownloadCache(state: KestrelAppState) {
+        let speciesService = state.services.speciesID
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await speciesService.clearPendingDownloadCache()
+            self.downloadProgressFraction = 0.0
+            self.lastDownloadFailed = false
+            self.hasPendingDownloadCache = false
+            self.modelStatusMessage = "Cleared partial download cache."
+            if !self.isManagingModelPack {
+                state.modelPackStatus = await speciesService.modelPackStatus()
+            }
+        }
+    }
+
+    /// Returns `true` when `path` points to a user-managed downloaded pack under Application Support
+    /// (delegating to `KestrelReleaseDefaults.isManagedModelPath(_:)` so UI and backend always agree).
+    public func isManagedUserModelPath(_ path: String) -> Bool {
+        KestrelReleaseDefaults.isManagedModelPath(path)
+    }
+
+    /// Returns `true` when `path` points to a read-only bundled model pack inside `Kestrel.app`
+    /// or a system-wide `/Library/Application Support/Kestrel/Models` installation.
+    public func isEmbeddedOrSystemModelPath(_ path: String) -> Bool {
+        KestrelReleaseDefaults.isEmbeddedOrSystemModelPath(path)
+    }
+
+    /// Removes a user-managed downloaded model pack or unlinks an externally linked local folder
+    /// via `SpeciesIDService.removeInstalledModelPack()`.
+    ///
+    /// Args:
+    ///   state: Shared `KestrelAppState` coordinator.
+    public func removeOrUnlinkModelPack(state: KestrelAppState) {
+        let previousPath: String? = {
+            if case let .ready(_, _, storagePath) = state.modelPackStatus {
+                return storagePath
+            }
+            return nil
+        }()
+        let wasManaged = previousPath.map { isManagedUserModelPath($0) } ?? false
+
+        let speciesService = state.services.speciesID
+        isManagingModelPack = true
+        modelStatusMessage = nil
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let updated = try await speciesService.removeInstalledModelPack()
+                state.modelPackStatus = updated
+                self.downloadProgressFraction = 0.0
+                self.lastDownloadFailed = false
+                self.isManagingModelPack = false
+                self.modelStatusMessage = wasManaged
+                    ? "Removed downloaded wildlife model pack."
+                    : "Unlinked local model folder. Original files were not deleted."
+            } catch {
+                self.isManagingModelPack = false
                 self.modelStatusMessage = error.localizedDescription
             }
         }
@@ -796,12 +895,27 @@ public struct WildlifeModelSettingsSection: View {
                 }
 
                 HStack(spacing: 8) {
-                    if !state.modelPackStatus.isReady {
+                    if isFailedOrRetryableState && !store.isManagingModelPack && !isInstallingModelPack {
+                        Button("Retry Download") {
+                            store.retryLastModelDownload(state: state)
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button("Clear Partial Download") {
+                            store.clearPendingModelDownloadCache(state: state)
+                        }
+                    } else if !state.modelPackStatus.isReady {
                         Button("Download Wildlife Model (\(KestrelReleaseDefaults.defaultModelPackSizeLabel))") {
                             store.downloadDefaultModelPack(state: state)
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(isInstallingModelPack)
+
+                        if store.hasPendingDownloadCache && !store.isManagingModelPack && !isInstallingModelPack {
+                            Button("Clear Partial Download") {
+                                store.clearPendingModelDownloadCache(state: state)
+                            }
+                        }
                     } else if case let .ready(_, _, storagePath) = state.modelPackStatus {
                         Button("Reveal in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: storagePath)])
@@ -812,6 +926,31 @@ public struct WildlifeModelSettingsSection: View {
                         store.promptImportLocalModelPack(state: state)
                     }
                     .disabled(isInstallingModelPack)
+
+                    if case let .ready(_, _, storagePath) = state.modelPackStatus {
+                        if store.isManagedUserModelPath(storagePath) {
+                            Button("Remove Downloaded Model…", role: .destructive) {
+                                store.isRemoveModelConfirmPresented = true
+                            }
+                            .disabled(isInstallingModelPack)
+                        } else if !store.isEmbeddedOrSystemModelPath(storagePath) {
+                            Button("Unlink Model Folder…") {
+                                store.isRemoveModelConfirmPresented = true
+                            }
+                            .disabled(isInstallingModelPack)
+                        }
+                    }
+                }
+
+                if case let .ready(_, _, storagePath) = state.modelPackStatus,
+                   store.isEmbeddedOrSystemModelPath(storagePath) {
+                    Text(
+                        storagePath.contains(".app/Contents/Resources/ModelPack")
+                            ? "Bundled with Kestrel (read-only)."
+                            : "Installed system-wide."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
 
                 Text("Runs 100% offline on the Apple Neural Engine once downloaded. Culling, focus stacking, and panoramas work without it.")
@@ -916,6 +1055,7 @@ public struct WildlifeModelSettingsSection: View {
         }
         .onAppear {
             store.hydrateAPIKey(for: state.preferredOnlineVerifier, state: state)
+            store.refreshPendingDownloadCache(state: state)
         }
         .onChange(of: state.preferredOnlineVerifier) { _, newProvider in
             store.hydrateAPIKey(for: newProvider, state: state)
@@ -925,6 +1065,51 @@ public struct WildlifeModelSettingsSection: View {
                 store.hydrateAPIKey(for: state.preferredOnlineVerifier, state: state)
             }
         }
+        .confirmationDialog(
+            removeConfirmTitle,
+            isPresented: Binding(
+                get: { store.isRemoveModelConfirmPresented },
+                set: { store.isRemoveModelConfirmPresented = $0 }
+            ),
+            titleVisibility: .visible
+        ) {
+            if isCurrentModelManagedUserPath {
+                Button("Remove Model", role: .destructive) {
+                    store.removeOrUnlinkModelPack(state: state)
+                }
+            } else {
+                Button("Unlink Folder") {
+                    store.removeOrUnlinkModelPack(state: state)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(removeConfirmMessage)
+        }
+    }
+
+    private var isFailedOrRetryableState: Bool {
+        if case .failed = state.modelPackStatus { return true }
+        return store.lastDownloadFailed
+    }
+
+    private var isCurrentModelManagedUserPath: Bool {
+        if case let .ready(_, _, storagePath) = state.modelPackStatus {
+            return store.isManagedUserModelPath(storagePath)
+        }
+        return false
+    }
+
+    private var removeConfirmTitle: String {
+        isCurrentModelManagedUserPath
+            ? "Remove Downloaded Wildlife Model?"
+            : "Unlink Local Model Folder?"
+    }
+
+    private var removeConfirmMessage: String {
+        isCurrentModelManagedUserPath
+            ? "This deletes the downloaded BioCLIP 2.5 model pack from Application Support to reclaim approximately \(KestrelReleaseDefaults.defaultModelPackSizeLabel) of disk space. You can re-download it anytime."
+            : "This disconnects the linked folder from Kestrel. Your original model files on disk will not be deleted."
     }
 
     private var isInstallingModelPack: Bool {

@@ -1,0 +1,78 @@
+name: Bug report
+description: Report a crash, visual glitch, grouping issue, or unexpected behavior in Kestrel.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Nothing is sent automatically—please review your pasted diagnostics before submitting.
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS version
+      placeholder: e.g., macOS 15.2 (24C101)
+    validations:
+      required: true
+
+  - type: input
+    id: mac_hardware
+    attributes:
+      label: Mac chip & RAM
+      placeholder: e.g., Apple M2 Max, 32 GB
+    validations:
+      required: true
+
+  - type: input
+    id: camera_format
+    attributes:
+      label: Camera / file format
+      description: Include any formats involved in the issue.
+      placeholder: e.g., Fujifilm .RAF, Sony .ARW, Canon .CR3, Nikon .NEF, OM System .ORF, Panasonic .RW2, HEIC, JPEG
+    validations:
+      required: true
+
+  - type: dropdown
+    id: photo_source
+    attributes:
+      label: Photo source
+      options:
+        - Apple Photos — Full Library (local originals)
+        - Apple Photos — Full Library (iCloud Photos / Optimize Mac Storage)
+        - Apple Photos — Limited Access
+        - Local Folder / SD Card
+        - Mixed / Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps_to_reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open...
+        2. Select...
+        3. Press / click...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_vs_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics output (Help → Copy Diagnostics)
+      description: |
+        Open Kestrel, choose **Help → Copy Diagnostics**, and paste the output below.
+        This summary excludes photo filenames, album names, GPS coordinates, and API keys.
+      render: text
+      placeholder: Paste output from Help → Copy Diagnostics here (if available).
+    validations:
+      required: false

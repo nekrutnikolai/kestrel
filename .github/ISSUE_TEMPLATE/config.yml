@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: README & Getting Started
+    url: https://github.com/nekrutnikolai/kestrel/blob/main/README.md
+    about: Installation steps, keyboard shortcuts, and build instructions.
+  - name: Privacy Policy
+    url: https://github.com/nekrutnikolai/kestrel/blob/main/PRIVACY.md
+    about: How Kestrel handles local photos, offline Wildlife ID, and optional verification.

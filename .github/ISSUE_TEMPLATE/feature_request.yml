@@ -1,0 +1,28 @@
+name: Feature request
+description: Suggest an improvement or new workflow for Kestrel.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the friction or gap you ran into while culling, merging, or identifying photos.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_idea
+    attributes:
+      label: Proposed idea
+      description: Share how you would like this to work (shortcuts, UI behavior, export format, etc.).
+    validations:
+      required: true
+
+  - type: textarea
+    id: workflow_context
+    attributes:
+      label: Camera / workflow context
+      placeholder: e.g., Wildlife bursts on Sony .ARW in Apple Photos, macro focus stacks on .ORF, landscape panoramas, etc.
+    validations:
+      required: false

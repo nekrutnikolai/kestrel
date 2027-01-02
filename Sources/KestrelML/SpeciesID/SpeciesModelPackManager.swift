@@ -302,10 +302,51 @@ public actor SpeciesModelPackManager {
     private static let activePackFilename = "active_pack.json"
     private static let manifestFilename = "manifest.json"
     private static let thirdPartyNoticesFilename = "THIRD_PARTY_NOTICES.txt"
+    private static let downloadCachePrefix = ".download-cache-"
     /// Maximum allowed remote manifest JSON size (`2 MB`).
     private static let maxManifestBytes: Int = 2 * 1024 * 1024
     /// Dedicated background I/O queue so blocking `ditto`/`unzip`/file copies/directory walks never starve Swift's cooperative pool.
     private static let ioQueue = DispatchQueue(label: "com.nekrutnikolai.kestrel.modelpack.io", qos: .utility)
+
+    /// Returns the canonical per-user directory for downloaded BioCLIP 2.5 model packs
+    /// (`~/Library/Application Support/Kestrel/Models`).
+    public nonisolated static func defaultModelsRootURL() -> URL {
+        KestrelReleaseDefaults.defaultModelsRootURL()
+    }
+
+    /// Returns `true` iff `path` is an absolute, non-symlink path resolving strictly inside `modelsRoot`.
+    /// Delegates to `KestrelReleaseDefaults.isManagedModelPath(_:inside:)` so UI and backend always agree.
+    public nonisolated static func isManagedPath(
+        _ path: String,
+        inside modelsRoot: URL = defaultModelsRootURL()
+    ) -> Bool {
+        KestrelReleaseDefaults.isManagedModelPath(path, inside: modelsRoot)
+    }
+
+    /// Computes required free disk space in bytes for downloading and unpacking `uncachedArtifacts`,
+    /// applying a `1.5×` safety headroom, flooring against `KestrelReleaseDefaults.minimumRecommendedFreeDiskBytesForModelPack`
+    /// minus any bytes already downloaded in `existingCacheBytes`.
+    public nonisolated static func requiredFreeDiskBytes(
+        for uncachedArtifacts: [SpeciesModelPackArtifact],
+        existingCacheBytes: Int64 = 0
+    ) -> Int64 {
+        let remainingBytes: Int64 = uncachedArtifacts.reduce(Int64(0)) { acc, artifact in
+            let size = max(Int64(0), artifact.byteSize ?? 0)
+            return acc > Int64.max - size ? Int64.max : acc + size
+        }
+        let withHeadroom: Int64
+        if remainingBytes >= Int64.max / 2 {
+            withHeadroom = Int64.max
+        } else {
+            withHeadroom = remainingBytes + (remainingBytes / 2)
+        }
+        let fullFloor = KestrelReleaseDefaults.minimumRecommendedFreeDiskBytesForModelPack
+        let clampedExisting = max(Int64(0), existingCacheBytes)
+        let adjustedFloor = clampedExisting > 0
+            ? max(Int64(1_500_000_000), fullFloor - clampedExisting)
+            : fullFloor
+        return max(withHeadroom, adjustedFloor)
+    }
 
     /// Root models storage directory (`~/Library/Application Support/Kestrel/Models/` by default).
     public let modelsRootURL: URL
@@ -336,11 +377,7 @@ public actor SpeciesModelPackManager {
         if let modelsRootURL {
             self.modelsRootURL = modelsRootURL
         } else {
-            let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-            self.modelsRootURL = appSupport
-                .appendingPathComponent("Kestrel", isDirectory: true)
-                .appendingPathComponent("Models", isDirectory: true)
+            self.modelsRootURL = Self.defaultModelsRootURL()
         }
 
         if let cachesRootURL {
@@ -409,20 +446,18 @@ public actor SpeciesModelPackManager {
         let fm = FileManager.default
         var candidateDirs: [URL] = []
 
-        // 1. Embedded inside Kestrel.app/Contents/Resources/ModelPack
-        if let bundledURL = Bundle.main.resourceURL?.appendingPathComponent("ModelPack", isDirectory: true) {
+        let defaultModelsRoot = Self.defaultModelsRootURL()
+        let isDefaultRoot = modelsRootURL.standardizedFileURL.path == defaultModelsRoot.standardizedFileURL.path
+
+        // 1. Embedded inside Kestrel.app/Contents/Resources/ModelPack (only when using the default root
+        //    so isolated unit tests with custom modelsRootURL stay hermetic even inside bundled test hosts).
+        if isDefaultRoot,
+           let bundledURL = Bundle.main.resourceURL?.appendingPathComponent("ModelPack", isDirectory: true) {
             candidateDirs.append(bundledURL)
         }
 
         // 2. System-wide macOS .pkg installer destination (/Library/Application Support/Kestrel/Models)
-        //    and user-level Models subfolders (only when default modelsRootURL is in use so isolated unit tests stay hermetic).
-        let defaultAppSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-        let defaultModelsRoot = defaultAppSupport
-            .appendingPathComponent("Kestrel", isDirectory: true)
-            .appendingPathComponent("Models", isDirectory: true)
-        let isDefaultRoot = modelsRootURL.standardizedFileURL.path == defaultModelsRoot.standardizedFileURL.path
-
+        //    and user-level Models subfolders.
         var searchRoots: [URL] = [modelsRootURL]
         if isDefaultRoot {
             searchRoots.append(URL(fileURLWithPath: "/Library/Application Support/Kestrel/Models", isDirectory: true))
@@ -641,9 +676,22 @@ public actor SpeciesModelPackManager {
         }
     }
 
+    private struct ValidatedArtifactPlan: Sendable {
+        let artifact: SpeciesModelPackArtifact
+        let sanitizedRelPath: String
+        let expectedHex: String
+        let targetFileURL: URL
+        let markerURL: URL
+        let isZip: Bool
+        let isAlreadyCached: Bool
+    }
+
     /// Downloads a versioned BioCLIP 2.5 model pack from an HTTPS JSON manifest URL, verifying every
-    /// artifact's HTTPS/SSRF constraints, zip archive safety, and SHA-256 checksum before installing
-    /// and cleaning up superseded E5 caches.
+    /// artifact's HTTPS/SSRF constraints, available disk space, zip archive safety, and SHA-256 checksum
+    /// before installing and cleaning up superseded E5 caches.
+    ///
+    /// Verified artifacts are cached in a deterministic per-version directory (`modelsRootURL/.download-cache-<version>/`)
+    /// so interrupted or failed downloads resume cleanly on Retry without re-downloading verified parts.
     ///
     /// Args:
     ///   manifestURL: Remote HTTPS URL to a `SpeciesModelPackManifest` JSON document (`<= 2 MB`).
@@ -698,41 +746,163 @@ public actor SpeciesModelPackManager {
                 throw SpeciesIDError.invalidModelPack("Manifest contains no downloadable artifacts.")
             }
 
-            // Pre-validate every artifact URL, relative filename, and SHA-256 hex digest before network download.
+            // Pre-validate every artifact URL, relative filename, and SHA-256 hex digest before touching disk or network.
+            var validatedInputs: [(artifact: SpeciesModelPackArtifact, relPath: String, expectedHex: String)] = []
+            validatedInputs.reserveCapacity(artifacts.count)
             for artifact in artifacts {
                 try SpeciesNetworkSecurity.validateHTTPSURL(artifact.url)
-                _ = try Self.sanitizeRelativePath(artifact.filename)
-                _ = try Self.validateSHA256Hex(artifact.sha256, filename: artifact.filename)
+                let relPath = try Self.sanitizeRelativePath(artifact.filename)
+                let expectedHex = try Self.validateSHA256Hex(artifact.sha256, filename: artifact.filename)
+                validatedInputs.append((artifact: artifact, relPath: relPath, expectedHex: expectedHex))
             }
 
-            let fm = FileManager.default
-            try fm.createDirectory(at: modelsRootURL, withIntermediateDirectories: true)
-            let stagingURL = modelsRootURL.appendingPathComponent(".download-\(UUID().uuidString)", isDirectory: true)
-            try fm.createDirectory(at: stagingURL, withIntermediateDirectories: true)
-            defer { try? FileManager.default.removeItem(at: stagingURL) }
+            let sanitizedVersion = sanitizeVersionName(manifest.version)
+            let rootURL = modelsRootURL
+            let cacheURL = rootURL.appendingPathComponent("\(Self.downloadCachePrefix)\(sanitizedVersion)", isDirectory: true)
 
-            // Save manifest alongside downloaded files.
-            try manifestData.write(to: stagingURL.appendingPathComponent(Self.manifestFilename), options: .atomic)
+            reportProgress(0.04, stage: "Checking cached parts & disk space")
+            let immutableInputs = validatedInputs
+            let plans: [ValidatedArtifactPlan] = try await Self.runBlockingIO {
+                let fm = FileManager.default
+                try fm.createDirectory(at: rootURL, withIntermediateDirectories: true)
 
-            let totalExpectedBytes = max(Int64(1), artifacts.reduce(Int64(0)) { $0 + max(Int64(1), $1.byteSize ?? 1) })
+                if let cacheValues = try? cacheURL.resourceValues(forKeys: [.isSymbolicLinkKey]),
+                   cacheValues.isSymbolicLink == true {
+                    throw SpeciesIDError.invalidModelPack("Download cache directory is an unsafe symbolic link.")
+                }
+                guard Self.isManagedPath(cacheURL.path, inside: rootURL) else {
+                    throw SpeciesIDError.invalidModelPack("Download cache directory escapes model storage root.")
+                }
+                try fm.createDirectory(at: cacheURL, withIntermediateDirectories: true)
+
+                // Save latest manifest alongside cached/downloaded files.
+                try manifestData.write(to: cacheURL.appendingPathComponent(Self.manifestFilename), options: .atomic)
+
+                var builtPlans: [ValidatedArtifactPlan] = []
+                builtPlans.reserveCapacity(immutableInputs.count)
+
+                for input in immutableInputs {
+                    let targetFileURL = try Self.validatedDescendantURL(relativePath: input.relPath, in: cacheURL)
+                    let markerURL = try Self.validatedDescendantURL(relativePath: "\(input.relPath).sha256", in: cacheURL)
+                    let isZip = targetFileURL.pathExtension.lowercased() == "zip"
+                    let isCached: Bool
+
+                    if isZip {
+                        let extractedBaseURL = targetFileURL.deletingPathExtension()
+                        if Self.isValidCachedZipArtifact(
+                            targetFileURL: targetFileURL,
+                            markerURL: markerURL,
+                            expectedHex: input.expectedHex
+                        ) {
+                            if fm.fileExists(atPath: targetFileURL.path) {
+                                try? fm.removeItem(at: targetFileURL)
+                            }
+                            isCached = true
+                        } else {
+                            // Remove any stale marker or partial zip/part directory before re-downloading.
+                            if fm.fileExists(atPath: markerURL.path) {
+                                try? fm.removeItem(at: markerURL)
+                            }
+                            if fm.fileExists(atPath: targetFileURL.path) {
+                                try? fm.removeItem(at: targetFileURL)
+                            }
+                            if extractedBaseURL.pathExtension.lowercased() == "mlmodelc",
+                               Self.isManagedPath(extractedBaseURL.path, inside: cacheURL),
+                               fm.fileExists(atPath: extractedBaseURL.path) {
+                                try? fm.removeItem(at: extractedBaseURL)
+                            }
+                            isCached = false
+                        }
+                    } else {
+                        if fm.fileExists(atPath: targetFileURL.path) {
+                            let vals = try? targetFileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+                            if vals?.isSymbolicLink != true,
+                               vals?.isRegularFile == true,
+                               let existingHex = try? Self.sha256Hex(ofFileAt: targetFileURL),
+                               existingHex == input.expectedHex {
+                                isCached = true
+                            } else {
+                                // Remove corrupt partial file & any sibling marker so retry fetches cleanly.
+                                try? fm.removeItem(at: targetFileURL)
+                                if fm.fileExists(atPath: markerURL.path) {
+                                    try? fm.removeItem(at: markerURL)
+                                }
+                                isCached = false
+                            }
+                        } else {
+                            if fm.fileExists(atPath: markerURL.path) {
+                                try? fm.removeItem(at: markerURL)
+                            }
+                            isCached = false
+                        }
+                    }
+
+                    builtPlans.append(
+                        ValidatedArtifactPlan(
+                            artifact: input.artifact,
+                            sanitizedRelPath: input.relPath,
+                            expectedHex: input.expectedHex,
+                            targetFileURL: targetFileURL,
+                            markerURL: markerURL,
+                            isZip: isZip,
+                            isAlreadyCached: isCached
+                        )
+                    )
+                }
+
+                // Pre-download free disk space check using remaining uncached artifact bytes minus existing resume cache.
+                let uncachedArtifacts = builtPlans.filter { !$0.isAlreadyCached }.map(\.artifact)
+                let existingCacheBytes = Self.directorySizeBytes(at: cacheURL)
+                let requiredBytes = Self.requiredFreeDiskBytes(
+                    for: uncachedArtifacts,
+                    existingCacheBytes: existingCacheBytes
+                )
+                if let availableBytes = Self.availableDiskBytes(at: rootURL), availableBytes < requiredBytes {
+                    let needGB = Double(requiredBytes) / 1_073_741_824.0
+                    let availGB = Double(max(Int64(0), availableBytes)) / 1_073_741_824.0
+                    throw SpeciesIDError.invalidModelPack(
+                        String(
+                            format: "Not enough free disk space to download the wildlife model (need ~%.1f GB free, found %.1f GB available).",
+                            needGB,
+                            availGB
+                        )
+                    )
+                }
+
+                return builtPlans
+            }
+
+            let totalExpectedBytes = max(Int64(1), plans.reduce(Int64(0)) { $0 + max(Int64(1), $1.artifact.byteSize ?? 1) })
             var completedBytes: Int64 = 0
 
-            for (index, artifact) in artifacts.enumerated() {
+            for (index, plan) in plans.enumerated() {
                 try Task.checkCancellation()
-                let stageLabel = "Downloading \(artifact.filename) (\(index + 1)/\(artifacts.count))"
+                let artifact = plan.artifact
                 let artifactWeight = max(Int64(1), artifact.byteSize ?? 1)
+
+                if plan.isAlreadyCached {
+                    completedBytes += artifactWeight
+                    let cachedFraction = min(0.80, 0.05 + 0.75 * (Double(completedBytes) / Double(totalExpectedBytes)))
+                    reportProgress(
+                        cachedFraction,
+                        stage: "Verified cached \(artifact.filename) (\(index + 1)/\(plans.count))"
+                    )
+                    continue
+                }
+
+                let stageLabel = "Downloading \(artifact.filename) (\(index + 1)/\(plans.count))"
                 let startFraction = min(0.80, 0.05 + 0.75 * (Double(completedBytes) / Double(totalExpectedBytes)))
                 reportProgress(startFraction, stage: stageLabel)
 
-                let sanitizedRelPath = try Self.sanitizeRelativePath(artifact.filename)
-                let expectedHex = try Self.validateSHA256Hex(artifact.sha256, filename: artifact.filename)
-                let targetFileURL = try Self.validatedDescendantURL(relativePath: sanitizedRelPath, in: stagingURL)
-                try fm.createDirectory(at: targetFileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let targetParentURL = plan.targetFileURL.deletingLastPathComponent()
+                try await Self.runBlockingIO {
+                    try FileManager.default.createDirectory(at: targetParentURL, withIntermediateDirectories: true)
+                }
 
                 let priorCompletedBytes = completedBytes
                 let digestHex = try await downloadAndHashArtifact(
                     artifact,
-                    to: targetFileURL,
+                    to: plan.targetFileURL,
                     stageLabel: stageLabel
                 ) { bytesWritten in
                     let estArtifactSize = max(Int64(1), artifact.byteSize ?? bytesWritten)
@@ -746,19 +916,49 @@ public actor SpeciesModelPackManager {
                     return clamped
                 }
 
-                guard digestHex == expectedHex else {
+                guard digestHex == plan.expectedHex else {
+                    try? await Self.runBlockingIO {
+                        let fm = FileManager.default
+                        try? fm.removeItem(at: plan.targetFileURL)
+                        try? fm.removeItem(at: plan.markerURL)
+                    }
                     throw SpeciesIDError.checksumMismatch(
                         filename: artifact.filename,
-                        expected: expectedHex,
+                        expected: plan.expectedHex,
                         actual: digestHex
                     )
                 }
 
-                // Pre-scan zip entries for Zip-Slip/symlinks and extract safely off the cooperative pool.
-                if targetFileURL.pathExtension.lowercased() == "zip" {
+                // Pre-scan zip entries for Zip-Slip/symlinks, extract safely off the cooperative pool,
+                // and write the `<filename>.sha256` marker ONLY after SHA-256 and extraction both succeed.
+                if plan.isZip {
                     try await Self.runBlockingIO {
-                        try Self.extractZipArchiveSafely(at: targetFileURL, into: stagingURL)
-                        try? FileManager.default.removeItem(at: targetFileURL)
+                        let fm = FileManager.default
+                        let extractedBaseURL = plan.targetFileURL.deletingPathExtension()
+                        do {
+                            if extractedBaseURL.pathExtension.lowercased() == "mlmodelc",
+                               Self.isManagedPath(extractedBaseURL.path, inside: cacheURL),
+                               fm.fileExists(atPath: extractedBaseURL.path) {
+                                try fm.removeItem(at: extractedBaseURL)
+                            }
+                            try Self.extractZipArchiveSafely(at: plan.targetFileURL, into: cacheURL)
+                            if extractedBaseURL.pathExtension.lowercased() == "mlmodelc",
+                               !Self.isValidCompiledPartDirectory(extractedBaseURL) {
+                                throw SpeciesIDError.invalidModelPack(
+                                    "Extracted archive \(artifact.filename) did not produce a valid compiled model part."
+                                )
+                            }
+                            try? fm.removeItem(at: plan.targetFileURL)
+                            try Data(plan.expectedHex.utf8).write(to: plan.markerURL, options: .atomic)
+                        } catch {
+                            try? fm.removeItem(at: plan.targetFileURL)
+                            try? fm.removeItem(at: plan.markerURL)
+                            if extractedBaseURL.pathExtension.lowercased() == "mlmodelc",
+                               Self.isManagedPath(extractedBaseURL.path, inside: cacheURL) {
+                                try? fm.removeItem(at: extractedBaseURL)
+                            }
+                            throw error
+                        }
                     }
                 }
 
@@ -769,16 +969,170 @@ public actor SpeciesModelPackManager {
 
             reportProgress(0.85, stage: "Installing BioCLIP model pack")
             let readyStatus = try await performImportLocalModelPack(
-                from: stagingURL,
+                from: cacheURL,
                 copyFiles: true,
                 progressRange: 0.85...0.98
             )
+            // Delete the deterministic per-version download cache only after installation succeeds.
+            try? await Self.runBlockingIO {
+                if Self.isManagedPath(cacheURL.path, inside: rootURL) {
+                    try? FileManager.default.removeItem(at: cacheURL)
+                }
+            }
             reportProgress(1.0)
             return readyStatus
+        } catch is CancellationError {
+            // Keep `.download-cache-<version>/` intact so Retry resumes immediately from the next unverified file.
+            currentStatus = .notInstalled
+            _ = status()
+            throw CancellationError()
         } catch {
+            // Keep `.download-cache-<version>/` intact on network/install errors so Retry resumes cleanly.
             currentStatus = .failed(error.localizedDescription)
             throw error
         }
+    }
+
+    /// Returns `true` when any `.download-cache-*` staging directory exists inside `modelsRootURL`.
+    public func hasPendingDownloadCache() async -> Bool {
+        let rootURL = modelsRootURL
+        return (try? await Self.runBlockingIO {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: rootURL.path),
+                  let children = try? fm.contentsOfDirectory(
+                      at: rootURL,
+                      includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                      options: []
+                  ) else {
+                return false
+            }
+            return children.contains { entryURL in
+                guard entryURL.lastPathComponent.hasPrefix(Self.downloadCachePrefix) else { return false }
+                let values = try? entryURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                return values?.isDirectory == true && values?.isSymbolicLink != true
+            }
+        }) ?? false
+    }
+
+    /// Removes all pending `.download-cache-*` directories directly inside `modelsRootURL`,
+    /// rejecting symbolic links and verifying every canonical path lies strictly inside `modelsRootURL`.
+    /// No-ops while an installation/download is actively running so staging files are never deleted mid-flight.
+    public func clearPendingDownloadCache() async {
+        guard !isInstalling else { return }
+        await clearPendingDownloadCacheUnlocked()
+    }
+
+    private func clearPendingDownloadCacheUnlocked() async {
+        let rootURL = modelsRootURL
+        _ = try? await Self.runBlockingIO {
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: rootURL.path) else { return }
+            guard let children = try? fm.contentsOfDirectory(
+                at: rootURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: []
+            ) else {
+                return
+            }
+
+            for entryURL in children {
+                let name = entryURL.lastPathComponent
+                guard name.hasPrefix(Self.downloadCachePrefix) else { continue }
+                let values = try? entryURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values?.isDirectory == true, values?.isSymbolicLink != true else {
+                    Self.logger.warning("Skipping non-directory or symlinked download cache entry \(name, privacy: .public).")
+                    continue
+                }
+                guard Self.isManagedPath(entryURL.path, inside: rootURL) else {
+                    Self.logger.warning("Skipping out-of-root download cache entry \(name, privacy: .public).")
+                    continue
+                }
+                do {
+                    try fm.removeItem(at: entryURL)
+                } catch {
+                    Self.logger.warning("Failed removing download cache \(name, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
+        if case .failed = currentStatus {
+            currentStatus = .notInstalled
+        }
+        _ = status()
+    }
+
+    private nonisolated static func directorySizeBytes(at url: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: url,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey],
+            options: []
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(
+                forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .totalFileAllocatedSizeKey, .fileSizeKey]
+            ), vals.isSymbolicLink != true, vals.isRegularFile == true else { continue }
+            let size = Int64(vals.totalFileAllocatedSize ?? vals.fileSize ?? 0)
+            total = total > Int64.max - size ? Int64.max : total + max(0, size)
+        }
+        return total
+    }
+
+    /// Removes a user-managed BioCLIP 2.5 model pack from `modelsRootURL` (or unlinks an external
+    /// user-selected pack without deleting external files), clears pending download caches and
+    /// superseded E5 caches, and returns the refreshed `ModelPackStatus`.
+    ///
+    /// Never deletes directories outside `modelsRootURL` (such as external user-linked folders,
+    /// `Kestrel.app/Contents/Resources/ModelPack/`, or `/Library/Application Support/Kestrel/Models/`).
+    ///
+    /// Returns:
+    ///   Refreshed `ModelPackStatus` (`.ready` if a read-only bundled/system pack remains, else `.notInstalled`).
+    ///
+    /// Throws:
+    ///   `SpeciesIDError.invalidModelPack` if a download or installation is currently in progress,
+    ///   or filesystem errors if deleting a user-managed directory fails.
+    public func removeInstalledModelPack() async throws -> ModelPackStatus {
+        guard !isInstalling else {
+            throw SpeciesIDError.invalidModelPack(
+                "Cannot remove the wildlife model while a download or installation is in progress."
+            )
+        }
+        isInstalling = true
+        defer { isInstalling = false }
+
+        let descriptor = activeDescriptor ?? loadPersistedActiveDescriptor() ?? discoverBundledOrPkgInstalledPack()
+        let rootURL = modelsRootURL
+        let activePackURL = rootURL.appendingPathComponent(Self.activePackFilename)
+        let managedDirectoryToDelete: URL?
+        if let descriptor, Self.isManagedPath(descriptor.directoryPath, inside: rootURL) {
+            managedDirectoryToDelete = URL(fileURLWithPath: descriptor.directoryPath, isDirectory: true)
+        } else {
+            managedDirectoryToDelete = nil
+        }
+
+        activeDescriptor = nil
+        currentStatus = .notInstalled
+
+        try await Self.runBlockingIO {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: activePackURL.path) {
+                try fm.removeItem(at: activePackURL)
+            }
+            if let managedDir = managedDirectoryToDelete,
+               Self.isManagedPath(managedDir.path, inside: rootURL),
+               fm.fileExists(atPath: managedDir.path) {
+                try fm.removeItem(at: managedDir)
+            }
+        }
+
+        await clearPendingDownloadCacheUnlocked()
+        _ = await cleanupSupersededE5Caches()
+
+        let refreshed = status()
+        currentStatus = refreshed
+        return refreshed
     }
 
     /// Removes superseded compiled Apple E5 Core ML cache files under
@@ -912,30 +1266,147 @@ public actor SpeciesModelPackManager {
         request.timeoutInterval = 30
 
         let redirectGuard = SpeciesNetworkSecurity.RedirectBlockingDelegate()
-        let (asyncBytes, response) = try await urlSession.bytes(for: request, delegate: redirectGuard)
+        do {
+            let (asyncBytes, response) = try await urlSession.bytes(for: request, delegate: redirectGuard)
 
-        if let blocked = redirectGuard.blockedRedirectReason {
-            throw SpeciesIDError.networkFailure(blocked)
+            if let blocked = redirectGuard.blockedRedirectReason {
+                throw SpeciesIDError.networkFailure(blocked)
+            }
+            if let http = response as? HTTPURLResponse {
+                guard (200...299).contains(http.statusCode) else {
+                    throw Self.mapHTTPStatusError(statusCode: http.statusCode, context: "model pack manifest")
+                }
+                if http.expectedContentLength > Int64(Self.maxManifestBytes) {
+                    throw SpeciesIDError.invalidModelPack("Manifest exceeds maximum allowed size of 2 MB.")
+                }
+            }
+
+            var manifestData = Data()
+            manifestData.reserveCapacity(min(Self.maxManifestBytes, max(4096, Int(response.expectedContentLength))))
+            for try await byte in asyncBytes {
+                try Task.checkCancellation()
+                if manifestData.count >= Self.maxManifestBytes {
+                    throw SpeciesIDError.invalidModelPack("Manifest exceeds maximum allowed size of 2 MB.")
+                }
+                manifestData.append(byte)
+            }
+            return manifestData
+        } catch {
+            if let blocked = redirectGuard.blockedRedirectReason {
+                throw SpeciesIDError.networkFailure(blocked)
+            }
+            throw Self.mapNetworkError(error, context: "model pack manifest")
         }
-        if let http = response as? HTTPURLResponse {
-            guard (200...299).contains(http.statusCode) else {
-                throw SpeciesIDError.networkFailure("Manifest HTTP status \(http.statusCode).")
+    }
+
+    private nonisolated static func mapHTTPStatusError(statusCode: Int, context: String) -> SpeciesIDError {
+        switch statusCode {
+        case 404:
+            return .networkFailure("Model pack file not found on release host (HTTP 404).")
+        case 403, 429:
+            return .networkFailure("Download host rate-limited this request (HTTP \(statusCode)). Wait a minute and tap Retry.")
+        case 500...599:
+            return .networkFailure(
+                "Download host is temporarily unavailable (HTTP \(statusCode)). Tap Retry in a moment to keep already-verified parts."
+            )
+        default:
+            return .networkFailure(
+                "Download of \(context) returned HTTP \(statusCode). Tap Retry to resume and keep already-verified parts."
+            )
+        }
+    }
+
+    private nonisolated static func mapNetworkError(_ error: Error, context: String) -> Error {
+        if error is CancellationError {
+            return error
+        }
+        if error is SpeciesIDError {
+            return error
+        }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled:
+                return CancellationError()
+            case .notConnectedToInternet:
+                return SpeciesIDError.networkFailure(
+                    "No internet connection while downloading \(context). Reconnect and tap Retry to keep already-verified parts."
+                )
+            case .timedOut:
+                return SpeciesIDError.networkFailure(
+                    "The download timed out while fetching \(context). Tap Retry to resume and keep already-verified parts."
+                )
+            case .networkConnectionLost:
+                return SpeciesIDError.networkFailure(
+                    "The network connection was interrupted while downloading \(context). Tap Retry to resume and keep already-verified parts."
+                )
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                return SpeciesIDError.networkFailure(
+                    "Could not reach the download host while fetching \(context). Check your connection and tap Retry to keep already-verified parts."
+                )
+            default:
+                return SpeciesIDError.networkFailure(
+                    "Download failed for \(context) (\(urlError.localizedDescription)). Tap Retry to resume and keep already-verified parts."
+                )
             }
-            if http.expectedContentLength > Int64(Self.maxManifestBytes) {
-                throw SpeciesIDError.invalidModelPack("Manifest exceeds maximum allowed size of 2 MB.")
-            }
+        }
+        return SpeciesIDError.networkFailure(
+            "Download failed for \(context): \(error.localizedDescription). Tap Retry to resume and keep already-verified parts."
+        )
+    }
+
+    private nonisolated static func availableDiskBytes(at directoryURL: URL) -> Int64? {
+        let values = try? directoryURL.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ])
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let standard = values?.volumeAvailableCapacity {
+            return Int64(standard)
+        }
+        if let important = values?.volumeAvailableCapacityForImportantUsage {
+            return important
+        }
+        return nil
+    }
+
+    private nonisolated static func isValidCachedZipArtifact(
+        targetFileURL: URL,
+        markerURL: URL,
+        expectedHex: String
+    ) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: markerURL.path) else { return false }
+        if let markerVals = try? markerURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey]),
+           markerVals.isSymbolicLink == true || markerVals.isRegularFile != true {
+            return false
+        }
+        guard let markerData = try? Data(contentsOf: markerURL),
+              let markerText = String(data: markerData, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased(),
+              markerText == expectedHex else {
+            return false
         }
 
-        var manifestData = Data()
-        manifestData.reserveCapacity(min(Self.maxManifestBytes, max(4096, Int(response.expectedContentLength))))
-        for try await byte in asyncBytes {
-            try Task.checkCancellation()
-            if manifestData.count >= Self.maxManifestBytes {
-                throw SpeciesIDError.invalidModelPack("Manifest exceeds maximum allowed size of 2 MB.")
+        let extractedBaseURL = targetFileURL.deletingPathExtension()
+        if extractedBaseURL.pathExtension.lowercased() == "mlmodelc" {
+            if let extractedVals = try? extractedBaseURL.resourceValues(forKeys: [.isSymbolicLinkKey]),
+               extractedVals.isSymbolicLink == true {
+                return false
             }
-            manifestData.append(byte)
+            return Self.isValidCompiledPartDirectory(extractedBaseURL)
         }
-        return manifestData
+
+        guard fm.fileExists(atPath: extractedBaseURL.path) else {
+            return false
+        }
+        if let extractedVals = try? extractedBaseURL.resourceValues(forKeys: [.isSymbolicLinkKey]),
+           extractedVals.isSymbolicLink == true {
+            return false
+        }
+        return true
     }
 
     private final class ArtifactDownloadProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
@@ -1015,14 +1486,22 @@ public actor SpeciesModelPackManager {
             return try await session.download(for: immutableRequest, delegate: delegate)
         }
 
-        let (tempURL, response) = try await withTaskCancellationHandler {
-            for await written in progressStream {
-                let clamped = onBytesWritten(written)
-                currentStatus = .installing(stage: stageLabel, progress: clamped)
+        let (tempURL, response): (URL, URLResponse)
+        do {
+            (tempURL, response) = try await withTaskCancellationHandler {
+                for await written in progressStream {
+                    let clamped = onBytesWritten(written)
+                    currentStatus = .installing(stage: stageLabel, progress: clamped)
+                }
+                return try await downloadTask.value
+            } onCancel: {
+                downloadTask.cancel()
             }
-            return try await downloadTask.value
-        } onCancel: {
-            downloadTask.cancel()
+        } catch {
+            if let blocked = delegate.blockedRedirectReason {
+                throw SpeciesIDError.networkFailure(blocked)
+            }
+            throw Self.mapNetworkError(error, context: artifact.filename)
         }
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
@@ -1031,7 +1510,7 @@ public actor SpeciesModelPackManager {
         }
 
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw SpeciesIDError.networkFailure("Download of \(artifact.filename) returned HTTP \(http.statusCode).")
+            throw Self.mapHTTPStatusError(statusCode: http.statusCode, context: artifact.filename)
         }
 
         let (fileSize, digestHex) = try await Self.runBlockingIO {
@@ -1391,27 +1870,5 @@ public actor SpeciesModelPackManager {
             }
         }
         return true
-    }
-
-    private static func directorySizeBytes(at url: URL) -> Int64 {
-        let fm = FileManager.default
-        var isDir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return 0 }
-        if !isDir.boolValue {
-            let attrs = try? fm.attributesOfItem(atPath: url.path)
-            return (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        }
-
-        var total: Int64 = 0
-        if let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) {
-            for case let fileURL as URL in enumerator {
-                if let vals = try? fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
-                   vals.isRegularFile == true,
-                   let size = vals.fileSize {
-                    total += Int64(size)
-                }
-            }
-        }
-        return total
     }
 }

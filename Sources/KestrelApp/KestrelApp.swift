@@ -324,6 +324,15 @@ struct KestrelApp: App {
                 Button("System & Memory Diagnostics…") {
                     appState.openHelp(topic: .systemDiagnostics)
                 }
+
+                Button("Copy Diagnostics") {
+                    KestrelDiagnosticsReportBuilder.copyToPasteboard(state: appState)
+                    appState.showTransientHUD("Copied redacted diagnostics to clipboard")
+                }
+
+                Button("Report a Bug on GitHub…") {
+                    KestrelDiagnosticsReportBuilder.openGitHubIssue(state: appState)
+                }
             }
         }
 

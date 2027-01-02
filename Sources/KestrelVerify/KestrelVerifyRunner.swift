@@ -62,6 +62,7 @@ struct KestrelVerifyRunner {
             ("OnlineSpeciesVerifier validation, NaN clamp, HTTPS/model guards & secret scrubbing", testOnlineSpeciesVerifierParsingAndSecretScrubbing),
             ("BioCLIP 2.5 Neural Engine pack zero-copy link & >=95% ANE placement", testBioCLIPNeuralEnginePack),
             ("BioCLIP model pack release manifest, ditto zip extraction & THIRD_PARTY_NOTICES copy", testModelPackReleaseManifestAndNoticesCopy),
+            ("BioCLIP model pack unlink preservation, managed removal & download cache cleanup", testModelPackRemoveAndDiskCacheResume),
             ("PhotoKitLibraryExportService non-destructive disk export, IPTC & XMP sidecar", testNonDestructiveExport),
             ("MasterImageEncoder opaque RGB efficiency & EXIF 35mm/TZ round-trip", testMasterImageEncoderFormatAndEXIFRoundTrip),
             ("Focus Stack persistence/hydration & Jump to Source Frames", testFocusStackPersistenceHydrationAndJumpToSource),
@@ -1781,6 +1782,163 @@ struct KestrelVerifyRunner {
         try expect(!fm.fileExists(atPath: installedDir.appendingPathComponent("part0.mlmodelc").path), "copySupportingPackFiles must skip part*.mlmodelc bundles")
 
         return "HTTPS tag=\(releaseTag), 6-artifact manifest round-trip, ditto zip extract & THIRD_PARTY_NOTICES.txt + negative_prompts.json copy OK"
+    }
+
+    /// Verifies GitHub issue/disk release constants and `SpeciesModelPackManager.removeInstalledModelPack()`
+    /// safety invariants: unlinking an external local pack never deletes the user's folder, while
+    /// removing a managed pack deletes both `<version>/` and `.download-cache-*` staging directories
+    /// (100% offline, isolated temp directory).
+    static func testModelPackRemoveAndDiskCacheResume() async throws -> String {
+        // 1. Validate GitHub issues URL and minimum recommended free disk space constant.
+        let issuesURL = KestrelReleaseDefaults.githubIssuesNewURL
+        try expect(issuesURL.scheme?.lowercased() == "https", "githubIssuesNewURL must use https:// (got \(issuesURL.absoluteString))")
+        try expect(
+            issuesURL.absoluteString.contains("github.com/nekrutnikolai/kestrel/issues"),
+            "githubIssuesNewURL must point to github.com/nekrutnikolai/kestrel/issues (got \(issuesURL.absoluteString))"
+        )
+        try expect(
+            KestrelReleaseDefaults.minimumRecommendedFreeDiskBytesForModelPack >= 2 * 1_073_741_824,
+            "minimumRecommendedFreeDiskBytesForModelPack must be >= 2 GiB (got \(KestrelReleaseDefaults.minimumRecommendedFreeDiskBytesForModelPack))"
+        )
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("kestrel-pack-remove-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let externalDir = tempDir.appendingPathComponent("ExternalPack", isDirectory: true)
+        let managedModelsDir = tempDir.appendingPathComponent("ManagedModels", isDirectory: true)
+        let cachesDir = tempDir.appendingPathComponent("Caches", isDirectory: true)
+        try fm.createDirectory(at: externalDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: managedModelsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cachesDir, withIntermediateDirectories: true)
+
+        // Populate valid compiled-part stubs (part0..3.mlmodelc with coremldata.bin + model.mil) and manifest.json.
+        for partIndex in 0..<4 {
+            let partDir = externalDir.appendingPathComponent("part\(partIndex).mlmodelc", isDirectory: true)
+            try fm.createDirectory(at: partDir, withIntermediateDirectories: true)
+            try Data("coreml-stub-\(partIndex)".utf8).write(to: partDir.appendingPathComponent("coremldata.bin"))
+            try Data("program(1.3) {}".utf8).write(to: partDir.appendingPathComponent("model.mil"))
+        }
+        try Data("{\"version\":\"test-v1\"}\n".utf8).write(to: externalDir.appendingPathComponent("manifest.json"))
+
+        let manager = SpeciesModelPackManager(
+            modelsRootURL: managedModelsDir,
+            cachesRootURL: cachesDir,
+            bundleIdentifier: "test"
+        )
+
+        // 2. Link external pack in-place via active_pack.json (avoids passing stub bytes to C++ MLComputePlan),
+        //    remove it, and confirm ExternalPack is NEVER deleted.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let activePackURL = managedModelsDir.appendingPathComponent("active_pack.json")
+        struct ActivePackStub: Codable {
+            let version: String
+            let directoryPath: String
+            let aneOpFraction: Double
+            let usedGPUFallback: Bool
+            let installedAt: Date
+        }
+        let externalDescriptor = ActivePackStub(
+            version: "test-v1",
+            directoryPath: externalDir.path,
+            aneOpFraction: 1.0,
+            usedGPUFallback: false,
+            installedAt: Date()
+        )
+        try encoder.encode(externalDescriptor).write(to: activePackURL, options: .atomic)
+        guard case .ready = await manager.status() else {
+            throw CheckFailure(description: "Expected .ready status for externally linked active_pack.json")
+        }
+        let afterExternalRemove = try await manager.removeInstalledModelPack()
+        switch afterExternalRemove {
+        case .notInstalled:
+            break
+        case let .ready(_, _, storagePath):
+            throw CheckFailure(description: "Expected .notInstalled after removing linked external pack, got .ready at \(storagePath)")
+        default:
+            throw CheckFailure(description: "Expected .notInstalled after removing linked external pack, got \(afterExternalRemove)")
+        }
+        try expect(fm.fileExists(atPath: externalDir.path), "removeInstalledModelPack() must never delete a user's external linked folder")
+        try expect(
+            fm.fileExists(atPath: externalDir.appendingPathComponent("part0.mlmodelc/coremldata.bin").path),
+            "External linked pack contents must remain intact after unlinking"
+        )
+
+        // 3. Stage a managed copy inside ManagedModels/test-v1 + fake .download-cache-test-v1/partial.bin,
+        //    remove it, and confirm BOTH directories are deleted cleanly.
+        let managedPackDir = managedModelsDir.appendingPathComponent("test-v1", isDirectory: true)
+        try fm.copyItem(at: externalDir, to: managedPackDir)
+        let managedDescriptor = ActivePackStub(
+            version: "test-v1",
+            directoryPath: managedPackDir.path,
+            aneOpFraction: 1.0,
+            usedGPUFallback: false,
+            installedAt: Date()
+        )
+        try encoder.encode(managedDescriptor).write(to: activePackURL, options: .atomic)
+        guard case .ready = await manager.status() else {
+            throw CheckFailure(description: "Expected .ready status for managed active_pack.json")
+        }
+
+        let downloadCacheDir = managedModelsDir.appendingPathComponent(".download-cache-test-v1", isDirectory: true)
+        try fm.createDirectory(at: downloadCacheDir, withIntermediateDirectories: true)
+        try Data("partial-bytes".utf8).write(to: downloadCacheDir.appendingPathComponent("partial.bin"))
+
+        let afterManagedRemove = try await manager.removeInstalledModelPack()
+        guard case .notInstalled = afterManagedRemove else {
+            throw CheckFailure(description: "Expected .notInstalled after removing managed pack, got \(afterManagedRemove)")
+        }
+        try expect(!fm.fileExists(atPath: managedPackDir.path), "Expected managed pack directory test-v1 to be deleted")
+        try expect(!fm.fileExists(atPath: downloadCacheDir.path), "Expected .download-cache-test-v1 directory to be deleted")
+        try expect(fm.fileExists(atPath: externalDir.path), "External source pack must still exist after removing managed copy")
+
+        // 4. Verify symlinked-ancestor non-existent child resolution & system firmlink detection.
+        let symlinkParent = tempDir.appendingPathComponent("LinkedModelsRoot", isDirectory: true)
+        try fm.createSymbolicLink(at: symlinkParent, withDestinationURL: managedModelsDir)
+        let nonExistentCacheUnderSymlink = symlinkParent.appendingPathComponent(".download-cache-future-v2", isDirectory: true)
+        try expect(
+            KestrelReleaseDefaults.isManagedModelPath(nonExistentCacheUnderSymlink.path, inside: symlinkParent),
+            "isManagedModelPath must accept non-existent cache child under symlinked modelsRoot"
+        )
+        try expect(
+            KestrelReleaseDefaults.isEmbeddedOrSystemModelPath("/System/Volumes/Data/Library/Application Support/Kestrel/Models/v1"),
+            "isEmbeddedOrSystemModelPath must recognize APFS firmlinked system path"
+        )
+        try expect(
+            !KestrelReleaseDefaults.isManagedModelPath("/Volumes/Backup/Users/me/Library/Application Support/Kestrel/Models/v1", inside: managedModelsDir),
+            "isManagedModelPath must reject external backup path sharing substring"
+        )
+
+        // 5. Verify resume disk-space check subtracts existing resume cache instead of double-counting 3 GiB floor.
+        let tinyRemaining = [SpeciesModelPackArtifact(
+            filename: "last.json",
+            url: URL(string: "https://example.com/last.json")!,
+            sha256: String(repeating: "a", count: 64),
+            byteSize: 4 * 1_048_576
+        )]
+        let fullRequired = SpeciesModelPackManager.requiredFreeDiskBytes(for: tinyRemaining, existingCacheBytes: 0)
+        let resumedRequired = SpeciesModelPackManager.requiredFreeDiskBytes(for: tinyRemaining, existingCacheBytes: 1_300_000_000)
+        try expect(resumedRequired < fullRequired, "Resume disk requirement should be below full 3 GiB floor when cache exists")
+        try expect(resumedRequired <= 2_000_000_000, "Resume disk requirement should stay compact (got \(resumedRequired))")
+
+        // 6. Verify clearPendingDownloadCache() resets .failed status and reports hasPendingDownloadCache accurately.
+        try fm.createDirectory(at: downloadCacheDir, withIntermediateDirectories: true)
+        try expect(await manager.hasPendingDownloadCache() == true, "Expected hasPendingDownloadCache() == true")
+        _ = try? await manager.downloadModelPack(from: URL(string: "http://insecure.invalid/manifest.json")!) { _ in }
+        guard case .failed = await manager.status() else {
+            throw CheckFailure(description: "Expected .failed status after rejected HTTP download attempt")
+        }
+        await manager.clearPendingDownloadCache()
+        try expect(await manager.hasPendingDownloadCache() == false, "Expected hasPendingDownloadCache() == false after clear")
+        guard case .notInstalled = await manager.status() else {
+            throw CheckFailure(description: "Expected clearPendingDownloadCache() to reset .failed status to .notInstalled")
+        }
+
+        return "issues URL, symlink/firmlink path guards, resume disk math, clear resets .failed & unlink/managed cleanup OK"
     }
 
     /// Tests Focus Stack artifact persistence (`MergedMasterArtifactStore.persistFocusStackArtifacts`),

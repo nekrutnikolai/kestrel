@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-verify:
+    name: Build & Verify (macOS 15)
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Swift version
+        run: swift --version
+
+      - name: Check shell script syntax
+        run: bash -n scripts/*.sh
+
+      - name: Validate YAML files
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          paths = sorted(pathlib.Path('.github').rglob('*.yml')) + sorted(pathlib.Path('.github').rglob('*.yaml'))
+          try:
+              import yaml
+          except ImportError:
+              print("PyYAML not installed; running basic structural YAML check.")
+              for p in paths:
+                  text = p.read_text(encoding='utf-8')
+                  if not text.strip():
+                      sys.exit(f"Empty YAML file: {p}")
+                  if '\t' in text:
+                      sys.exit(f"Tab character found in YAML file: {p}")
+                  print(f"OK (basic): {p}")
+          else:
+              for p in paths:
+                  with p.open('r', encoding='utf-8') as f:
+                      data = yaml.safe_load(f)
+                  if not isinstance(data, dict):
+                      sys.exit(f"Expected top-level mapping in YAML file: {p}")
+                  print(f"OK (PyYAML): {p}")
+          PY
+
+      - name: Enforce architecture invariants
+        run: |
+          if grep -rn "@State " Sources/; then
+            echo "ERROR: Found disallowed @State macro in Sources/."
+            exit 1
+          fi
+          if grep -rnE "^import (KestrelML|KestrelCompute|KestrelPhotos|CoreML|Metal|MetalKit|SQLite3|Photos|Vision)\\b" Sources/KestrelUI/; then
+            echo "ERROR: Found forbidden backend import in Sources/KestrelUI/."
+            exit 1
+          fi
+          echo "Architecture invariants passed."
+
+      - name: Build release
+        run: swift build -c release -j 4
+
+      # Intentionally run without --require-gpu --require-ane because hosted
+      # macOS GitHub Actions runners may not expose Metal GPU or Apple Neural Engine.
+      - name: Run KestrelVerify
+        run: .build/release/KestrelVerify
+
+      - name: Smoke-test app bundle & Info.plist
+        run: |
+          KESTREL_MODEL_PACK_DIR="/nonexistent" ./scripts/bundle-app.sh release
+          plutil -lint dist/Kestrel.app/Contents/Info.plist

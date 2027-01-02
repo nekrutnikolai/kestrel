@@ -233,6 +233,31 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         return status
     }
 
+    /// Removes a user-managed downloaded BioCLIP 2.5 model pack (or unlinks an external local pack
+    /// without deleting user files), clears pending download caches and E5 caches, invalidates any
+    /// loaded Core ML runtime, and returns the refreshed `ModelPackStatus`.
+    ///
+    /// Returns:
+    ///   Refreshed `ModelPackStatus` (`.notInstalled`, or `.ready` if a read-only bundled/system pack remains).
+    ///
+    /// Throws:
+    ///   `SpeciesIDError` if a download or installation is in progress or deletion fails.
+    public func removeInstalledModelPack() async throws -> ModelPackStatus {
+        let status = try await packManager.removeInstalledModelPack()
+        await runtimeState.invalidate()
+        return status
+    }
+
+    /// Clears any interrupted `.download-cache-*` staging directories left by cancelled or failed downloads.
+    public func clearPendingDownloadCache() async {
+        await packManager.clearPendingDownloadCache()
+    }
+
+    /// Returns `true` when interrupted `.download-cache-*` staging files exist on disk.
+    public func hasPendingDownloadCache() async -> Bool {
+        await packManager.hasPendingDownloadCache()
+    }
+
     /// Identifies wildlife offline for `asset` using `preview` and optional temporal `neighborAssets`.
     ///
     /// When the 4-part BioCLIP 2.5 model pack and species bank are installed:

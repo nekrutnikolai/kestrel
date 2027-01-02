@@ -111,6 +111,23 @@ public final class KestrelAppState {
     public var isBootstrapped: Bool = false
     public var isRefreshingAlbums: Bool = false
     public var photosAccess: LibraryAccessState = .notDetermined
+    /// Current macOS Photos authorization state, synchronized with `photosAccess`.
+    public var photosAccessState: LibraryAccessState {
+        get { photosAccess }
+        set { photosAccess = newValue }
+    }
+    /// Whether the user has dismissed the subtle top-of-workspace Limited Photos access banner.
+    public var isLimitedAccessBannerDismissed: Bool = false
+    /// Whether the active source is an Apple Photos album (as opposed to a local folder or empty state).
+    public var isShowingPhotosSource: Bool {
+        if case .photosAlbum = activeSource { return true }
+        return false
+    }
+    /// Whether a local filesystem folder or SD card is currently open as the active source.
+    public var isShowingLocalFolder: Bool {
+        if case .localFolder = activeSource { return true }
+        return false
+    }
     public var photosAlbums: [LibraryAlbum] = []
     public var recentFolders: [URL] = []
     public var activeSource: SidebarSource?
@@ -2236,7 +2253,7 @@ public final class KestrelAppState {
                 _ = try? await speciesService.identifySpecies(for: warmAsset, preview: warmImg, neighborAssets: [])
             }
         }
-        self.photosAccess = services.photoSource.currentAccessState()
+        refreshPhotosAccessState()
         if photosAccess.canRead {
             await refreshPhotosAlbums()
             if activeSource == nil, let preferred = preferredWholeLibraryAlbum {
@@ -3203,22 +3220,64 @@ public final class KestrelAppState {
         errorMessage = nil
     }
 
-    public func openSystemPhotosPrivacySettings() {
+    /// Refreshes `photosAccessState` from the underlying photo source service.
+    public func refreshPhotosAccessState() {
+        let updated = services.photoSource.currentAccessState()
+        self.photosAccess = updated
+        if updated != .limited {
+            isLimitedAccessBannerDismissed = false
+        }
+    }
+
+    /// Re-checks Photos authorization and loads or reloads albums if access is now readable.
+    public func retryPhotosAccessCheck() {
+        refreshPhotosAccessState()
+        if photosAccessState.canRead {
+            if !isErrorMessagePersistent {
+                errorMessage = nil
+            }
+            Task {
+                await refreshPhotosAlbums()
+                if activeSource == nil, let preferred = preferredWholeLibraryAlbum {
+                    openPhotosAlbum(preferred)
+                } else if case let .photosAlbum(currentAlbum) = activeSource, assets.isEmpty {
+                    openPhotosAlbum(currentAlbum)
+                }
+            }
+        }
+    }
+
+    /// Opens macOS System Settings directly to Privacy & Security → Photos.
+    public func openPhotosPrivacySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Photos") {
             NSWorkspace.shared.open(url)
         }
     }
 
+    public func openSystemPhotosPrivacySettings() {
+        openPhotosPrivacySettings()
+    }
+
     // MARK: - Apple Photos & Local Folder Loading
 
     public func connectPhotosLibrary() async {
-        let state = await services.photoSource.requestAccess()
-        self.photosAccess = state
-        if state.canRead {
+        let newAccess = await services.photoSource.requestAccess()
+        self.photosAccess = newAccess
+        if newAccess != .limited {
+            isLimitedAccessBannerDismissed = false
+        }
+        if newAccess.canRead {
+            if !isErrorMessagePersistent {
+                errorMessage = nil
+            }
             await refreshPhotosAlbums()
             if activeSource == nil, let preferred = preferredWholeLibraryAlbum {
                 openPhotosAlbum(preferred)
+            } else if case let .photosAlbum(currentAlbum) = activeSource, assets.isEmpty {
+                openPhotosAlbum(currentAlbum)
             }
+        } else if newAccess == .restricted {
+            errorMessage = "Apple Photos access is restricted on this Mac by Screen Time or device management."
         } else {
             errorMessage = "Photos Library access denied. Enable Kestrel in System Settings → Privacy & Security → Photos."
         }
@@ -3263,6 +3322,10 @@ public final class KestrelAppState {
     /// Args:
     ///   album: Target `LibraryAlbum` selected in the sidebar or opened on launch.
     public func openPhotosAlbum(_ album: LibraryAlbum) {
+        let currentAccess = services.photoSource.currentAccessState()
+        if currentAccess != .notDetermined {
+            photosAccess = currentAccess
+        }
         let resumeManualWildlifeScan = isScanningWildlife && activeWildlifeScanIsManual
         sourceGeneration &+= 1
         let gen = sourceGeneration

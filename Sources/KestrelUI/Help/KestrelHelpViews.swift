@@ -1,7 +1,185 @@
 import AppKit
+import Darwin
 import Foundation
 import KestrelCore
 import SwiftUI
+
+// MARK: - Privacy-Safe Diagnostics Report Builder
+
+/// Builds concise, privacy-redacted Markdown diagnostics reports suitable for clipboard copy
+/// or attaching to a GitHub bug report.
+///
+/// Automatically redacts the user's home directory (`~`) and omits all photo filenames,
+/// album/folder names, GPS coordinates, and API keys.
+public enum KestrelDiagnosticsReportBuilder {
+    private static let softMemoryThresholdMiB: Double = 1_638.0
+    private static let criticalMemoryThresholdMiB: Double = 2_252.0
+
+    /// Generates a concise, privacy-safe Markdown diagnostics summary for the current session.
+    ///
+    /// Args:
+    ///   state: Shared `@MainActor` `KestrelAppState` coordinator.
+    ///
+    /// Returns:
+    ///   Redacted Markdown text covering app version, OS/hardware, GPU & memory telemetry,
+    ///   model pack status, and anonymized workspace counts.
+    @MainActor
+    public static func buildMarkdown(state: KestrelAppState) -> String {
+        let info = Bundle.main.infoDictionary
+        let rawVersion = (info?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let appVersion = (rawVersion?.isEmpty == false) ? rawVersion! : "0.2.0"
+
+        let rawBuild = (info?["CFBundleVersion"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let appBuild = (rawBuild?.isEmpty == false) ? rawBuild! : "dev"
+
+        let macOSVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        let cpuArch = currentArchitecture()
+        let ramGB = formattedRAM(bytes: ProcessInfo.processInfo.physicalMemory)
+        let hwModel = hardwareModelIdentifier()
+
+        let diag = state.services.imageRenderer.renderDiagnostics()
+        let usedTextureMiB = Double(diag.textureCacheBytes) / 1_048_576.0
+        let maxTextureMiB = max(1.0, Double(diag.textureCacheMaxBytes) / 1_048_576.0)
+        let footprintMiB = Double(UnifiedMemoryWatchdog.currentPhysicalFootprintBytes()) / 1_048_576.0
+        let pressureLabel: String = {
+            if footprintMiB >= criticalMemoryThresholdMiB {
+                return "Critical"
+            } else if footprintMiB >= softMemoryThresholdMiB {
+                return "Elevated"
+            } else {
+                return "Healthy"
+            }
+        }()
+
+        let modelLine: String = {
+            switch state.modelPackStatus {
+            case .notInstalled:
+                return "Not Installed"
+            case let .installing(stage, progress):
+                let pct = Int((min(1.0, max(0.0, progress)) * 100.0).rounded())
+                return "Installing — \(redactSensitiveDiagnosticsText(stage)) (\(pct)%)"
+            case let .ready(version, aneOpFraction, storagePath):
+                let anePct = Int((min(1.0, max(0.0, aneOpFraction)) * 100.0).rounded())
+                let safeLocation: String
+                if KestrelReleaseDefaults.isManagedModelPath(storagePath) {
+                    safeLocation = "~/Library/Application Support/Kestrel/Models/\(URL(fileURLWithPath: storagePath).lastPathComponent)"
+                } else if KestrelReleaseDefaults.isEmbeddedOrSystemModelPath(storagePath) {
+                    safeLocation = storagePath.contains(".app/Contents/Resources/ModelPack")
+                        ? "<Bundled in Kestrel.app>"
+                        : "/Library/Application Support/Kestrel/Models"
+                } else {
+                    safeLocation = "<External Linked Folder>"
+                }
+                return "Ready — \(version) (\(anePct)% ANE, `\(safeLocation)`)"
+            case let .failed(reason):
+                return "Failed — \(redactSensitiveDiagnosticsText(reason))"
+            }
+        }()
+
+        let sourceKind: String = {
+            switch state.activeSource {
+            case .photosAlbum:
+                return "Apple Photos"
+            case .localFolder:
+                return "Folder"
+            case nil:
+                return "None"
+            }
+        }()
+
+        return """
+        ### Kestrel Diagnostics
+        - **App:** Kestrel \(appVersion) (\(appBuild))
+        - **System:** macOS \(macOSVersion) · \(cpuArch) · \(hwModel) · \(ramGB) RAM
+        - **GPU:** \(diag.gpuDeviceName) (\(diag.isHardwareAccelerated ? "Hardware Accelerated" : "CPU Fallback"))
+        - **Texture Cache:** \(String(format: "%.1f", usedTextureMiB)) / \(String(format: "%.0f", maxTextureMiB)) MiB (\(diag.textureCacheEntryCount) textures)
+        - **Memory Footprint:** \(String(format: "%.0f", footprintMiB)) MiB (`\(pressureLabel)`)
+        - **Model Pack:** \(modelLine)
+        - **Workspace:** Source `\(sourceKind)` · \(state.assets.count) photos · \(state.groups.count) groups · \(state.stagedPhotoDeletionCount) staged trash · \(state.savedFeedbackCount) saved feedback
+
+        *(Redacted automatically: no photo filenames, album names, GPS coordinates, or API keys are included.)*
+        """
+    }
+
+    /// Copies the privacy-redacted Markdown diagnostics report to the general macOS pasteboard.
+    ///
+    /// Args:
+    ///   state: Shared `@MainActor` `KestrelAppState` coordinator.
+    @MainActor
+    public static func copyToPasteboard(state: KestrelAppState) {
+        let markdown = buildMarkdown(state: state)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(markdown, forType: .string)
+    }
+
+    /// Copies redacted diagnostics to the clipboard, opens the GitHub issue chooser, and shows a transient HUD note.
+    ///
+    /// Args:
+    ///   state: Shared `@MainActor` `KestrelAppState` coordinator.
+    @MainActor
+    public static func openGitHubIssue(state: KestrelAppState) {
+        copyToPasteboard(state: state)
+        NSWorkspace.shared.open(KestrelReleaseDefaults.githubIssuesNewURL)
+        state.showTransientHUD("Diagnostics copied — paste into your GitHub report")
+    }
+
+    private static func currentArchitecture() -> String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "unknown"
+        #endif
+    }
+
+    private static func formattedRAM(bytes: UInt64) -> String {
+        let gb = Double(bytes) / 1_073_741_824.0
+        if abs(gb.rounded() - gb) < 0.05 {
+            return String(format: "%.0f GB", gb.rounded())
+        }
+        return String(format: "%.1f GB", gb)
+    }
+
+    private static func hardwareModelIdentifier() -> String {
+        var size: Int = 0
+        guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 0 else {
+            return "Unknown"
+        }
+        var buffer = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("hw.model", &buffer, &size, nil, 0) == 0 else {
+            return "Unknown"
+        }
+        let value = buffer.withUnsafeBufferPointer { ptr -> String in
+            guard let base = ptr.baseAddress else { return "" }
+            return String(cString: base)
+        }.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? "Unknown" : value
+    }
+
+    private static func redactSensitiveDiagnosticsText(_ text: String) -> String {
+        var result = text
+        let home = NSHomeDirectory()
+        let trimmedHome = home.hasSuffix("/") ? String(home.dropLast()) : home
+        let resolvedHome = URL(fileURLWithPath: home).resolvingSymlinksInPath().standardizedFileURL.path
+        for candidate in [trimmedHome, resolvedHome, "/System/Volumes/Data\(trimmedHome)"] where !candidate.isEmpty && candidate != "/" {
+            result = result.replacingOccurrences(of: candidate, with: "~")
+        }
+        let userName = NSUserName()
+        if !userName.isEmpty {
+            result = result.replacingOccurrences(of: "/Users/\(userName)", with: "~")
+        }
+        // Strip any URL query string parameters (`?token=...`) that might appear in custom manifest errors.
+        if let regex = try? NSRegularExpression(pattern: #"(https?://[^\s)?]+)\?[^\s)]+"#, options: [.caseInsensitive]) {
+            let range = NSRange(result.startIndex..., in: result)
+            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "$1?<redacted>")
+        }
+        return result
+    }
+}
 
 // MARK: - Live Diagnostics Refresh Controller
 
@@ -14,11 +192,23 @@ private final class KestrelHelpDiagnosticsController {
     static let shared = KestrelHelpDiagnosticsController()
 
     var refreshRevision: UInt64 = 0
+    var copiedDiagnostics: Bool = false
+    private var copiedResetTask: Task<Void, Never>?
 
     private init() {}
 
     func requestImmediateRefresh() {
         refreshRevision &+= 1
+    }
+
+    func markCopiedDiagnostics() {
+        copiedDiagnostics = true
+        copiedResetTask?.cancel()
+        copiedResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            self?.copiedDiagnostics = false
+        }
     }
 }
 
@@ -739,6 +929,9 @@ private enum KestrelHelpCatalog {
         "Apple Neural Engine Pack",
         "Active Library Session",
         "Reset Preview & GPU Caches",
+        "Copy Diagnostics",
+        "Report a Bug",
+        "GitHub",
         "Keyboard Shortcuts Cheat Sheet"
     ].joined(separator: " ")
 
@@ -1333,34 +1526,61 @@ private struct KestrelSystemDiagnosticsPane: View {
     }
 
     private var diagnosticsActionBar: some View {
-        HelpSurfaceCard {
-            HStack(spacing: 12) {
+        let controller = KestrelHelpDiagnosticsController.shared
+        return HelpSurfaceCard {
+            VStack(alignment: .leading, spacing: 11) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Cache & Troubleshooting Controls")
                         .font(.subheadline.weight(.semibold))
-                    Text("Releases GPU textures, temporary RAW proxies, and cached thumbnails without touching your originals or catalog.")
+                    Text("Releases GPU textures, temporary RAW proxies, and cached thumbnails without touching your originals or catalog. Diagnostics exclude filenames, album names, GPS coordinates, and API keys.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
-                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    Button {
+                        KestrelDiagnosticsReportBuilder.copyToPasteboard(state: state)
+                        controller.markCopiedDiagnostics()
+                        state.showTransientHUD("Copied redacted diagnostics to clipboard")
+                    } label: {
+                        Label(
+                            controller.copiedDiagnostics ? "Copied Diagnostics" : "Copy Diagnostics",
+                            systemImage: controller.copiedDiagnostics ? "checkmark" : "doc.on.doc"
+                        )
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
 
-                Button {
-                    state.resetPreviewAndGPUCaches()
-                    KestrelHelpDiagnosticsController.shared.requestImmediateRefresh()
-                } label: {
-                    Label("Reset Preview & GPU Caches", systemImage: "arrow.counterclockwise")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
+                    Button {
+                        KestrelDiagnosticsReportBuilder.openGitHubIssue(state: state)
+                    } label: {
+                        Label("Report a Bug…", systemImage: "ladybug")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
 
-                Button {
-                    state.showKeyboardShortcutsSheet = true
-                } label: {
-                    Label("Keyboard Shortcuts Cheat Sheet", systemImage: "keyboard")
+                    Spacer(minLength: 4)
+
+                    Button {
+                        state.resetPreviewAndGPUCaches()
+                        controller.requestImmediateRefresh()
+                    } label: {
+                        Label("Reset Caches", systemImage: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .help("Reset Preview & GPU Caches")
+
+                    Button {
+                        state.showKeyboardShortcutsSheet = true
+                    } label: {
+                        Label("Shortcuts", systemImage: "keyboard")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                    .help("Keyboard Shortcuts Cheat Sheet")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
             }
         }
     }

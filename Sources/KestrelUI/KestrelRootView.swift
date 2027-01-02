@@ -25,15 +25,24 @@ public struct KestrelRootView: View {
             KestrelSidebarView(state: state)
                 .navigationSplitViewColumnWidth(min: 225, ideal: 255, max: 320)
         } detail: {
-            ZStack(alignment: .bottom) {
-                detailWorkspace
+            VStack(spacing: 0) {
+                if state.photosAccessState == .limited
+                    && state.isShowingPhotosSource
+                    && !state.isLimitedAccessBannerDismissed {
+                    limitedPhotosAccessBanner
+                    Divider()
+                }
 
-                if let banner = state.completedMergeBanner {
-                    let bottomPadding: CGFloat = state.workspaceMode == .loupe
-                        ? (state.displayedFilmstripAssets.count > 1 ? 168 : 74)
-                        : 18
-                    completedMergeBannerCapsule(banner)
-                        .padding(.bottom, bottomPadding)
+                ZStack(alignment: .bottom) {
+                    detailWorkspace
+
+                    if let banner = state.completedMergeBanner {
+                        let bottomPadding: CGFloat = state.workspaceMode == .loupe
+                            ? (state.displayedFilmstripAssets.count > 1 ? 168 : 74)
+                            : 18
+                        completedMergeBannerCapsule(banner)
+                            .padding(.bottom, bottomPadding)
+                    }
                 }
             }
             .transaction { tx in
@@ -159,6 +168,14 @@ public struct KestrelRootView: View {
         .task {
             await state.bootstrap()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard state.isBootstrapped else { return }
+            if !state.photosAccessState.canRead && state.photosAccessState != .notDetermined {
+                state.retryPhotosAccessCheck()
+            } else if state.photosAccessState == .limited {
+                state.refreshPhotosAccessState()
+            }
+        }
         .navigationTitle(state.windowTitle)
         .navigationSubtitle(state.windowSubtitle)
     }
@@ -179,6 +196,45 @@ public struct KestrelRootView: View {
                 ShootInsightsView(state: state)
             }
         }
+    }
+
+    /// Subtle, dismissible banner strip surfaced at the top of the workspace when browsing Apple
+    /// Photos with Limited Photos access.
+    private var limitedPhotosAccessBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            Text("Limited Photos access — Kestrel only sees photos you selected.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            Button("Manage Access…") {
+                state.openPhotosPrivacySettings()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+            Button {
+                state.isLimitedAccessBannerDismissed = true
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss limited access banner")
+            .accessibilityLabel("Dismiss limited access banner")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(.bar)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Limited Photos access banner")
     }
 
     /// Floating completion jump capsule surfaced over `Gallery`, `Loupe`, and `Insights` when a
@@ -1207,19 +1263,22 @@ private struct KestrelSidebarView: View {
                     }
                 } else {
                     HStack(spacing: 8) {
-                        Button("Connect Photos…") {
-                            Task { await state.connectPhotosLibrary() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
                         if state.photosAccess == .denied {
-                            Button("Privacy…") {
-                                state.openSystemPhotosPrivacySettings()
+                            Button("Open Privacy Settings…") {
+                                state.openPhotosPrivacySettings()
                             }
-                            .buttonStyle(.plain)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        } else if state.photosAccess == .restricted {
+                            Text("Photos Access Restricted")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Connect Photos…") {
+                                Task { await state.connectPhotosLibrary() }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
                         }
                     }
                     .padding(.vertical, 2)
@@ -1338,7 +1397,7 @@ private struct KestrelLoupeColumnView: View {
 
                 if state.isCompareModeActive && (state.selectedGroup?.count ?? 0) > 1 {
                     LoupeCompareView(state: state)
-                } else if !state.assets.isEmpty {
+                } else if !state.assets.isEmpty || state.activeFrame != nil {
                     ZStack {
                         state.viewportProvider.makeViewport(
                             frame: state.activeFrame,
@@ -1372,6 +1431,11 @@ private struct KestrelLoupeColumnView: View {
                 } else if state.isLoadingSource {
                     ProgressView()
                         .controlSize(.regular)
+                } else if !state.isShowingLocalFolder
+                            && (state.photosAccessState == .denied || state.photosAccessState == .restricted) {
+                    photosAccessUnavailableCanvas(isRestricted: state.photosAccessState == .restricted)
+                } else if state.photosAccessState == .notDetermined && !state.isShowingLocalFolder {
+                    welcomeOnboardingCanvas
                 } else {
                     emptyOnboardingCanvas
                 }
@@ -1448,6 +1512,69 @@ private struct KestrelLoupeColumnView: View {
         .frame(minWidth: 540, minHeight: 420)
     }
 
+    private func photosAccessUnavailableCanvas(isRestricted: Bool) -> some View {
+        ContentUnavailableView {
+            Label(
+                isRestricted ? "Apple Photos Access Restricted" : "Apple Photos Access Is Off",
+                systemImage: "lock.shield"
+            )
+        } description: {
+            Text(
+                isRestricted
+                    ? "Kestrel needs Photos access to browse your library, group bursts, and save merged masters. Your original RAW files are never modified. Photos access on this Mac is restricted by Screen Time or device management (MDM). You can also open a local folder or SD card instead."
+                    : "Kestrel needs Photos access to browse your library, group bursts, and save merged masters. Your original RAW files are never modified. You can also open a local folder or SD card instead."
+            )
+        } actions: {
+            VStack(spacing: 10) {
+                HStack(spacing: 12) {
+                    if !isRestricted {
+                        Button("Open Privacy & Security Settings") {
+                            state.openPhotosPrivacySettings()
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button("Open Folder or SD Card…") {
+                            state.promptOpenFolder()
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("Open Folder or SD Card…") {
+                            state.promptOpenFolder()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+
+                Button("Retry Access Check") {
+                    state.retryPhotosAccessCheck()
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var welcomeOnboardingCanvas: some View {
+        ContentUnavailableView {
+            Label("Open a Shoot to Begin", systemImage: "camera.aperture")
+        } description: {
+            Text("Original RAW files are never modified. You can download the offline wildlife model anytime in Settings (⌘,).")
+        } actions: {
+            HStack(spacing: 12) {
+                Button("Open Apple Photos") {
+                    Task { await state.connectPhotosLibrary() }
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("Open Folder or SD Card…") {
+                    state.promptOpenFolder()
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
     private var emptyOnboardingCanvas: some View {
         ContentUnavailableView {
             Label("Open a Shoot to Begin", systemImage: "camera.aperture")
@@ -1460,11 +1587,18 @@ private struct KestrelLoupeColumnView: View {
                 }
                 .buttonStyle(.borderedProminent)
 
-                if !state.photosAccess.canRead {
-                    Button("Connect Apple Photos") {
-                        Task { await state.connectPhotosLibrary() }
+                if !state.photosAccess.canRead && state.photosAccess != .restricted {
+                    if state.photosAccess == .denied {
+                        Button("Open Privacy Settings…") {
+                            state.openPhotosPrivacySettings()
+                        }
+                        .buttonStyle(.bordered)
+                    } else {
+                        Button("Connect Apple Photos") {
+                            Task { await state.connectPhotosLibrary() }
+                        }
+                        .buttonStyle(.bordered)
                     }
-                    .buttonStyle(.bordered)
                 }
             }
         }

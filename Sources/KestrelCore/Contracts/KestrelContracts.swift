@@ -825,6 +825,74 @@ public enum KestrelReleaseDefaults {
     )!
     /// User-facing approximate download size shown in Settings and first-run prompts.
     public static let defaultModelPackSizeLabel = "1.3 GB"
+    /// Recommended minimum free disk space before downloading & unpacking the model pack (`3 GiB`).
+    public static let minimumRecommendedFreeDiskBytesForModelPack: Int64 = 3 * 1_073_741_824
+    /// GitHub Issue chooser URL opened by Help → Report a Bug….
+    public static let githubIssuesNewURL = URL(
+        string: "https://github.com/nekrutnikolai/kestrel/issues/new?template=bug_report.yml"
+    )!
+
+    /// Returns the canonical per-user directory for downloaded BioCLIP 2.5 model packs
+    /// (`~/Library/Application Support/Kestrel/Models`).
+    public static func defaultModelsRootURL() -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Library", isDirectory: true)
+                .appendingPathComponent("Application Support", isDirectory: true)
+        return base
+            .appendingPathComponent("Kestrel", isDirectory: true)
+            .appendingPathComponent("Models", isDirectory: true)
+    }
+
+    /// Resolves symlinks on the deepest existing ancestor of `url` and re-appends any
+    /// non-existent trailing path components (avoiding macOS `resolvingSymlinksInPath()`
+    /// leaving non-existent children unresolved under symlinked parent directories).
+    public static func resolvingDeepestExistingAncestor(for url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        let fm = FileManager.default
+        var current = standardized
+        var missingTail: [String] = []
+        while !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { break }
+            missingTail.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in missingTail.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
+    }
+
+    /// Returns `true` when `path` is absolute, not itself a symbolic link, and resolves strictly
+    /// inside `modelsRoot` (defaulting to `defaultModelsRootURL()`).
+    public static func isManagedModelPath(_ path: String, inside modelsRoot: URL = defaultModelsRootURL()) -> Bool {
+        guard !path.isEmpty, path.hasPrefix("/") else { return false }
+        let candidate = URL(fileURLWithPath: path).standardizedFileURL
+        if let vals = try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]),
+           vals.isSymbolicLink == true {
+            return false
+        }
+        let canonicalRoot = resolvingDeepestExistingAncestor(for: modelsRoot).path
+        let requiredPrefix = canonicalRoot.hasSuffix("/") ? canonicalRoot : canonicalRoot + "/"
+        let canonicalCandidate = resolvingDeepestExistingAncestor(for: candidate).path
+        guard canonicalCandidate.hasPrefix(requiredPrefix) else { return false }
+        return canonicalCandidate.count > requiredPrefix.count
+    }
+
+    /// Returns `true` when `path` points inside a read-only bundled `.app/Contents/Resources/ModelPack`
+    /// directory or the system-wide `/Library/Application Support/Kestrel/Models` location
+    /// (including APFS firmlinked `/System/Volumes/Data/Library/...` paths).
+    public static func isEmbeddedOrSystemModelPath(_ path: String) -> Bool {
+        guard !path.isEmpty else { return false }
+        let normalized = path.hasPrefix("/")
+            ? resolvingDeepestExistingAncestor(for: URL(fileURLWithPath: path)).path
+            : path
+        return normalized.contains(".app/Contents/Resources/ModelPack")
+            || normalized.hasPrefix("/Library/Application Support/Kestrel/Models")
+            || normalized.hasPrefix("/System/Volumes/Data/Library/Application Support/Kestrel/Models")
+    }
 }
 
 /// Supported strict opt-in online species verification providers (ADR-005).
@@ -1132,10 +1200,22 @@ public protocol SpeciesIDService: Sendable {
     func detectPrimarySubjectBox(in preview: CGImage) async -> NormalizedBoundingBox?
     /// Unloads idle heavy ML weights (e.g., 36k-taxon embedding matrix and 4-part CoreML models) under memory pressure.
     func purgeIdleRuntime() async
+    /// Removes a user-managed downloaded model pack (or unlinks an external local pack without deleting user files)
+    /// and returns the refreshed `ModelPackStatus`.
+    func removeInstalledModelPack() async throws -> ModelPackStatus
+    /// Clears any interrupted `.download-cache-*` staging files left by a cancelled or failed model download.
+    func clearPendingDownloadCache() async
+    /// Returns `true` when interrupted `.download-cache-*` staging data exists on disk.
+    func hasPendingDownloadCache() async -> Bool
 }
 
 public extension SpeciesIDService {
     func purgeIdleRuntime() async {}
+    func removeInstalledModelPack() async throws -> ModelPackStatus {
+        await modelPackStatus()
+    }
+    func clearPendingDownloadCache() async {}
+    func hasPendingDownloadCache() async -> Bool { false }
     func extractCoarseSceneTags(from preview: CGImage) async -> [String] {
         _ = preview
         return []

@@ -253,6 +253,19 @@
 - **Verification (Apple M2, Release `-O`, `--require-gpu --require-ane`):**
   - `KestrelVerify`: **`29 passed, 0 skipped, 0 failed`** (including new `testModelPackReleaseManifestAndNoticesCopy` check); 100k `Δmem = +91.4 MB`, scrub `p50 = 0.07 ms` / `p99 = 1.36 ms`, search max `10.68 ms`, GPU `11.69 ms` upload / `2.958 ms` shader, ANE **`100.0%`** / `161.4 ms/photo`.
 
+### 12.25 — Public-Release Readiness Must-Haves & `Gemini Carbon` Audit Remediation
+- **Resumable Model Downloads, Disk Check & Safe Removal (`KestrelCore`, `KestrelML`, `ExportAndModelSettingsViews`):**
+  - Moved `defaultModelsRootURL()`, `resolvingDeepestExistingAncestor(for:)`, `isManagedModelPath(_:inside:)`, and `isEmbeddedOrSystemModelPath(_:)` (incl. APFS firmlinked `/System/Volumes/Data/Library/...`) into `KestrelReleaseDefaults` so UI and backend share one exact boundary check.
+  - Switched `downloadModelPack` to deterministic `.download-cache-<version>/` with per-part `.sha256` marker skipping, resume-aware `requiredFreeDiskBytes(for:existingCacheBytes:)`, clearer HTTP `404`/`403`/`429`/offline messages, `hasPendingDownloadCache()`, safe `removeInstalledModelPack()` (unlinks external folders without deleting user files), and `clearPendingDownloadCacheUnlocked()`.
+- **Redacted Diagnostics, Report a Bug & Photos Permission UX (`KestrelHelpViews`, `KestrelApp`, `AppState`, `KestrelRootView`):**
+  - Added `KestrelDiagnosticsReportBuilder` (**Copy Diagnostics** & **Report a Bug…** in Help menu and Diagnostics pane) with home/symlink/external-path/query-token redaction, zero filenames/GPS/API keys, pointing directly to `?template=bug_report.yml`.
+  - Added Apple Photos **Denied / Restricted / Limited Access** states, **Open Privacy & Security Settings**, **Retry Access Check** (reloading empty `.photosAlbum`), `NSApplication.didBecomeActiveNotification` re-check, and first-run Welcome canvas preserving Check #1 and zero-flash invariants.
+- **Repo Hygiene & CI:** Added `PRIVACY.md`, `.github/SECURITY.md`, `.github/ISSUE_TEMPLATE/{bug_report,feature_request,config}.yml`, `.github/workflows/ci.yml` (`macos-15`, `permissions: contents: read`, invariant greps, `bundle-app.sh` + `plutil -lint`), and fixed `README.md` (`"optional on-device"`).
+- **Bugs Caught & Fixed by `Gemini Carbon` Audit & Wave 3 Test:**
+  - Fixed `clearPendingDownloadCache()` leaving UI stuck in `.failed` and racing `isInstalling` (and `removeInstalledModelPack()` skipping cache cleanup because it held `isInstalling = true`), symlinked-ancestor non-existent `.download-cache-*` rejection, double-counted `3 GiB` resume disk floor, `KestrelUI`/`KestrelML` path check divergence, external folder name / URL token redaction gaps, `isValidCachedZipArtifact` existence check, `isDefaultRoot` bundling guard, and C++ `MLComputePlan` abort on stub `coremldata.bin` in `testModelPackRemoveAndDiskCacheResume()`.
+- **Verification (Apple M2, Release `-O`, `--require-gpu --require-ane`):**
+  - `KestrelVerify`: **`30 passed, 0 skipped, 0 failed`**; 100k `Δmem = +90.9 MB`, scrub `p50 = 0.07 ms` / `p99 = 1.18 ms`, search max `10.66 ms`, GPU `11.60 ms` upload / `3.000 ms` shader, ANE **`100.0%`** / `160.9 ms/photo` (`6.21 photos/sec`).
+
 ---
 
 ## Sprint 11 (`ee5077d`, 2026-12-31) — Zero-Popup Staged Apple Photos Trash, Cursor-Anchored Zoom & Zero-Copy APFS RAW Staging
