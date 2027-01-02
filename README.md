@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  macOS 15+ · Apple Silicon · <a href="https://developer.apple.com/design/human-interface-guidelines">Native SwiftUI &amp; Metal</a> · Local-first &amp; Non-destructive
+  macOS 15+ · Apple Silicon · <a href="https://developer.apple.com/design/human-interface-guidelines">Native SwiftUI &amp; Metal</a> · <a href="https://github.com/nekrutnikolai/kestrel/releases/latest">Download latest release</a>
 </p>
 
 ---
@@ -28,6 +28,25 @@ Come home from a morning outside with 3,000 RAW files and most photo apps hand y
 - **Focus stacks and panoramas on the GPU.** Merge macro focus brackets (either creamy **Natural** depth-map fusion or crisp **Detailed** pyramid fusion) or stitch full-resolution panoramas in the background while you keep culling. Inspect the result side by side or pull up the coverage map / alignment seams overlay—and every finished merge saves straight to your **Kestrel Masters** album in Apple Photos.
 - **Finds what you shot—offline.** Hit `⌘F` and search naturally for `"bird"`, `"owl"`, `"plant"`, `"mountain"`, `"favorite"`, or `"600mm"`. Run wildlife identification anytime to label species and families across 36,059 taxa completely offline on the Apple Neural Engine using a bundled BioCLIP 2.5 pack (optional online verification is strictly opt-in).
 - **Culling without constant permission popups.** Deleting from Apple Photos hides shots immediately with zero interruptions, supports full Undo/Redo (`⌘Z` / `⌃Z`), and waits until you empty **Staged Trash** (`⇧⌘⌫`) or quit (`⌘Q`) to ask macOS for confirmation once. Original RAW files on disk are never modified.
+
+---
+
+## Install
+
+Requires an Apple Silicon Mac (`arm64`) running **macOS 15+**.
+
+1. **Download** `Kestrel-0.2.0-arm64.dmg` (~7 MB) from the [latest GitHub Release](https://github.com/nekrutnikolai/kestrel/releases/latest).
+2. **Drag `Kestrel.app` into `Applications`**, then open it.
+3. **Approve once on first launch** *(Kestrel is currently ad-hoc signed rather than notarized with a paid Apple Developer ID)*:
+   - If macOS shows *"Apple could not verify 'Kestrel'"*, click **Done** *(not Move to Trash)*.
+   - Open **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway**, authenticate, and click **Open**.
+   - Or run this once in Terminal:
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/Kestrel.app
+     ```
+4. **Optional offline wildlife model (~1.0 GB download / 1.3 GB installed):** Culling, focus stacking, and panoramas work immediately. To enable offline species ID, click the **sparkles** icon in the top-right toolbar (or open **`⌘,` → Wildlife ID**) and choose **Download Wildlife Model (1.3 GB)**. The model downloads from GitHub Releases, verifies SHA-256 checksums, and stays installed across app updates.
+
+To update later, drag the new `Kestrel.app` into `Applications` and click **Replace**—your sidecar catalog, favorites, overrides, and downloaded model pack stay intact.
 
 ---
 
