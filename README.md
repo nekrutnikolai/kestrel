@@ -35,7 +35,7 @@ Come home from a morning outside with 3,000 RAW files and most photo apps hand y
 
 Requires an Apple Silicon Mac (`arm64`) running **macOS 15+**.
 
-1. **Download** `Kestrel-0.2.0-arm64.dmg` (~7 MB) from the [latest GitHub Release](https://github.com/nekrutnikolai/kestrel/releases/latest).
+1. **Download** `Kestrel-0.2.1-arm64.dmg` (~7 MB) from the [latest GitHub Release](https://github.com/nekrutnikolai/kestrel/releases/latest).
 2. **Drag `Kestrel.app` into `Applications`**, then open it.
 3. **Approve once on first launch** *(Kestrel is currently ad-hoc signed rather than notarized with a paid Apple Developer ID)*:
    - If macOS shows *"Apple could not verify 'Kestrel'"*, click **Done** *(not Move to Trash)*.

@@ -28,7 +28,7 @@ public enum KestrelDiagnosticsReportBuilder {
         let info = Bundle.main.infoDictionary
         let rawVersion = (info?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let appVersion = (rawVersion?.isEmpty == false) ? rawVersion! : "0.2.0"
+        let appVersion = (rawVersion?.isEmpty == false) ? rawVersion! : "0.2.1"
 
         let rawBuild = (info?["CFBundleVersion"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)

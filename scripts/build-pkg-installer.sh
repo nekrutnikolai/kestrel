@@ -10,7 +10,7 @@ set -euo pipefail
 #   ./scripts/build-pkg-installer.sh [--generate-model-pack] [--model-pack-dir /path/to/pack]
 #
 # Optional release environment variables (not required for local ad-hoc builds):
-#   KESTREL_APP_VERSION          App version string (default: 0.2.0)
+#   KESTREL_APP_VERSION          App version string (default: 0.2.1)
 #   KESTREL_CODESIGN_IDENTITY    Developer ID Application identity for Kestrel.app (default: ad-hoc '-')
 #   KESTREL_ENTITLEMENTS         Optional entitlements plist path for hardened-runtime signing
 #   KESTREL_INSTALLER_IDENTITY   Developer ID Installer identity for productbuild --sign
@@ -18,7 +18,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
-APP_VERSION="${KESTREL_APP_VERSION:-0.2.0}"
+APP_VERSION="${KESTREL_APP_VERSION:-0.2.1}"
 MODEL_PACK_DIR="${KESTREL_MODEL_PACK_DIR:-${DIST_DIR}/model-pack}"
 GENERATE_PACK=0
 

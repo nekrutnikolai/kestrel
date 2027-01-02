@@ -10,7 +10,7 @@ set -euo pipefail
 #   ./scripts/build-dmg.sh [release|debug]
 #
 # Optional release environment variables (not required for local ad-hoc builds):
-#   KESTREL_APP_VERSION          App version string (default: 0.2.0)
+#   KESTREL_APP_VERSION          App version string (default: 0.2.1)
 #   KESTREL_CODESIGN_IDENTITY    Developer ID Application identity for Kestrel.app & .dmg (default: ad-hoc '-')
 #   KESTREL_ENTITLEMENTS         Optional entitlements plist path for hardened-runtime app signing
 #   KESTREL_NOTARY_PROFILE       notarytool keychain profile for notarization & stapling
@@ -18,7 +18,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
 CONFIG="${1:-release}"
-APP_VERSION="${KESTREL_APP_VERSION:-0.2.0}"
+APP_VERSION="${KESTREL_APP_VERSION:-0.2.1}"
 OUTPUT_DMG="${DIST_DIR}/Kestrel-${APP_VERSION}-arm64.dmg"
 OUTPUT_SHA256="${OUTPUT_DMG}.sha256"
 
