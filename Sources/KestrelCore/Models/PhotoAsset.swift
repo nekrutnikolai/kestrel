@@ -367,6 +367,12 @@ public struct EXIFMetadata: Hashable, Codable, Sendable {
 
 /// A single photographic asset tracked non-destructively by Kestrel.
 public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
+    /// Current schema version for coarse Apple Vision scene tagging.
+    ///
+    /// Increment when tag vocabulary, confidence thresholds, or taxonomy rules change so older
+    /// persisted rows are treated as stale and refreshed in the background while remaining searchable.
+    public static let currentSceneTagsSchemaVersion: Int = 2
+
     public let id: String
     public var filename: String
     public let origin: AssetOrigin
@@ -382,6 +388,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     public var subjectBoundingBox: NormalizedBoundingBox?
     public var opticalMetadataIndexed: Bool
     public var groupKindOverride: GroupKind?
+    public var manualGroupID: String?
 
     /// Creates a tracked photographic asset.
     ///
@@ -401,6 +408,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
     ///   subjectBoundingBox: Optional top-left normalized `[0, 1]` bounding box of the primary identified wildlife subject.
     ///   opticalMetadataIndexed: Optional flag indicating optical EXIF headers (`cameraModel`, `lensModel`, `focalLengthMM`) have been read.
     ///   groupKindOverride: Optional user-locked `GroupKind` override (e.g., `.burst` after flagging a false `.panorama`).
+    ///   manualGroupID: Optional user-assigned group ID locking combined groups across refinement and restarts.
     public init(
         id: String,
         filename: String,
@@ -416,7 +424,8 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         sceneTagsIndexed: Bool? = nil,
         subjectBoundingBox: NormalizedBoundingBox? = nil,
         opticalMetadataIndexed: Bool? = nil,
-        groupKindOverride: GroupKind? = nil
+        groupKindOverride: GroupKind? = nil,
+        manualGroupID: String? = nil
     ) {
         self.id = id
         self.filename = filename
@@ -432,6 +441,7 @@ public struct PhotoAsset: Identifiable, Hashable, Codable, Sendable {
         self.sceneTagsIndexed = sceneTagsIndexed ?? !sceneTags.isEmpty
         self.subjectBoundingBox = subjectBoundingBox
         self.groupKindOverride = groupKindOverride
+        self.manualGroupID = manualGroupID
         if let opticalMetadataIndexed {
             self.opticalMetadataIndexed = opticalMetadataIndexed
         } else {

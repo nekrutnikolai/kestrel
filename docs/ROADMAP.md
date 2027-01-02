@@ -126,11 +126,43 @@ flowchart LR
 - [x] **Favorites + Staged Trash UX:** Retired legacy Pick/Reject UI in favor of Apple Photos Favorites (`F` / `.`), reversible Staged Trash (`⌫` → single `⇧⌘⌫` batch commit), and `Keep Only This` (`⌥⌫`).
 - [x] **Deep-Zoom & Persistent Artifacts:** `1,024 px` Display P3 `PanoramaTilePyramid` + 120 Hz `MetalTiledImageViewport`, persistent Focus Stack & Panorama artifacts (`MergedArtifacts/`, `1 GiB` LRU quota, `merged_masters` SQLite table), and `"Jump to Source Frames"` navigation.
 - [x] **v0.2.0 Audit Remediation & Security Hardening:** Single canonical `KestrelVerify` suite (`Tests/KestrelTests/` removed; `[PASS]`/`[SKIP]`/`[FAIL]` + `--require-gpu`/`--require-ane`; zero real `~/.Trash` or hardcoded user paths), HTTPS/redirect/model-name/secret-scrubbing hardening, `2 MB` manifest cap, `16,384 px` texture clamp, `⌥⌘F` Focus Peaking, `⌘+`/`⌘-` zoom, and `dist/model-pack/THIRD_PARTY_NOTICES.txt`.
+- [x] **v0.2.1 Public-Release Must-Haves:** Lean `.dmg` + separate `models-bioclip25-v1` GitHub Release pack with per-part download resume/remove/disk-space checks, `Copy Diagnostics` & `Report a Bug…` (redacted), Photos `Denied` / `Restricted` / `Limited Access` states, `PRIVACY.md`, `SECURITY.md`, issue templates, and CI workflow.
 - [ ] Optional external Apple Developer ID notarization & `.dmg` distribution signing (requires paid Developer ID certificate).
 
 ---
 
-## 4. Target Directory Layout
+## 4. Post-v0.2.1 Feature Backlog & Milestones
+
+### `v0.2.2` — Combine Groups & Human / Non-Animal Vision Search *(`✅ Completed — Verified on M2`)*
+- [x] **Combine / Split Groups (`manual_group_id`):** Multi-select 2+ Gallery cards → right-click **`Combine N Groups`** (plus **`Combine as Burst / Focus Stack / Panorama`** submenu), **`Split Combined Group`**, chronological member sorting, highest-sharpness crown selection, `linkedMergedMastersByGroupID` preservation via `sourceAssetIDs` overlap, SQLite `manual_group_id` persistence across refinement & restarts, and full `⌘Z` / `⌃Z` Undo/Redo.
+- [x] **Simple Human Presence & Non-Animal Apple Vision Search:** Privacy-safe, offline `"person"` / `"people"` rollup + `VNDetectHumanRectanglesRequest` full-body hiker detection (zero biometric identity DB), wire up previously unused `fungiRollupFragments`, exact-token matching to avoid substring traps (`"surface"`/`"face"`, `"starling"`/`"star"`, `"terrain"`/`"rain"`), expanded `PhotoSearchEngine.sceneSynonyms` across architecture/trails/camping/vehicles/night sky/weather/food/documents, and `scene_tags_version` SQLite migration so existing libraries refresh tags smoothly in the background.
+
+### High-Leverage Next Milestones
+- [ ] **Zoom to Subject:** One-key shortcut to jump straight to 100% centered on `subjectBoundingBox` (synchronized across 2-Up Compare `C`).
+- [ ] **First-Class RAW+JPEG Pairing:** Pair by filename stem + capture timestamp so bursts don't double-count, `Keep Only This` (`⌥⌫`) and Trash act on both together, and merges/exports always prefer RAW.
+- [ ] **GPX Tracklog Auto-Geotagging:** Drop a `.gpx` file from Garmin/AllTrails/Strava onto a shoot (with timezone-offset preview) to populate missing GPS on mirrorless bodies, unlocking the `Insights` map and sharper BioCLIP geo-prior accuracy.
+- [ ] **Exposure Bracket / HDR Merge (Natural Exposure Fusion):** Detect `ExposureBiasValue` brackets and run Mertens fusion via the existing Metal pyramid pipeline (16-bit Display P3 output, zero tone-mapping sliders).
+
+### Outdoor & Naturalist Differentiators
+- [ ] **Eye-Sharpness & Head-Angle Tiebreaker in Bursts:** Bias burst sharpness ranking toward the subject's head/eye region rather than overall feather/body sharpness.
+- [ ] **iNaturalist / eBird Sighting Export:** Export a lightweight sightings CSV (species/family, timestamp, coordinates, frame count) or 1-click iNat-ready JPEG bundle (EXIF/GPS, taxon draft, optional subject crop).
+- [ ] **Quiet Date / Session Headers + Optional Implicit "Needs Review" Jump:** Sticky day/session headers in Gallery plus an automatic-only unreviewed filter (without reviving manual "Picked" clutter).
+
+### Optional Polish
+- [ ] **Smart "Likely Misfires" Filter:** Review-only bottom-percentile sharpness / clipped-exposure filter (never auto-delete, since intentional panning blurs and silhouettes score low).
+- [ ] **SD-Card Safe Ingest / Checksummed Copy:** Optional folder-workflow copy-and-verify (`YYYY-MM-DD_Seq` rename + hash verification) for photographers not using Apple Photos.
+- [ ] **Passive Update Checker & Polished `.dmg` Window:** Non-invasive GitHub Releases version check banner and styled drag-to-`Applications` Finder background.
+- [ ] **Optional Sign/Trail OCR (`VNRecognizeTextRequest`):** Searchable text inside trailhead markers, signs, and gear labels.
+
+### Explicitly Out of Scope
+- RAW develop sliders (exposure, WB, curves, denoise, healing) — keep previews honoring Apple Photos edits and hand keepers off.
+- Reviving Pick/Reject + star ratings / color labels — keep triage focused on **Favorite + Keep Only This + Staged Trash (`⌘Z`)**.
+- Generative AI edits (upscaling, sky replacement, object removal).
+- Cloud accounts, human video editing, and named human face recognition (`PhotoKit` does not expose Apple Photos' People identities).
+
+---
+
+## 5. Target Directory Layout
 
 ```text
 Kestrel/

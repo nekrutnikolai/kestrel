@@ -46,8 +46,11 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
     /// and Accelerate tile focus-shift analysis on every multi-frame candidate episode and cleanly splits
     /// incoherent transitions.
     ///
-    /// Note: `recommendedAssetID` is assigned only when real sharpness scores already exist on member assets;
-    /// unranked bursts keep `recommendedAssetID == nil` until `rankBursts` executes. Honors `Task.isCancelled`.
+    /// Note: Assets carrying a non-empty `manualGroupID` are partitioned out before Stage 1–3 so they
+    /// remain locked in their combined `PhotoGroup` regardless of time gaps, camera/lens differences,
+    /// preview availability, or task cancellation. `recommendedAssetID` is assigned only when real
+    /// sharpness scores already exist on member assets; unranked bursts keep `recommendedAssetID == nil`
+    /// until `rankBursts` executes. Honors `Task.isCancelled`.
     ///
     /// Args:
     ///   assets: Unordered or ordered photo assets with extracted EXIF metadata.
@@ -65,52 +68,112 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
 
         let sorted = assets.sorted(by: PhotoAsset.chronologicalOrder)
 
-        // Without preview access, fall back to strict temporal + optical burst partitioning.
-        guard let loadPreview else {
-            let buckets = partitionTemporalBuckets(sorted, maxGapSeconds: maxBurstGapSeconds, requireFocalMatchOnWideGap: false)
-            return materializeGroups(from: buckets.map { ($0, $0.count > 1 ? .burst : .single) })
-        }
+        var autoAssets: [PhotoAsset] = []
+        autoAssets.reserveCapacity(sorted.count)
+        var manualBucketOrder: [String] = []
+        var manualBuckets: [String: (earliestIndex: Int, assets: [PhotoAsset])] = [:]
+        var assetIndexByID: [String: Int] = [:]
+        assetIndexByID.reserveCapacity(sorted.count)
 
-        // Stage 1: Build wider candidate episodes to capture methodical focus brackets and panorama sweeps.
-        let episodeWindow = max(configuration.maxEpisodeGapSeconds, maxBurstGapSeconds)
-        let candidateEpisodes = partitionTemporalBuckets(
-            sorted,
-            maxGapSeconds: episodeWindow,
-            requireFocalMatchOnWideGap: true,
-            rapidBurstGapSeconds: maxBurstGapSeconds
-        )
-
-        var classifiedClusters: [([PhotoAsset], GroupKind)] = []
-        classifiedClusters.reserveCapacity(candidateEpisodes.count)
-
-        for episode in candidateEpisodes {
-            if episode.count <= 1 {
-                classifiedClusters.append((episode, .single))
-                continue
+        for (index, asset) in sorted.enumerated() {
+            if assetIndexByID[asset.id] == nil {
+                assetIndexByID[asset.id] = index
             }
-
-            if Task.isCancelled {
-                // Honor cancellation gracefully by falling back to strict rapid-burst temporal buckets.
-                let fallback = partitionTemporalBuckets(
-                    episode,
-                    maxGapSeconds: maxBurstGapSeconds,
-                    requireFocalMatchOnWideGap: false
-                )
-                for bucket in fallback {
-                    classifiedClusters.append((bucket, bucket.count > 1 ? .burst : .single))
+            if let manualID = asset.manualGroupID, !manualID.isEmpty {
+                if manualBuckets[manualID] == nil {
+                    manualBucketOrder.append(manualID)
+                    manualBuckets[manualID] = (earliestIndex: index, assets: [asset])
+                } else {
+                    manualBuckets[manualID]?.assets.append(asset)
                 }
-                continue
+            } else {
+                autoAssets.append(asset)
             }
-
-            let subClusters = await analyzeAndClassifyEpisode(
-                episode,
-                maxBurstGapSeconds: maxBurstGapSeconds,
-                loadPreview: loadPreview
-            )
-            classifiedClusters.append(contentsOf: subClusters)
         }
 
-        return materializeGroups(from: classifiedClusters)
+        let reservedIDs = Set(manualBuckets.keys)
+        let autoGroups: [PhotoGroup]
+        if autoAssets.isEmpty {
+            autoGroups = []
+        } else if let loadPreview {
+            // Stage 1: Build wider candidate episodes to capture methodical focus brackets and panorama sweeps.
+            let episodeWindow = max(configuration.maxEpisodeGapSeconds, maxBurstGapSeconds)
+            let candidateEpisodes = partitionTemporalBuckets(
+                autoAssets,
+                maxGapSeconds: episodeWindow,
+                requireFocalMatchOnWideGap: true,
+                rapidBurstGapSeconds: maxBurstGapSeconds
+            )
+
+            var classifiedClusters: [([PhotoAsset], GroupKind)] = []
+            classifiedClusters.reserveCapacity(candidateEpisodes.count)
+
+            for episode in candidateEpisodes {
+                if episode.count <= 1 {
+                    classifiedClusters.append((episode, .single))
+                    continue
+                }
+
+                if Task.isCancelled {
+                    // Honor cancellation gracefully by falling back to strict rapid-burst temporal buckets.
+                    let fallback = partitionTemporalBuckets(
+                        episode,
+                        maxGapSeconds: maxBurstGapSeconds,
+                        requireFocalMatchOnWideGap: false
+                    )
+                    for bucket in fallback {
+                        classifiedClusters.append((bucket, bucket.count > 1 ? .burst : .single))
+                    }
+                    continue
+                }
+
+                let subClusters = await analyzeAndClassifyEpisode(
+                    episode,
+                    maxBurstGapSeconds: maxBurstGapSeconds,
+                    loadPreview: loadPreview
+                )
+                classifiedClusters.append(contentsOf: subClusters)
+            }
+
+            autoGroups = materializeGroups(from: classifiedClusters, reservedIDs: reservedIDs)
+        } else {
+            // Without preview access, fall back to strict temporal + optical burst partitioning.
+            let buckets = partitionTemporalBuckets(
+                autoAssets,
+                maxGapSeconds: maxBurstGapSeconds,
+                requireFocalMatchOnWideGap: false
+            )
+            autoGroups = materializeGroups(
+                from: buckets.map { ($0, $0.count > 1 ? .burst : .single) },
+                reservedIDs: reservedIDs
+            )
+        }
+
+        guard !manualBucketOrder.isEmpty else {
+            return autoGroups
+        }
+
+        var merged: [(earliestIndex: Int, group: PhotoGroup)] = []
+        merged.reserveCapacity(autoGroups.count + manualBucketOrder.count)
+
+        for group in autoGroups {
+            let earliestIndex = group.assetIDs.compactMap { assetIndexByID[$0] }.min() ?? Int.max
+            merged.append((earliestIndex: earliestIndex, group: group))
+        }
+
+        for manualID in manualBucketOrder {
+            guard let bucket = manualBuckets[manualID] else { continue }
+            let group = materializeManualGroup(id: manualID, members: bucket.assets)
+            merged.append((earliestIndex: bucket.earliestIndex, group: group))
+        }
+
+        merged.sort { lhs, rhs in
+            if lhs.earliestIndex != rhs.earliestIndex {
+                return lhs.earliestIndex < rhs.earliestIndex
+            }
+            return lhs.group.id < rhs.group.id
+        }
+        return merged.map(\.group)
     }
 
     // MARK: - GroupingService: Stage 4 Subject-Aware Burst Ranking
@@ -474,6 +537,10 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         requireFocalMatchOnWideGap: Bool,
         rapidBurstGapSeconds: TimeInterval
     ) -> Bool {
+        // Manually grouped assets must never leak into temporal buckets.
+        if !(a.manualGroupID?.isEmpty ?? true) || !(b.manualGroupID?.isEmpty ?? true) {
+            return false
+        }
         // Explicit `.single` overrides must never be absorbed into multi-frame buckets.
         if a.groupKindOverride == .single || b.groupKindOverride == .single {
             return false
@@ -1215,8 +1282,72 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
         return firstOverride
     }
 
-    private func materializeGroups(from clusters: [([PhotoAsset], GroupKind)]) -> [PhotoGroup] {
-        var seenIDs = Set<String>()
+    private func resolvedManualGroupKind(for members: [PhotoAsset]) -> GroupKind {
+        guard members.count > 1 else { return .single }
+
+        var counts: [GroupKind: Int] = [:]
+        var firstSeenOrder: [GroupKind] = []
+        for member in members {
+            guard let overrideKind = member.groupKindOverride else { continue }
+            if counts[overrideKind] == nil {
+                firstSeenOrder.append(overrideKind)
+            }
+            counts[overrideKind, default: 0] += 1
+        }
+
+        guard !firstSeenOrder.isEmpty else { return .burst }
+
+        var winningKind: GroupKind = .burst
+        var winningCount = 0
+        for candidate in firstSeenOrder {
+            let count = counts[candidate, default: 0]
+            if count > winningCount {
+                winningCount = count
+                winningKind = candidate
+            }
+        }
+        return winningKind
+    }
+
+    private func materializeManualGroup(id: String, members: [PhotoAsset]) -> PhotoGroup {
+        let kind = resolvedManualGroupKind(for: members)
+        let recommendedID: String?
+        if kind == .burst && members.count > 1 {
+            recommendedID = members
+                .compactMap { member in member.sharpnessScore.map { (member.id, $0) } }
+                .max { $0.1 < $1.1 }?.0
+        } else {
+            recommendedID = nil
+        }
+
+        return PhotoGroup(
+            id: id,
+            kind: kind,
+            assetIDs: members.map(\.id),
+            recommendedAssetID: recommendedID,
+            startDate: members.compactMap(\.metadata.captureDate).min(),
+            endDate: members.compactMap(\.metadata.captureDate).max()
+        )
+    }
+
+    private func makeUniqueGroupID(base: String, suffix: String, seenIDs: inout Set<String>) -> String {
+        if seenIDs.insert(base).inserted {
+            return base
+        }
+        var candidate = "\(base)-\(suffix)"
+        var attempt = 2
+        while !seenIDs.insert(candidate).inserted {
+            candidate = "\(base)-\(suffix)-\(attempt)"
+            attempt += 1
+        }
+        return candidate
+    }
+
+    private func materializeGroups(
+        from clusters: [([PhotoAsset], GroupKind)],
+        reservedIDs: Set<String> = []
+    ) -> [PhotoGroup] {
+        var seenIDs = reservedIDs
         var output: [PhotoGroup] = []
         output.reserveCapacity(clusters.count)
 
@@ -1229,8 +1360,11 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
             // If `.single` override won on a multi-frame cluster, emit each member as its own `.single` group.
             if kind == .single && members.count > 1 {
                 for (subIdx, member) in members.enumerated() {
-                    let baseID = "group-\(member.id)"
-                    let uniqueID = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)-\(idx)-\(subIdx)"
+                    let uniqueID = makeUniqueGroupID(
+                        base: "group-\(member.id)",
+                        suffix: "\(idx)-\(subIdx)",
+                        seenIDs: &seenIDs
+                    )
                     output.append(
                         PhotoGroup(
                             id: uniqueID,
@@ -1253,8 +1387,11 @@ public struct MultiSignalGroupingService: GroupingService, Sendable {
                 recommendedID = nil
             }
 
-            let baseID = "group-\(first.id)"
-            let uniqueID = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)-\(idx)"
+            let uniqueID = makeUniqueGroupID(
+                base: "group-\(first.id)",
+                suffix: "\(idx)",
+                seenIDs: &seenIDs
+            )
 
             output.append(
                 PhotoGroup(

@@ -56,6 +56,8 @@ public struct PersistedAssetState: Equatable, Sendable {
     public let opticalEXIF: PersistedOpticalEXIF?
     public let opticalMetadataIndexed: Bool
     public let groupKindOverride: GroupKind?
+    public let manualGroupID: String?
+    public let sceneTagsSchemaVersion: Int
 
     /// Creates a persisted asset state record.
     ///
@@ -72,6 +74,8 @@ public struct PersistedAssetState: Equatable, Sendable {
     ///   opticalEXIF: Optional persisted camera/lens/focal-length/exposure EXIF metadata.
     ///   opticalMetadataIndexed: Whether optical EXIF headers have already been evaluated for this asset.
     ///   groupKindOverride: Optional persisted user `GroupKind` override locking multi-signal refinement.
+    ///   manualGroupID: Optional persisted user-assigned group ID locking combined groups across refinement and restarts.
+    ///   sceneTagsSchemaVersion: Schema version under which `sceneTags` was generated (`0` for legacy rows).
     public init(
         pickState: PickState,
         sharpnessScore: Double?,
@@ -84,7 +88,9 @@ public struct PersistedAssetState: Equatable, Sendable {
         subjectBoundingBox: NormalizedBoundingBox? = nil,
         opticalEXIF: PersistedOpticalEXIF? = nil,
         opticalMetadataIndexed: Bool? = nil,
-        groupKindOverride: GroupKind? = nil
+        groupKindOverride: GroupKind? = nil,
+        manualGroupID: String? = nil,
+        sceneTagsSchemaVersion: Int = 0
     ) {
         self.pickState = pickState
         self.sharpnessScore = sharpnessScore
@@ -98,6 +104,8 @@ public struct PersistedAssetState: Equatable, Sendable {
         self.opticalEXIF = opticalEXIF
         self.opticalMetadataIndexed = opticalMetadataIndexed ?? (opticalEXIF != nil)
         self.groupKindOverride = groupKindOverride
+        self.manualGroupID = manualGroupID
+        self.sceneTagsSchemaVersion = sceneTagsSchemaVersion
     }
 }
 
@@ -114,6 +122,7 @@ public struct CatalogBatchWrite: Sendable {
     public let subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox>
     public let opticalEXIFUpdate: CatalogFieldUpdate<PersistedOpticalEXIF>
     public let groupKindOverrideUpdate: CatalogFieldUpdate<GroupKind>
+    public let manualGroupIDUpdate: CatalogFieldUpdate<String>
 
     /// Creates an explicit batch-upsert item for `SidecarCatalog.saveStatesBatch(_:)`.
     ///
@@ -129,7 +138,8 @@ public struct CatalogBatchWrite: Sendable {
         sceneTagsUpdate: CatalogFieldUpdate<String> = .unchanged,
         subjectBBoxUpdate: CatalogFieldUpdate<NormalizedBoundingBox> = .unchanged,
         opticalEXIFUpdate: CatalogFieldUpdate<PersistedOpticalEXIF> = .unchanged,
-        groupKindOverrideUpdate: CatalogFieldUpdate<GroupKind> = .unchanged
+        groupKindOverrideUpdate: CatalogFieldUpdate<GroupKind> = .unchanged,
+        manualGroupIDUpdate: CatalogFieldUpdate<String> = .unchanged
     ) {
         self.assetID = assetID
         self.pickStateUpdate = pickStateUpdate
@@ -142,6 +152,7 @@ public struct CatalogBatchWrite: Sendable {
         self.subjectBBoxUpdate = subjectBBoxUpdate
         self.opticalEXIFUpdate = opticalEXIFUpdate
         self.groupKindOverrideUpdate = groupKindOverrideUpdate
+        self.manualGroupIDUpdate = manualGroupIDUpdate
     }
 
     /// Convenience factory encoding `[String]` scene tags (`""` when empty so 0-tag assets mark `sceneTagsIndexed = true`).
@@ -216,9 +227,11 @@ public actor SidecarCatalog {
             species_family TEXT,
             wildlife_scanned INTEGER NOT NULL DEFAULT 0,
             scene_tags TEXT,
+            scene_tags_version INTEGER NOT NULL DEFAULT 0,
             subject_bbox TEXT,
             optical_exif TEXT,
             group_kind_override TEXT,
+            manual_group_id TEXT,
             updated_at REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS classification_feedback (
@@ -278,7 +291,9 @@ public actor SidecarCatalog {
             ("scene_tags", "ALTER TABLE asset_state ADD COLUMN scene_tags TEXT;"),
             ("subject_bbox", "ALTER TABLE asset_state ADD COLUMN subject_bbox TEXT;"),
             ("optical_exif", "ALTER TABLE asset_state ADD COLUMN optical_exif TEXT;"),
-            ("group_kind_override", "ALTER TABLE asset_state ADD COLUMN group_kind_override TEXT;")
+            ("group_kind_override", "ALTER TABLE asset_state ADD COLUMN group_kind_override TEXT;"),
+            ("scene_tags_version", "ALTER TABLE asset_state ADD COLUMN scene_tags_version INTEGER NOT NULL DEFAULT 0;"),
+            ("manual_group_id", "ALTER TABLE asset_state ADD COLUMN manual_group_id TEXT;")
         ]
         for migration in migrations where !existingColumns.contains(migration.column) {
             var migErr: UnsafeMutablePointer<CChar>?
@@ -409,9 +424,9 @@ public actor SidecarCatalog {
 
         let sql = """
         INSERT INTO asset_state (
-            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override, updated_at
+            asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override, manual_group_id, scene_tags_version, updated_at
         )
-        VALUES (?1, COALESCE(?2, 'undecided'), ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?18, ?20, ?5)
+        VALUES (?1, COALESCE(?2, 'undecided'), ?3, ?4, ?8, ?10, COALESCE(?12, 0), ?14, ?16, ?18, ?20, ?23, COALESCE(?25, 0), ?5)
         ON CONFLICT(asset_id) DO UPDATE SET
             pick_state = CASE WHEN ?22 != 0 THEN COALESCE(?2, 'undecided') ELSE asset_state.pick_state END,
             sharpness_score = CASE WHEN ?6 != 0 THEN excluded.sharpness_score ELSE asset_state.sharpness_score END,
@@ -423,6 +438,8 @@ public actor SidecarCatalog {
             subject_bbox = CASE WHEN ?17 != 0 THEN excluded.subject_bbox ELSE asset_state.subject_bbox END,
             optical_exif = CASE WHEN ?19 != 0 THEN excluded.optical_exif ELSE asset_state.optical_exif END,
             group_kind_override = CASE WHEN ?21 != 0 THEN excluded.group_kind_override ELSE asset_state.group_kind_override END,
+            manual_group_id = CASE WHEN ?24 != 0 THEN excluded.manual_group_id ELSE asset_state.manual_group_id END,
+            scene_tags_version = CASE WHEN ?26 != 0 THEN COALESCE(?25, 0) ELSE asset_state.scene_tags_version END,
             updated_at = excluded.updated_at;
         """
         var stmt: OpaquePointer?
@@ -502,9 +519,18 @@ public actor SidecarCatalog {
                 case .unchanged:
                     sqlite3_bind_null(stmt, 14)
                     sqlite3_bind_int(stmt, 15, 0)
+                    sqlite3_bind_null(stmt, 25)
+                    sqlite3_bind_int(stmt, 26, 0)
                 case let .set(v):
-                    if let v { sqlite3_bind_text(stmt, 14, v, -1, transient) } else { sqlite3_bind_null(stmt, 14) }
+                    if let v {
+                        sqlite3_bind_text(stmt, 14, v, -1, transient)
+                        sqlite3_bind_int(stmt, 25, Int32(PhotoAsset.currentSceneTagsSchemaVersion))
+                    } else {
+                        sqlite3_bind_null(stmt, 14)
+                        sqlite3_bind_int(stmt, 25, 0)
+                    }
                     sqlite3_bind_int(stmt, 15, 1)
+                    sqlite3_bind_int(stmt, 26, 1)
                 }
 
                 switch item.subjectBBoxUpdate {
@@ -545,6 +571,19 @@ public actor SidecarCatalog {
                         sqlite3_bind_null(stmt, 20)
                     }
                     sqlite3_bind_int(stmt, 21, 1)
+                }
+
+                switch item.manualGroupIDUpdate {
+                case .unchanged:
+                    sqlite3_bind_null(stmt, 23)
+                    sqlite3_bind_int(stmt, 24, 0)
+                case let .set(groupID):
+                    if let groupID, !groupID.isEmpty {
+                        sqlite3_bind_text(stmt, 23, groupID, -1, transient)
+                    } else {
+                        sqlite3_bind_null(stmt, 23)
+                    }
+                    sqlite3_bind_int(stmt, 24, 1)
                 }
 
                 guard sqlite3_step(stmt) == SQLITE_DONE else {
@@ -625,7 +664,7 @@ public actor SidecarCatalog {
         // filtered by an in-memory Set is ~8–10× faster than compiling & probing hundreds of `IN (...)` B-tree queries.
         if assetIDs.count >= 4_096 {
             let requested = Set(assetIDs)
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override FROM asset_state;"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override, scene_tags_version, manual_group_id FROM asset_state;"
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
                 throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -647,7 +686,7 @@ public actor SidecarCatalog {
             let end = min(start + chunkSize, assetIDs.count)
             let slice = assetIDs[start..<end]
             let placeholders = Array(repeating: "?", count: slice.count).joined(separator: ",")
-            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override FROM asset_state WHERE asset_id IN (\(placeholders));"
+            let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override, scene_tags_version, manual_group_id FROM asset_state WHERE asset_id IN (\(placeholders));"
 
             var stmt: OpaquePointer?
             guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
@@ -674,7 +713,7 @@ public actor SidecarCatalog {
     ///   `CatalogError.statementFailed` if the query fails or terminates before `SQLITE_DONE`.
     public func loadAllStates() throws -> [String: PersistedAssetState] {
         guard let db else { throw CatalogError.openFailed("Database handle is closed") }
-        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override FROM asset_state;"
+        let sql = "SELECT asset_id, pick_state, sharpness_score, species_label, is_favorite, species_family, wildlife_scanned, scene_tags, subject_bbox, optical_exif, group_kind_override, scene_tags_version, manual_group_id FROM asset_state;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
             throw CatalogError.statementFailed(String(cString: sqlite3_errmsg(db)))
@@ -709,8 +748,7 @@ public actor SidecarCatalog {
                 let family: String? = sqlite3_column_text(stmt, 5).map { String(cString: $0) }
                 let scanned: Bool = sqlite3_column_type(stmt, 6) == SQLITE_NULL ? false : (sqlite3_column_int(stmt, 6) != 0)
                 let sceneTagsColType = sqlite3_column_type(stmt, 7)
-                let sceneTagsIndexed = sceneTagsColType != SQLITE_NULL
-                let rawSceneTags: String? = sceneTagsIndexed ? sqlite3_column_text(stmt, 7).map { String(cString: $0) } : nil
+                let rawSceneTags: String? = sceneTagsColType != SQLITE_NULL ? sqlite3_column_text(stmt, 7).map { String(cString: $0) } : nil
                 let sceneTags = decodeSceneTags(rawSceneTags)
                 let rawBBox: String? = sqlite3_column_type(stmt, 8) == SQLITE_NULL
                     ? nil
@@ -724,6 +762,13 @@ public actor SidecarCatalog {
                     ? nil
                     : sqlite3_column_text(stmt, 10).map { String(cString: $0) }
                 let groupKindOverride = rawGroupOverride.flatMap { GroupKind(rawValue: $0) }
+                let sceneTagsVersion: Int = sqlite3_column_type(stmt, 11) == SQLITE_NULL ? 0 : Int(sqlite3_column_int(stmt, 11))
+                // Legacy rows with scene_tags != NULL and version < current keep loaded tags searchable while reporting unindexed so background refresh runs.
+                let sceneTagsIndexed = (sceneTagsColType != SQLITE_NULL) && (sceneTagsVersion >= PhotoAsset.currentSceneTagsSchemaVersion)
+                let rawManualGroupID: String? = sqlite3_column_type(stmt, 12) == SQLITE_NULL
+                    ? nil
+                    : sqlite3_column_text(stmt, 12).map { String(cString: $0) }
+                let manualGroupID = rawManualGroupID.flatMap { $0.isEmpty ? nil : $0 }
                 result[id] = PersistedAssetState(
                     pickState: pick,
                     sharpnessScore: sharpness,
@@ -736,7 +781,9 @@ public actor SidecarCatalog {
                     subjectBoundingBox: subjectBBox,
                     opticalEXIF: opticalEXIF,
                     opticalMetadataIndexed: opticalIndexed,
-                    groupKindOverride: groupKindOverride
+                    groupKindOverride: groupKindOverride,
+                    manualGroupID: manualGroupID,
+                    sceneTagsSchemaVersion: sceneTagsVersion
                 )
             } else if rc == SQLITE_DONE {
                 break

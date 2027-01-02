@@ -668,6 +668,34 @@ private struct GroupGalleryTile: View {
                 let groupCount = state.selectedGalleryGroupCount
 
                 Button {
+                    state.combineSelectedGroups(as: nil)
+                } label: {
+                    Label("Combine \(groupCount) Groups", systemImage: "square.stack.3d.down.right")
+                }
+
+                Menu("Combine as") {
+                    Button {
+                        state.combineSelectedGroups(as: .burst)
+                    } label: {
+                        Label("Burst", systemImage: GroupKind.burst.systemImage)
+                    }
+
+                    Button {
+                        state.combineSelectedGroups(as: .focusBracket)
+                    } label: {
+                        Label("Focus Stack", systemImage: GroupKind.focusBracket.systemImage)
+                    }
+
+                    Button {
+                        state.combineSelectedGroups(as: .panorama)
+                    } label: {
+                        Label("Panorama", systemImage: GroupKind.panorama.systemImage)
+                    }
+                }
+
+                Divider()
+
+                Button {
                     state.clearMultiSelection()
                 } label: {
                     Label("Deselect All", systemImage: "xmark.circle")
@@ -708,6 +736,14 @@ private struct GroupGalleryTile: View {
 
                 if group.count > 1 {
                     Divider()
+
+                    if state.isManuallyCombinedGroup(group) {
+                        Button {
+                            state.splitCombinedGroup(group)
+                        } label: {
+                            Label("Split Combined Group", systemImage: "rectangle.split.2x1")
+                        }
+                    }
 
                     if group.kind == .panorama {
                         Button {

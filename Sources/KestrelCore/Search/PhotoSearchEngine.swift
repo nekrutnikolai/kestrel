@@ -151,10 +151,10 @@ public enum PhotoSearchEngine {
         "spider": (["arachnids", "arachnida"], ["spider", "arachnid"]),
         "arachnid": (["arachnids", "arachnida"], ["spider", "arachnid", "scorpion"]),
 
-        "fungus": (["fungi"], ["fungus", "fungi", "mushroom", "lichen"]),
-        "fungi": (["fungi"], ["fungus", "fungi", "mushroom", "lichen"]),
-        "mushroom": (["fungi"], ["mushroom", "fungus", "fungi"]),
-        "mushrooms": (["fungi"], ["mushroom", "fungus", "fungi"])
+        "fungus": (["fungi"], fungiSceneTags),
+        "fungi": (["fungi"], fungiSceneTags),
+        "mushroom": (["fungi"], fungiSceneTags),
+        "mushrooms": (["fungi"], fungiSceneTags)
     ]
 
     /// Maps everyday English wildlife group names to taxonomic family names (`SpeciesCandidate.familyName` / `PhotoAsset.speciesFamily`).
@@ -203,8 +203,75 @@ public enum PhotoSearchEngine {
         "pine": ["pinaceae"], "fir": ["pinaceae"], "spruce": ["pinaceae"], "oak": ["fagaceae"]
     ]
 
-    /// Coarse landscape/scene synonyms matching Apple Vision `sceneTags`.
+    // MARK: - Shared Scene Category Tag Sets
+
+    private static let peopleSceneTags: Set<String> = [
+        "person", "people", "human", "portrait", "selfie", "crowd",
+        "adult", "child", "baby", "toddler", "teen", "man", "woman",
+        "hiker", "walker", "runner", "cyclist", "climber", "face", "pedestrian"
+    ]
+
+    private static let fungiSceneTags: Set<String> = [
+        "fungi", "fungus", "mushroom", "toadstool", "lichen"
+    ]
+
+    private static let architectureSceneTags: Set<String> = [
+        "architecture", "building", "structure", "house", "home", "cabin",
+        "cottage", "bridge", "tower", "lighthouse", "barn", "church",
+        "cathedral", "temple", "castle", "skyscraper", "monument", "ruins"
+    ]
+
+    private static let trailSceneTags: Set<String> = [
+        "trail", "path", "pathway", "footpath", "hiking", "boardwalk", "dirt_road", "walkway"
+    ]
+
+    private static let roadSceneTags: Set<String> = [
+        "road", "street", "highway", "lane", "alley", "sidewalk", "dirt_road", "pavement", "asphalt"
+    ]
+
+    private static let campingSceneTags: Set<String> = [
+        "camp", "camping", "campsite", "tent", "campfire", "backpack", "backpacker", "lantern"
+    ]
+
+    private static let vehicleSceneTags: Set<String> = [
+        "vehicle", "car", "automobile", "sedan", "suv", "truck", "pickup", "van", "bus",
+        "motorcycle", "motorbike", "bike", "bicycle", "cycling", "cyclist",
+        "train", "locomotive", "railroad", "subway", "tram",
+        "plane", "airplane", "aircraft", "jet", "helicopter", "aviation",
+        "boat", "ship", "ferry", "yacht", "kayak", "canoe", "sailboat", "watercraft"
+    ]
+
+    private static let milkyWaySceneTags: Set<String> = [
+        "milky_way", "milkyway", "night_sky", "star", "stars",
+        "constellation", "astro", "astrophotography"
+    ]
+
+    private static let nightSkySceneTags: Set<String> = [
+        "night", "night_sky", "nightsky", "star", "stars", "moon", "aurora",
+        "milky_way", "milkyway", "astro", "astrophotography", "constellation"
+    ]
+
+    private static let weatherSceneTags: Set<String> = [
+        "weather", "fog", "foggy", "mist", "misty", "haze", "rain", "rainy",
+        "rainbow", "storm", "stormy", "thunderstorm", "lightning",
+        "cloud", "clouds", "cloudy", "hail", "overcast", "snow"
+    ]
+
+    private static let foodSceneTags: Set<String> = [
+        "food", "seafood", "meal", "dish", "cuisine", "drink", "beverage",
+        "coffee", "espresso", "latte", "tea", "fruit", "bread",
+        "bakery", "dessert", "cake", "pastry", "picnic", "salad", "soup"
+    ]
+
+    private static let documentSceneTags: Set<String> = [
+        "document", "text", "sign", "signage", "screenshot", "screen",
+        "display", "monitor", "book", "paper", "page", "map", "poster",
+        "letter", "notebook", "receipt", "menu", "newspaper", "magazine", "printed_page"
+    ]
+
+    /// Coarse landscape, human-presence, and non-animal scene synonyms matching Apple Vision `sceneTags`.
     private static let sceneSynonyms: [String: Set<String>] = [
+        // Landscapes & water
         "mountain": ["mountain", "hill", "peak", "alpine", "ridge", "cliff"],
         "mountains": ["mountain", "hill", "peak", "alpine", "ridge", "cliff"],
         "water": ["water", "water_body", "lake", "river", "ocean", "sea", "pond", "waterfall", "stream", "beach"],
@@ -213,10 +280,144 @@ public enum PhotoSearchEngine {
         "river": ["river", "stream", "waterfall", "creek"],
         "waterfall": ["waterfall", "water"],
         "sunset": ["sunset", "sunrise", "dusk", "dawn", "sky"],
-        "sky": ["sky", "clouds", "sunset", "sunrise", "night_sky"],
+        "sky": ["sky", "cloud", "clouds", "cloudy", "overcast", "sunset", "sunrise", "night_sky"],
         "snow": ["snow", "ice", "glacier", "winter"],
         "desert": ["desert", "cactus", "canyon", "sand", "arid"],
-        "forest": ["forest", "woods", "tree", "foliage", "jungle"]
+        "forest": ["forest", "woods", "tree", "foliage", "jungle", "rainforest"],
+
+        // People / Human presence
+        "person": peopleSceneTags,
+        "people": peopleSceneTags,
+        "human": peopleSceneTags,
+        "portrait": ["portrait", "selfie", "headshot", "face"],
+        "selfie": ["portrait", "selfie", "headshot", "face"],
+        "hiker": ["hiker", "hiking", "walker", "climber", "backpacker"],
+        "crowd": ["crowd", "people", "person"],
+        "face": ["face", "portrait", "selfie"],
+
+        // Fungi (kept consistent with `broadKindExpansions`)
+        "fungi": fungiSceneTags,
+        "fungus": fungiSceneTags,
+        "mushroom": fungiSceneTags,
+        "toadstool": fungiSceneTags,
+        "lichen": fungiSceneTags,
+
+        // Architecture / Structures
+        "architecture": architectureSceneTags,
+        "building": architectureSceneTags,
+        "structure": architectureSceneTags,
+        "house": ["house", "home", "cabin", "cottage"],
+        "cabin": ["cabin", "hut", "cottage", "lodge", "house"],
+        "bridge": ["bridge", "overpass", "viaduct"],
+        "tower": ["tower", "lighthouse", "spire", "skyscraper"],
+        "lighthouse": ["lighthouse", "tower", "beacon"],
+        "barn": ["barn", "farm", "silo", "shed"],
+        "church": ["church", "cathedral", "chapel", "temple"],
+        "temple": ["temple", "shrine", "pagoda", "church"],
+        "castle": ["castle", "fort", "fortress", "palace"],
+        "skyscraper": ["skyscraper", "highrise", "tower", "cityscape"],
+
+        // Trails / Roads
+        "trail": trailSceneTags,
+        "path": trailSceneTags,
+        "hiking": ["hiking", "hiker", "trail", "path", "backpacker"],
+        "road": roadSceneTags,
+        "street": ["street", "road", "sidewalk", "alley", "urban"],
+        "sidewalk": ["sidewalk", "walkway", "street", "path", "pavement"],
+        "boardwalk": ["boardwalk", "walkway", "trail", "path", "pier"],
+        "dirt_road": ["dirt_road", "road", "trail", "path"],
+
+        // Camping / Outdoor gear
+        "camp": campingSceneTags,
+        "camping": campingSceneTags,
+        "campsite": campingSceneTags,
+        "tent": ["tent", "camping", "campsite", "camp"],
+        "campfire": ["campfire", "bonfire", "fire", "camping", "campsite"],
+        "backpack": ["backpack", "backpacker", "hiker", "hiking", "camping"],
+
+        // Vehicles / Transport
+        "vehicle": vehicleSceneTags,
+        "car": ["car", "automobile", "sedan", "suv", "vehicle"],
+        "automobile": ["car", "automobile", "sedan", "suv", "vehicle"],
+        "truck": ["truck", "pickup", "van", "vehicle"],
+        "van": ["van", "minivan", "campervan", "truck", "vehicle"],
+        "bus": ["bus", "coach", "vehicle"],
+        "motorcycle": ["motorcycle", "motorbike", "bike", "vehicle"],
+        "bike": ["bike", "bicycle", "cycling", "cyclist", "motorcycle", "motorbike"],
+        "bicycle": ["bicycle", "bike", "cycling", "cyclist"],
+        "train": ["train", "locomotive", "railroad", "subway", "tram", "railway"],
+        "plane": ["plane", "airplane", "aircraft", "jet", "aviation"],
+        "airplane": ["plane", "airplane", "aircraft", "jet", "aviation"],
+        "aircraft": ["aircraft", "airplane", "plane", "jet", "helicopter", "aviation"],
+        "helicopter": ["helicopter", "aircraft", "aviation"],
+        "boat": ["boat", "ship", "ferry", "yacht", "kayak", "canoe", "sailboat", "watercraft"],
+        "ship": ["ship", "boat", "ferry", "yacht", "watercraft"],
+        "kayak": ["kayak", "canoe", "boat", "watercraft"],
+        "canoe": ["canoe", "kayak", "boat", "watercraft"],
+        "sailboat": ["sailboat", "yacht", "boat", "ship", "watercraft"],
+
+        // Landforms / Geology
+        "rock": ["rock", "rocks", "boulder", "stone", "cliff", "canyon", "geology"],
+        "rocks": ["rock", "rocks", "boulder", "stone", "cliff", "canyon", "geology"],
+        "boulder": ["boulder", "rock", "rocks", "stone", "cliff"],
+        "canyon": ["canyon", "gorge", "ravine", "cliff", "rock", "desert"],
+        "cliff": ["cliff", "rock", "ridge", "canyon", "bluff", "mountain"],
+        "sand": ["sand", "dune", "beach", "desert", "shore"],
+        "dune": ["dune", "sand", "desert", "beach"],
+        "beach": ["beach", "coast", "shore", "shoreline", "sand", "ocean", "sea"],
+        "coast": ["coast", "coastal", "coastline", "shore", "shoreline", "beach", "ocean", "sea"],
+        "cave": ["cave", "cavern", "grotto", "rock"],
+
+        // Night Sky / Astro
+        "night": nightSkySceneTags,
+        "nightsky": nightSkySceneTags,
+        "star": milkyWaySceneTags,
+        "stars": milkyWaySceneTags,
+        "constellation": milkyWaySceneTags,
+        "moon": ["moon", "lunar", "night_sky", "eclipse"],
+        "aurora": ["aurora", "northern_lights", "night_sky", "star", "stars"],
+        "milkyway": milkyWaySceneTags,
+        "astro": nightSkySceneTags,
+        "astrophotography": nightSkySceneTags,
+
+        // Weather / Sky
+        "weather": weatherSceneTags,
+        "fog": ["fog", "foggy", "mist", "misty", "haze"],
+        "mist": ["mist", "misty", "fog", "foggy", "haze"],
+        "rain": ["rain", "rainy", "storm", "stormy", "drizzle", "shower", "overcast"],
+        "rainbow": ["rainbow", "rain", "storm"],
+        "storm": ["storm", "stormy", "thunderstorm", "lightning", "rain", "hail", "overcast", "clouds", "cloud"],
+        "lightning": ["lightning", "thunderstorm", "storm", "stormy"],
+        "cloud": ["cloud", "clouds", "cloudy", "overcast", "sky"],
+        "clouds": ["cloud", "clouds", "cloudy", "overcast", "sky"],
+        "hail": ["hail", "storm", "stormy", "ice", "rain"],
+        "overcast": ["overcast", "cloudy", "clouds", "cloud", "fog", "rain"],
+
+        // Food / Drink
+        "food": foodSceneTags,
+        "meal": foodSceneTags,
+        "dish": ["dish", "meal", "food", "cuisine", "plate"],
+        "drink": ["drink", "beverage", "coffee", "espresso", "latte", "tea", "juice", "wine", "beer", "cocktail"],
+        "beverage": ["drink", "beverage", "coffee", "espresso", "latte", "tea", "juice", "wine", "beer", "cocktail"],
+        "coffee": ["coffee", "espresso", "latte", "cafe", "drink", "beverage"],
+        "tea": ["tea", "drink", "beverage", "cafe"],
+        "fruit": ["fruit", "berry", "apple", "citrus", "food"],
+        "bread": ["bread", "bakery", "loaf", "toast", "pastry", "food"],
+        "dessert": ["dessert", "cake", "pastry", "sweet", "cookie", "ice_cream", "food"],
+        "picnic": ["picnic", "meal", "food", "basket"],
+
+        // Documents / Text / Signs
+        "document": documentSceneTags,
+        "text": ["text", "document", "sign", "signage", "letter", "book", "paper", "printed_page", "handwriting"],
+        "sign": ["sign", "signage", "billboard", "poster", "street_sign", "text"],
+        "screenshot": ["screenshot", "screen", "display", "monitor"],
+        "screen": ["screen", "screenshot", "display", "monitor"],
+        "book": ["book", "notebook", "page", "paper", "document", "printed_page", "magazine"],
+        "paper": ["paper", "document", "page", "letter", "notebook", "receipt", "printed_page"],
+        "map": ["map", "chart", "atlas", "document"],
+        "poster": ["poster", "sign", "signage", "flyer", "billboard"],
+        "letter": ["letter", "document", "paper", "envelope", "text", "handwriting"],
+        "notebook": ["notebook", "journal", "book", "paper", "handwriting"]
     ]
 
     private static let birdFamilies: Set<String> = [
@@ -378,18 +579,46 @@ public enum PhotoSearchEngine {
         guard !trimmed.isEmpty else { return [] }
 
         var phraseTokens: [ParsedQueryToken] = []
-        if trimmed.contains("bird of prey"), let fams = vernacularToFamilies["bird of prey"] {
-            trimmed = trimmed.replacingOccurrences(of: "bird of prey", with: " ")
-            phraseTokens.append(
-                ParsedQueryToken(
-                    raw: "bird of prey",
-                    matchingTaxonGroups: [],
-                    matchingFamilies: fams,
-                    matchingSceneTags: ["bird of prey", "raptor"],
-                    focalMillimetersQuery: nil,
-                    isBiologicalTerm: true
+        if trimmed.contains(" ") {
+            if trimmed.contains("bird of prey"), let fams = vernacularToFamilies["bird of prey"] {
+                trimmed = trimmed.replacingOccurrences(of: "bird of prey", with: " ")
+                phraseTokens.append(
+                    ParsedQueryToken(
+                        raw: "bird of prey",
+                        matchingTaxonGroups: [],
+                        matchingFamilies: fams,
+                        matchingSceneTags: ["bird of prey", "raptor"],
+                        focalMillimetersQuery: nil,
+                        isBiologicalTerm: true
+                    )
                 )
-            )
+            }
+            if trimmed.contains("night sky") {
+                trimmed = trimmed.replacingOccurrences(of: "night sky", with: " ")
+                phraseTokens.append(
+                    ParsedQueryToken(
+                        raw: "night sky",
+                        matchingTaxonGroups: [],
+                        matchingFamilies: [],
+                        matchingSceneTags: nightSkySceneTags,
+                        focalMillimetersQuery: nil,
+                        isBiologicalTerm: false
+                    )
+                )
+            }
+            if trimmed.contains("milky way") {
+                trimmed = trimmed.replacingOccurrences(of: "milky way", with: " ")
+                phraseTokens.append(
+                    ParsedQueryToken(
+                        raw: "milky way",
+                        matchingTaxonGroups: [],
+                        matchingFamilies: [],
+                        matchingSceneTags: milkyWaySceneTags,
+                        focalMillimetersQuery: nil,
+                        isBiologicalTerm: false
+                    )
+                )
+            }
         }
 
         let rawTokens = trimmed
@@ -745,6 +974,43 @@ public enum PhotoSearchEngine {
         return acc
     }
 
+    /// Matches a single Apple Vision `sceneTags` entry against `token` without false substring hits on short terms
+    /// (`"face"` vs `"surface"`, `"car"` vs `"cardinal"`, `"star"` vs `"starling"`, `"rain"` vs `"train"`, `"sign"` vs `"design"`),
+    /// while skipping legacy boilerplate tags (`"no_person"`, `"nobody"`).
+    @inline(__always)
+    private static func sceneTagMatches(
+        _ tag: String,
+        token: ParsedQueryToken,
+        allowPrefix: Bool
+    ) -> Bool {
+        let lowerTag = lowercasedIfNeeded(tag)
+        if lowerTag == "no_person" || lowerTag == "nobody" {
+            return false
+        }
+        if token.matchingSceneTags.contains(lowerTag) {
+            return true
+        }
+        let q = token.raw
+        if allowPrefix && lowerTag.hasPrefix(q) {
+            return true
+        }
+        if lowerTag.contains("_") {
+            for part in lowerTag.split(separator: "_") {
+                let s = String(part)
+                if s == q || token.matchingSceneTags.contains(s) {
+                    return true
+                }
+                if allowPrefix && s.hasPrefix(q) {
+                    return true
+                }
+            }
+        }
+        if !token.rawIsASCII {
+            return lowerTag.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+        return false
+    }
+
     @inline(__always)
     private static func assetMatchesBiologicalChip(
         asset: PhotoAsset,
@@ -763,16 +1029,10 @@ public enum PhotoSearchEngine {
            containsCaseInsensitive(sp, lowerNeedle: q, needleIsASCII: token.rawIsASCII) {
             return true
         }
-        for tag in asset.sceneTags {
-            let lowerTag = lowercasedIfNeeded(tag)
-            if token.matchingSceneTags.contains(lowerTag)
-                || containsCaseInsensitive(lowerTag, lowerNeedle: q, needleIsASCII: token.rawIsASCII) {
+        if !asset.sceneTags.isEmpty {
+            let allowPrefix = token.rawIsASCII && token.matchingSceneTags.count == 1 && q.utf8.count >= 5
+            for tag in asset.sceneTags where sceneTagMatches(tag, token: token, allowPrefix: allowPrefix) {
                 return true
-            }
-            if lowerTag.contains("_") {
-                for part in lowerTag.split(separator: "_") where token.matchingSceneTags.contains(String(part)) {
-                    return true
-                }
             }
         }
         return false
@@ -826,20 +1086,9 @@ public enum PhotoSearchEngine {
             }
         }
         if !asset.sceneTags.isEmpty {
-            for tag in asset.sceneTags {
-                let lowerTag = lowercasedIfNeeded(tag)
-                if token.matchingSceneTags.contains(lowerTag)
-                    || containsCaseInsensitive(lowerTag, lowerNeedle: q, needleIsASCII: qASCII) {
-                    return true
-                }
-                if lowerTag.contains("_") {
-                    for part in lowerTag.split(separator: "_") {
-                        let s = String(part)
-                        if s == q || token.matchingSceneTags.contains(s) {
-                            return true
-                        }
-                    }
-                }
+            let allowPrefix = qASCII && token.matchingSceneTags.count == 1 && q.utf8.count >= 5
+            for tag in asset.sceneTags where sceneTagMatches(tag, token: token, allowPrefix: allowPrefix) {
+                return true
             }
         }
         return false

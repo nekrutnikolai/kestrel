@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import KestrelCore
 import OSLog
+import Vision
 
 /// Actor holding the lazily loaded 4-part BioCLIP encoder and species embedding bank for the active model pack.
 ///
@@ -521,22 +522,51 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         }
     }
 
-    /// Extracts fast (`~2 ms` on ANE) coarse Apple Vision biological and scene tags off `@MainActor`
-    /// so `PhotoSearchEngine` can match queries like `"bird"`, `"plant"`, `"animal"`, `"flower"`,
-    /// `"dog"`, or `"mountain"` immediately before full BioCLIP species inference runs.
+    /// Extracts fast on-device Apple Vision coarse scene, wildlife, human-presence, and everyday category tags
+    /// off `@MainActor` so `PhotoSearchEngine` can match queries like `"bird"`, `"plant"`, `"fungi"`,
+    /// `"person"`, `"building"`, `"vehicle"`, `"camp"`, `"trail"`, `"night"`, `"weather"`, `"food"`, or
+    /// `"document"` immediately before full BioCLIP species inference runs.
+    ///
+    /// Runs `VNClassifyImageRequest` and privacy-safe `VNDetectHumanRectanglesRequest` (`upperBodyOnly = false`,
+    /// no biometrics or identity matching) in a single shared `VNImageRequestHandler` pass with graceful
+    /// per-request fallback for synthetic or headless test frames.
     ///
     /// Args:
-    ///   preview: Tier 1 preview `CGImage` to classify with `VNClassifyImageRequest`.
+    ///   preview: Tier 1 preview `CGImage` to analyze.
     ///
     /// Returns:
-    ///   Deduplicated lowercase Vision scene identifiers (`confidence >= 0.10`, up to `12` primary labels)
-    ///   plus canonical biological rollup aliases (`"bird"`, `"plant"`, `"animal"`).
+    ///   Deduplicated lowercase Vision scene identifiers (`confidence >= 0.10`, up to `18` primary labels)
+    ///   followed by canonical biological, human-presence, and non-animal category rollups.
     public func extractCoarseSceneTags(from preview: CGImage) async -> [String] {
-        let cropExtractor = self.cropExtractor
-        return await Task.detached(priority: .utility) {
+        await Task.detached(priority: .utility) {
             if Task.isCancelled { return [] }
-            let signals = cropExtractor.analyzeVisionSignals(in: preview)
-            return Self.buildCoarseSceneTags(from: signals.labels)
+            let (labels, hasDetectedHuman): ([SceneClassification], Bool) = autoreleasepool {
+                let classifyRequest = VNClassifyImageRequest()
+                let humanRequest = VNDetectHumanRectanglesRequest()
+                humanRequest.upperBodyOnly = false
+                let handler = VNImageRequestHandler(cgImage: preview, options: [:])
+
+                do {
+                    try handler.perform([classifyRequest, humanRequest])
+                } catch {
+                    if classifyRequest.results == nil {
+                        try? handler.perform([classifyRequest])
+                    }
+                    if humanRequest.results == nil {
+                        try? handler.perform([humanRequest])
+                    }
+                }
+
+                let classifications = (classifyRequest.results ?? [])
+                    .filter { $0.confidence >= 0.10 }
+                    .sorted { $0.confidence > $1.confidence }
+                    .map { SceneClassification(identifier: $0.identifier.lowercased(), confidence: $0.confidence) }
+                let humanDetected = (humanRequest.results ?? []).contains {
+                    $0.confidence >= Self.minimumHumanDetectionConfidence
+                }
+                return (classifications, humanDetected)
+            }
+            return Self.buildCoarseSceneTags(from: labels, hasDetectedHuman: hasDetectedHuman)
         }.value
     }
 
@@ -556,8 +586,16 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         }.value
     }
 
+    private static let minimumHumanDetectionConfidence: Float = 0.65
+
+    private static let maxRawCoarseSceneTags: Int = 18
+
     private static let excludedBoilerplateVisionLabels: Set<String> = [
         "no_person", "nobody"
+    ]
+
+    private static let excludedArchitectureLabels: Set<String> = [
+        "barn_owl", "barn_swallow"
     ]
 
     private static let birdRollupFragments: [String] = [
@@ -590,14 +628,59 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         "marine_invertebrates", "marine_life"
     ]
 
-    /// Builds up to 12 confident lowercase Vision identifiers plus canonical `"bird"`, `"plant"`, and `"animal"` rollups.
+    private static let personRollupFragments: [String] = [
+        "person", "people", "human", "adult", "child", "baby", "toddler", "teen", "man", "woman",
+        "portrait", "selfie", "crowd", "hiker", "walker", "runner", "cyclist", "climber", "face",
+        "pedestrian", "backpacker"
+    ]
+
+    private static let architectureRollupFragments: [String] = [
+        "building", "architecture", "house", "cabin", "bridge", "tower", "skyscraper", "church",
+        "temple", "castle", "lighthouse", "barn", "structure", "shed", "hut"
+    ]
+
+    private static let vehicleRollupFragments: [String] = [
+        "vehicle", "car", "automobile", "truck", "van", "bus", "motorcycle", "bicycle", "bike",
+        "train", "airplane", "aircraft", "helicopter", "boat", "ship", "kayak", "canoe", "sailboat"
+    ]
+
+    private static let campRollupFragments: [String] = [
+        "tent", "camping", "campsite", "campfire", "backpack"
+    ]
+
+    private static let trailRollupFragments: [String] = [
+        "trail", "path", "hiking", "road", "street", "sidewalk", "boardwalk", "dirt_road"
+    ]
+
+    private static let nightRollupFragments: [String] = [
+        "night", "night_sky", "star", "stars", "moon", "aurora", "milky_way", "constellation"
+    ]
+
+    private static let weatherRollupFragments: [String] = [
+        "fog", "mist", "rain", "rainbow", "storm", "lightning", "cloud", "clouds", "overcast", "hail"
+    ]
+
+    private static let foodRollupFragments: [String] = [
+        "food", "meal", "dish", "drink", "beverage", "coffee", "tea", "fruit", "bread", "dessert", "picnic"
+    ]
+
+    private static let documentRollupFragments: [String] = [
+        "document", "text", "sign", "screenshot", "screen", "book", "paper", "map", "poster", "letter", "notebook"
+    ]
+
+    /// Builds up to 18 confident lowercase Vision identifiers plus canonical biological, human-presence,
+    /// and non-animal outdoor/everyday category rollups appended after the raw cap.
     ///
     /// Args:
     ///   labels: Sorted `SceneClassification` observations from `VNClassifyImageRequest`.
+    ///   hasDetectedHuman: `true` when `VNDetectHumanRectanglesRequest` detected a person at `>= 0.65` confidence.
     ///
     /// Returns:
     ///   Ordered, deduplicated array of lowercase scene/subject tags.
-    internal static func buildCoarseSceneTags(from labels: [SceneClassification]) -> [String] {
+    public static func buildCoarseSceneTags(
+        from labels: [SceneClassification],
+        hasDetectedHuman: Bool = false
+    ) -> [String] {
         var tags: [String] = []
         var seen = Set<String>()
 
@@ -611,38 +694,73 @@ public final class LiveSpeciesIDService: SpeciesIDService, Sendable {
         for id in confidentLabels {
             if seen.insert(id).inserted {
                 tags.append(id)
-                if tags.count >= 12 { break }
+                if tags.count >= maxRawCoarseSceneTags { break }
             }
         }
 
-        let matchesBird = confidentLabels.contains { id in
-            birdRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
-        }
-        let matchesPlant = confidentLabels.contains { id in
-            plantRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
-        }
-        let matchesAnimal = matchesBird || confidentLabels.contains { id in
-            faunaRollupFragments.contains { Self.identifier(id, matchesConcept: $0) }
+        func appendRollup(_ tag: String) {
+            if seen.insert(tag).inserted {
+                tags.append(tag)
+            }
         }
 
-        if matchesBird, seen.insert("bird").inserted {
-            tags.append("bird")
+        let matchesBird = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: birdRollupFragments) }
+        let matchesPlant = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: plantRollupFragments) }
+        let matchesFungi = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: fungiRollupFragments) }
+        let matchesAnimal = matchesBird || confidentLabels.contains { Self.identifierMatchesAny($0, concepts: faunaRollupFragments) }
+        let matchesPerson = hasDetectedHuman || confidentLabels.contains { Self.identifierMatchesAny($0, concepts: personRollupFragments) }
+        let matchesArchitecture = confidentLabels.contains { id in
+            guard !excludedArchitectureLabels.contains(id) else { return false }
+            if Self.identifierMatchesAny(id, concepts: birdRollupFragments)
+                || Self.identifierMatchesAny(id, concepts: faunaRollupFragments) {
+                return false
+            }
+            return Self.identifierMatchesAny(id, concepts: architectureRollupFragments)
         }
-        if matchesPlant, seen.insert("plant").inserted {
-            tags.append("plant")
+        let matchesVehicle = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: vehicleRollupFragments) }
+        let matchesCamp = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: campRollupFragments) }
+        let matchesTrail = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: trailRollupFragments) }
+        let matchesNight = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: nightRollupFragments) }
+        let matchesWeather = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: weatherRollupFragments) }
+        let matchesFood = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: foodRollupFragments) }
+        let matchesDocument = confidentLabels.contains { Self.identifierMatchesAny($0, concepts: documentRollupFragments) }
+
+        if matchesBird { appendRollup("bird") }
+        if matchesPlant { appendRollup("plant") }
+        if matchesFungi {
+            appendRollup("fungi")
+            appendRollup("mushroom")
         }
-        if matchesAnimal, seen.insert("animal").inserted {
-            tags.append("animal")
+        if matchesAnimal { appendRollup("animal") }
+        if matchesPerson {
+            appendRollup("person")
+            appendRollup("people")
         }
+        if matchesArchitecture {
+            appendRollup("architecture")
+            appendRollup("building")
+        }
+        if matchesVehicle { appendRollup("vehicle") }
+        if matchesCamp {
+            appendRollup("camp")
+            appendRollup("camping")
+        }
+        if matchesTrail { appendRollup("trail") }
+        if matchesNight { appendRollup("night") }
+        if matchesWeather { appendRollup("weather") }
+        if matchesFood { appendRollup("food") }
+        if matchesDocument { appendRollup("document") }
 
         return tags
     }
 
+    private static func identifierMatchesAny(_ identifier: String, concepts: [String]) -> Bool {
+        concepts.contains { Self.identifier(identifier, matchesConcept: $0) }
+    }
+
     private static func identifier(_ identifier: String, matchesConcept concept: String) -> Bool {
         if identifier == concept { return true }
-        if concept.count >= 4, identifier.contains(concept) { return true }
-        let tokens = identifier.split(separator: "_")
-        return tokens.contains { $0 == Substring(concept) }
+        return identifier.split(separator: "_").contains { $0 == Substring(concept) }
     }
 
     // MARK: - Operational Helpers

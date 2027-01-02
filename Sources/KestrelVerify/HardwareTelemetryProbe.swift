@@ -461,8 +461,10 @@ enum HardwareTelemetryProbe {
                 )
             )
 
-            // Warm 4-part Core ML ANE pipeline + species bank once so steady-state hardware execution is measured.
+            // Warm 4-part Core ML ANE pipeline + species bank + coarse Vision scene/human taggers once
+            // so steady-state hardware execution is measured.
             _ = try await liveSpecies.identifySpecies(for: asset, preview: sampleImage, neighborAssets: [])
+            _ = await liveSpecies.extractCoarseSceneTags(from: sampleImage)
 
             let clock = ContinuousClock()
             let tCoarse0 = clock.now

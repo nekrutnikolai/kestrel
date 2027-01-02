@@ -33,43 +33,131 @@ public struct TemporalGrouper: Sendable {
         guard !assets.isEmpty else { return [] }
 
         let sorted = assets.sorted(by: PhotoAsset.chronologicalOrder)
-        var buckets: [[PhotoAsset]] = []
-        var current: [PhotoAsset] = [sorted[0]]
 
-        for asset in sorted.dropFirst() {
-            let prev = current[current.count - 1]
-            if shouldGroupTogether(prev, asset) {
-                current.append(asset)
+        var autoIndexedAssets: [(index: Int, asset: PhotoAsset)] = []
+        var manualOrder: [String] = []
+        var manualBuckets: [String: (earliestIndex: Int, assets: [PhotoAsset])] = [:]
+
+        for (index, asset) in sorted.enumerated() {
+            if let manualID = asset.manualGroupID, !manualID.isEmpty {
+                if manualBuckets[manualID] != nil {
+                    manualBuckets[manualID]?.assets.append(asset)
+                } else {
+                    manualOrder.append(manualID)
+                    manualBuckets[manualID] = (earliestIndex: index, assets: [asset])
+                }
             } else {
-                buckets.append(current)
-                current = [asset]
+                autoIndexedAssets.append((index: index, asset: asset))
             }
         }
-        buckets.append(current)
+
+        var autoBuckets: [(earliestIndex: Int, assets: [PhotoAsset])] = []
+        if let firstAuto = autoIndexedAssets.first {
+            var currentStartIndex = firstAuto.index
+            var current: [PhotoAsset] = [firstAuto.asset]
+
+            for entry in autoIndexedAssets.dropFirst() {
+                let prev = current[current.count - 1]
+                if shouldGroupTogether(prev, entry.asset) {
+                    current.append(entry.asset)
+                } else {
+                    autoBuckets.append((earliestIndex: currentStartIndex, assets: current))
+                    currentStartIndex = entry.index
+                    current = [entry.asset]
+                }
+            }
+            autoBuckets.append((earliestIndex: currentStartIndex, assets: current))
+        }
 
         var seenIDs = Set<String>()
-        return buckets.enumerated().map { idx, bucket in
-            let kind: GroupKind = bucket.count > 1 ? .burst : .single
-            let recommendedID: String?
-            if bucket.count > 1 {
-                let scored = bucket.filter { $0.sharpnessScore != nil }
-                recommendedID = scored.max { ($0.sharpnessScore ?? 0) < ($1.sharpnessScore ?? 0) }?.id
-            } else {
-                recommendedID = nil
-            }
+        var positionedGroups: [(earliestIndex: Int, group: PhotoGroup)] = []
+        positionedGroups.reserveCapacity(manualOrder.count + autoBuckets.count)
 
-            let baseID = "group-\(bucket[0].id)"
-            let uniqueID = seenIDs.insert(baseID).inserted ? baseID : "\(baseID)-\(idx)"
+        // Reserve manual group IDs first so an auto-group ID can never shadow a user-assigned manual ID.
+        for (idx, manualID) in manualOrder.enumerated() {
+            guard let entry = manualBuckets[manualID] else { continue }
+            let bucket = entry.assets
+            let kind = resolvedManualGroupKind(for: bucket)
+            let recommendedID = recommendedAssetID(for: bucket, kind: kind)
+            let uniqueID = makeUniqueID(manualID, fallbackIndex: idx, seenIDs: &seenIDs)
 
-            return PhotoGroup(
-                id: uniqueID,
-                kind: kind,
-                assetIDs: bucket.map(\.id),
-                recommendedAssetID: recommendedID,
-                startDate: bucket.first?.metadata.captureDate,
-                endDate: bucket.last?.metadata.captureDate
-            )
+            positionedGroups.append((
+                earliestIndex: entry.earliestIndex,
+                group: PhotoGroup(
+                    id: uniqueID,
+                    kind: kind,
+                    assetIDs: bucket.map(\.id),
+                    recommendedAssetID: recommendedID,
+                    startDate: bucket.first?.metadata.captureDate,
+                    endDate: bucket.last?.metadata.captureDate
+                )
+            ))
         }
+
+        for (idx, entry) in autoBuckets.enumerated() {
+            let bucket = entry.assets
+            let kind: GroupKind = bucket.count > 1 ? .burst : .single
+            let recommendedID = recommendedAssetID(for: bucket, kind: kind)
+            let baseID = "group-\(bucket[0].id)"
+            let uniqueID = makeUniqueID(baseID, fallbackIndex: idx, seenIDs: &seenIDs)
+
+            positionedGroups.append((
+                earliestIndex: entry.earliestIndex,
+                group: PhotoGroup(
+                    id: uniqueID,
+                    kind: kind,
+                    assetIDs: bucket.map(\.id),
+                    recommendedAssetID: recommendedID,
+                    startDate: bucket.first?.metadata.captureDate,
+                    endDate: bucket.last?.metadata.captureDate
+                )
+            ))
+        }
+
+        positionedGroups.sort { $0.earliestIndex < $1.earliestIndex }
+        return positionedGroups.map(\.group)
+    }
+
+    private func resolvedManualGroupKind(for bucket: [PhotoAsset]) -> GroupKind {
+        guard bucket.count > 1 else { return .single }
+        var counts: [GroupKind: Int] = [:]
+        var order: [GroupKind] = []
+        for asset in bucket {
+            guard let overrideKind = asset.groupKindOverride else { continue }
+            if counts[overrideKind] == nil {
+                order.append(overrideKind)
+            }
+            counts[overrideKind, default: 0] += 1
+        }
+        var bestKind: GroupKind?
+        var bestCount = 0
+        for candidate in order {
+            let count = counts[candidate] ?? 0
+            if count > bestCount {
+                bestCount = count
+                bestKind = candidate
+            }
+        }
+        return bestKind ?? .burst
+    }
+
+    private func recommendedAssetID(for bucket: [PhotoAsset], kind: GroupKind) -> String? {
+        guard kind == .burst, bucket.count > 1 else { return nil }
+        let scored = bucket.filter { $0.sharpnessScore != nil }
+        return scored.max { ($0.sharpnessScore ?? 0) < ($1.sharpnessScore ?? 0) }?.id
+    }
+
+    private func makeUniqueID(_ baseID: String, fallbackIndex: Int, seenIDs: inout Set<String>) -> String {
+        if seenIDs.insert(baseID).inserted {
+            return baseID
+        }
+        var candidate = "\(baseID)-\(fallbackIndex)"
+        var extra = 1
+        while !seenIDs.insert(candidate).inserted {
+            candidate = "\(baseID)-\(fallbackIndex)-\(extra)"
+            extra += 1
+        }
+        return candidate
     }
 
     private func shouldGroupTogether(_ a: PhotoAsset, _ b: PhotoAsset) -> Bool {

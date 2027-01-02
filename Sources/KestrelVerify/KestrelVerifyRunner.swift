@@ -66,6 +66,8 @@ struct KestrelVerifyRunner {
             ("PhotoKitLibraryExportService non-destructive disk export, IPTC & XMP sidecar", testNonDestructiveExport),
             ("MasterImageEncoder opaque RGB efficiency & EXIF 35mm/TZ round-trip", testMasterImageEncoderFormatAndEXIFRoundTrip),
             ("Focus Stack persistence/hydration & Jump to Source Frames", testFocusStackPersistenceHydrationAndJumpToSource),
+            ("Combine/Split Groups persistence, MultiSignal lock, Undo/Redo & linked masters", testCombineAndSplitGroupsPersistenceAndUndo),
+            ("Human & non-animal Vision rollups, scene_tags_version migration & search safety", testHumanAndNonAnimalVisionTagsAndSearch),
             ("Hosted NSWindow mount & rapid uncached transition stability (no flash or zoom drift)", { try await KestrelUIExperienceChecks.testHostedWindowMountAndRapidTransitionStability() }),
             ("Gallery -> Loupe -> 2-Up locked Compare -> Triage keyboard user journey", { try await KestrelUIExperienceChecks.testGalleryLoupeCompareTriageJourney() }),
             ("Contextual Focus Stack & Panorama merges + Burst Species Undo/Redo & SQLite", { try await KestrelUIExperienceChecks.testContextualMergesAndBurstSpeciesUndoRedo() }),
@@ -2022,6 +2024,308 @@ struct KestrelVerifyRunner {
         try expect(state.selectedGroupID == "g-focus-src", "jumpToSourceFrames did not select source group")
         try expect(state.workspaceMode == .loupe, "jumpToSourceFrames did not switch to .loupe")
         return "Focus Stack persisted via MergedMasterArtifactStore, hydrated (coverage/preview/reference) & Jump to Source Frames -> .loupe OK"
+    }
+
+    @MainActor
+    static func testCombineAndSplitGroupsPersistenceAndUndo() async throws -> String {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kestrel-combine-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+        // Two bursts separated by 2 hours with a middle single shot (non-contiguous selection!).
+        let b1a = PhotoAsset(
+            id: "cb-1a", filename: "IMG_0001.RAF",
+            origin: .localFile(tempDir.appendingPathComponent("IMG_0001.RAF")),
+            metadata: EXIFMetadata(captureDate: t0, cameraModel: "X-T5", focalLengthMM: 50, isRAW: true),
+            sharpnessScore: 40.0
+        )
+        let b1b = PhotoAsset(
+            id: "cb-1b", filename: "IMG_0002.RAF",
+            origin: .localFile(tempDir.appendingPathComponent("IMG_0002.RAF")),
+            metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(0.3), cameraModel: "X-T5", focalLengthMM: 50, isRAW: true),
+            sharpnessScore: 88.0
+        )
+        let mid = PhotoAsset(
+            id: "cb-mid", filename: "IMG_0003.RAF",
+            origin: .localFile(tempDir.appendingPathComponent("IMG_0003.RAF")),
+            metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(3600), cameraModel: "X-T5", focalLengthMM: 100, isRAW: true)
+        )
+        let b2a = PhotoAsset(
+            id: "cb-2a", filename: "IMG_0004.RAF",
+            origin: .localFile(tempDir.appendingPathComponent("IMG_0004.RAF")),
+            metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(7200), cameraModel: "X-T5", focalLengthMM: 300, isRAW: true),
+            sharpnessScore: 60.0
+        )
+        let b2b = PhotoAsset(
+            id: "cb-2b", filename: "IMG_0005.RAF",
+            origin: .localFile(tempDir.appendingPathComponent("IMG_0005.RAF")),
+            metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(7200.4), cameraModel: "X-T5", focalLengthMM: 300, isRAW: true),
+            sharpnessScore: 95.0
+        )
+
+        let g1 = PhotoGroup(id: "g-cb-1", kind: .burst, assetIDs: [b1a.id, b1b.id], recommendedAssetID: b1b.id, startDate: b1a.metadata.captureDate, endDate: b1b.metadata.captureDate)
+        let gMid = PhotoGroup(id: "g-cb-mid", kind: .single, assetIDs: [mid.id], startDate: mid.metadata.captureDate, endDate: mid.metadata.captureDate)
+        let g2 = PhotoGroup(id: "g-cb-2", kind: .burst, assetIDs: [b2a.id, b2b.id], recommendedAssetID: b2b.id, startDate: b2a.metadata.captureDate, endDate: b2b.metadata.captureDate)
+
+        let catalogURL = tempDir.appendingPathComponent("combine-catalog.sqlite")
+        let catalog = try SidecarCatalog(databaseURL: catalogURL)
+
+        var services = MockKestrelServices.make()
+        services.catalogProvider = { catalog }
+        services.grouper = MultiSignalGroupingService()
+        let state = KestrelAppState(services: services)
+        defer { state.cancelAllBackgroundTasks() }
+        await state.bootstrap()
+
+        state.assets = [b1a, b1b, mid, b2a, b2b]
+        state.groups = [g1, gMid, g2]
+        state.selectedGroupID = g1.id
+        state.selectedGroupIDs = [g1.id, g2.id]
+        state.linkedMergedMastersByGroupID[g2.id] = MergedMasterRecord(
+            masterID: "mm-cb-2",
+            sourceGroupID: g2.id,
+            sourceAssetIDs: [b2a.id, b2b.id],
+            kind: .burst,
+            pixelWidth: 800,
+            pixelHeight: 600
+        )
+
+        // 1. Combine non-contiguous bursts (default inherits .burst, picks highest sharpness b2b).
+        guard let combined = state.combineSelectedGroups(as: nil) else {
+            throw CheckFailure(description: "combineSelectedGroups returned nil")
+        }
+        try expect(combined.id.hasPrefix("manual-"), "Expected manual- prefix ID, got \(combined.id)")
+        try expect(combined.kind == .burst, "Expected inherited .burst kind, got \(combined.kind)")
+        try expect(combined.assetIDs == [b1a.id, b1b.id, b2a.id, b2b.id], "Combined asset ordering mismatch")
+        try expect(combined.recommendedAssetID == b2b.id, "Expected highest-sharpness crown cb-2b, got \(combined.recommendedAssetID ?? "nil")")
+        try expect(state.isManuallyCombinedGroup(combined), "isManuallyCombinedGroup returned false after combine")
+        try expect(state.groups.count == 2, "Expected 2 groups after combining 2 of 3, got \(state.groups.count)")
+        try expect(state.linkedMergedMastersByGroupID[combined.id]?.id == "mm-cb-2", "Linked merged master was not re-keyed to combined group")
+        try expect(state.linkedMergedMastersByGroupID[g2.id] == nil, "Old linked master key should be cleared after re-key")
+
+        // Wait briefly for async WAL persist and verify SQLite state.
+        var persisted: [String: PersistedAssetState] = [:]
+        for _ in 0..<40 {
+            persisted = try await catalog.loadStates(for: [b1a.id, b1b.id, b2a.id, b2b.id])
+            if persisted.values.filter({ $0.manualGroupID == combined.id }).count == 4 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try expect(persisted.values.filter { $0.manualGroupID == combined.id }.count == 4, "Expected manual_group_id persisted for all 4 frames")
+        try expect(persisted[b1a.id]?.groupKindOverride == .burst, "Expected group_kind_override persisted as .burst")
+
+        // 2. Verify TemporalGrouper AND MultiSignalGroupingService keep manual group intact (and avoid ID collision).
+        let collidedAuto = PhotoAsset(
+            id: combined.id.replacingOccurrences(of: "group-", with: ""),
+            filename: "COLLIDE.RAF",
+            origin: .localFile(tempDir.appendingPathComponent("COLLIDE.RAF")),
+            metadata: EXIFMetadata(captureDate: t0.addingTimeInterval(10_000), cameraModel: "X-T5", focalLengthMM: 50, isRAW: true)
+        )
+        let manualMembers = [b1a, b1b, mid, b2a, b2b].map { asset -> PhotoAsset in
+            var copy = asset
+            if combined.assetIDs.contains(asset.id) {
+                copy.manualGroupID = combined.id
+                copy.groupKindOverride = .burst
+            }
+            return copy
+        } + [collidedAuto]
+
+        let tgGroups = TemporalGrouper(maxBurstGapSeconds: 2.0).group(assets: manualMembers)
+        let tgManual = tgGroups.first { $0.id == combined.id }
+        try expect(tgManual?.assetIDs == combined.assetIDs, "TemporalGrouper failed to preserve manual group")
+        try expect(tgManual?.recommendedAssetID == b2b.id, "TemporalGrouper lost sharpest crown on manual burst")
+        try expect(Set(tgGroups.map(\.id)).count == tgGroups.count, "TemporalGrouper produced duplicate group IDs")
+
+        let msNoPreview = await MultiSignalGroupingService().classifyGroups(assets: manualMembers, maxBurstGapSeconds: 2.0, loadPreview: nil)
+        try expect(msNoPreview.first(where: { $0.id == combined.id })?.assetIDs == combined.assetIDs, "MultiSignalGroupingService (no preview) dropped manual group")
+        try expect(Set(msNoPreview.map(\.id)).count == msNoPreview.count, "MultiSignalGroupingService (no preview) produced duplicate group IDs")
+
+        let tinyImg = MockKestrelServices.makePlaceholderImage(width: 64, height: 64, gray: 128)
+        let msWithPreview = await MultiSignalGroupingService().classifyGroups(
+            assets: manualMembers,
+            maxBurstGapSeconds: 2.0,
+            loadPreview: { _ in tinyImg }
+        )
+        try expect(msWithPreview.first(where: { $0.id == combined.id })?.assetIDs == combined.assetIDs, "MultiSignalGroupingService (with preview) dropped manual group")
+        try expect(Set(msWithPreview.map(\.id)).count == msWithPreview.count, "MultiSignalGroupingService (with preview) produced duplicate group IDs")
+
+        // 3. Undo combine -> restores 3 groups, clears manual_group_id in SQLite, re-keys master back to g2.
+        state.undoManager.undo()
+        try expect(state.groups.count == 3, "Undo combine should restore 3 groups, got \(state.groups.count)")
+        try expect(state.linkedMergedMastersByGroupID[g2.id]?.id == "mm-cb-2", "Undo combine should restore linked master key to g2")
+        for _ in 0..<40 {
+            persisted = try await catalog.loadStates(for: [b1a.id, b2b.id])
+            if persisted[b1a.id]?.manualGroupID == nil && persisted[b2b.id]?.manualGroupID == nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try expect(persisted[b1a.id]?.manualGroupID == nil && persisted[b2b.id]?.manualGroupID == nil, "Undo combine did not clear manual_group_id in SQLite")
+
+        // 4. Redo combine -> restores combined group, then Split Combined Group -> clears persistence & keeps master link.
+        state.undoManager.redo()
+        try expect(state.groups.count == 2, "Redo combine should restore 2 groups, got \(state.groups.count)")
+        guard let recombined = state.group(forID: combined.id) else {
+            throw CheckFailure(description: "Redo combine missing manual group")
+        }
+        let splitResult = state.splitCombinedGroup(recombined)
+        try expect(splitResult.count == 2, "Split combined group should yield 2 bursts, got \(splitResult.count)")
+        try expect(state.groups.count == 3, "Expected 3 total groups after split, got \(state.groups.count)")
+        guard let overlappingSplit = splitResult.first(where: { $0.assetIDs.contains(b2b.id) }) else {
+            throw CheckFailure(description: "Split missing second burst")
+        }
+        try expect(state.linkedMergedMastersByGroupID[overlappingSplit.id]?.id == "mm-cb-2", "Split should re-key linked master to overlapping child")
+        for _ in 0..<40 {
+            persisted = try await catalog.loadStates(for: [b1a.id, b2b.id])
+            if persisted[b1a.id]?.manualGroupID == nil && persisted[b1a.id]?.groupKindOverride == nil && persisted[b2b.id]?.manualGroupID == nil { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try expect(persisted[b1a.id]?.manualGroupID == nil && persisted[b1a.id]?.groupKindOverride == nil, "Split did not clear manual_group_id & group_kind_override in SQLite")
+
+        // 5. Undo split -> restores combined group & manual_group_id.
+        state.undoManager.undo()
+        try expect(state.groups.count == 2, "Undo split should restore 2 groups, got \(state.groups.count)")
+        guard let restoredCombined = state.group(forID: combined.id) else {
+            throw CheckFailure(description: "Undo split missing combined group")
+        }
+        try expect(state.isManuallyCombinedGroup(restoredCombined), "Undo split lost manual group status")
+        return "combine(non-contiguous) + SQLite manual_group_id + Temporal/MultiSignal lock + ID collision guard + Undo/Redo + Split OK"
+    }
+
+    static func testHumanAndNonAnimalVisionTagsAndSearch() async throws -> String {
+        // 1. Legacy SQLite migration: scene_tags='bird,animal' with no scene_tags_version column preserves tags while marking unindexed.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("kestrel-scenetag-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dbURL = dir.appendingPathComponent("legacy.sqlite")
+
+        var rawDB: OpaquePointer?
+        try expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK && rawDB != nil, "Failed creating legacy DB")
+        let legacyDDL = """
+        CREATE TABLE asset_state (
+            asset_id TEXT PRIMARY KEY NOT NULL,
+            pick_state TEXT NOT NULL DEFAULT 'undecided',
+            sharpness_score REAL,
+            species_label TEXT,
+            scene_tags TEXT,
+            updated_at REAL NOT NULL
+        );
+        INSERT INTO asset_state (asset_id, pick_state, scene_tags, updated_at) VALUES ('leg-1', 'picked', 'bird,animal', 1000.0);
+        """
+        try expect(sqlite3_exec(rawDB, legacyDDL, nil, nil, nil) == SQLITE_OK, "Failed seeding legacy scene_tags row")
+        sqlite3_close(rawDB)
+
+        let migratedCatalog = try SidecarCatalog(databaseURL: dbURL)
+        let legacyState = try await migratedCatalog.loadStates(for: ["leg-1"])["leg-1"]
+        try expect(legacyState?.sceneTags == ["bird", "animal"], "Legacy scene_tags must remain readable after migration")
+        try expect(legacyState?.sceneTagsSchemaVersion == 0, "Legacy row should migrate with scene_tags_version=0")
+        try expect(legacyState?.sceneTagsIndexed == false, "Legacy row must report sceneTagsIndexed=false to trigger refresh")
+        try expect(legacyState?.pickState == .picked, "Migration must preserve pick_state")
+
+        try await migratedCatalog.saveStatesBatch([
+            CatalogBatchWrite(
+                assetID: "leg-1",
+                sceneTagsUpdate: CatalogBatchWrite.makeSceneTagsUpdate(["bird", "animal", "person", "people"])
+            )
+        ])
+        let refreshedState = try await migratedCatalog.loadStates(for: ["leg-1"])["leg-1"]
+        try expect(refreshedState?.sceneTagsSchemaVersion == PhotoAsset.currentSceneTagsSchemaVersion, "Updated scene_tags did not bump schema version")
+        try expect(refreshedState?.sceneTagsIndexed == true, "Updated scene_tags must report sceneTagsIndexed=true")
+        try expect(refreshedState?.pickState == .picked, "Unchanged pickStateUpdate must preserve pick_state")
+
+        // 2. LiveSpeciesIDService rollup & false-positive checks.
+        let fungiTags = LiveSpeciesIDService.buildCoarseSceneTags(from: [SceneClassification(identifier: "toadstool", confidence: 0.85)])
+        try expect(fungiTags.contains("fungi") && fungiTags.contains("mushroom") && !fungiTags.contains("animal"), "Toadstool rollup mismatch: \(fungiTags)")
+
+        let humanLabelTags = LiveSpeciesIDService.buildCoarseSceneTags(from: [SceneClassification(identifier: "hiker", confidence: 0.80)])
+        try expect(humanLabelTags.contains("person") && humanLabelTags.contains("people"), "Hiker human rollup mismatch: \(humanLabelTags)")
+
+        let humanRectOnlyTags = LiveSpeciesIDService.buildCoarseSceneTags(from: [], hasDetectedHuman: true)
+        try expect(humanRectOnlyTags == ["person", "people"], "Human rectangle detection should emit person/people, got \(humanRectOnlyTags)")
+
+        let trapCases: [(label: String, forbidden: [String])] = [
+            ("surface", ["person", "people"]),
+            ("starling", ["night"]),
+            ("terrain", ["weather"]),
+            ("train", ["weather"]),
+            ("design", ["document"]),
+            ("content", ["camp", "camping"]),
+            ("roadrunner", ["trail"]),
+            ("barn_owl", ["building", "architecture"]),
+            ("house_sparrow", ["building", "architecture"]),
+            ("no_person", ["person", "people"]),
+            ("nobody", ["person", "people"])
+        ]
+        for tc in trapCases {
+            let emitted = LiveSpeciesIDService.buildCoarseSceneTags(from: [SceneClassification(identifier: tc.label, confidence: 0.90)])
+            for bad in tc.forbidden {
+                try expect(!emitted.contains(bad), "False rollup '\(bad)' emitted for '\(tc.label)': \(emitted)")
+            }
+        }
+        let nonAnimalPairs: [(label: String, expected: String)] = [
+            ("cabin", "building"),
+            ("kayak", "vehicle"),
+            ("tent", "camping"),
+            ("dirt_road", "trail"),
+            ("night_sky", "night"),
+            ("fog", "weather"),
+            ("coffee", "food"),
+            ("screenshot", "document")
+        ]
+        for pair in nonAnimalPairs {
+            let emitted = LiveSpeciesIDService.buildCoarseSceneTags(from: [SceneClassification(identifier: pair.label, confidence: 0.88)])
+            try expect(emitted.contains(pair.expected), "Expected rollup '\(pair.expected)' for '\(pair.label)', got \(emitted)")
+        }
+
+        // 3. PhotoSearchEngine queries & collision safety (including legacy no_person row).
+        // Use camera-style filenames so tests verify `sceneTags` rather than accidental filename substrings.
+        var sampleIndex = 0
+        func makeSearchSample(id: String, tags: [String]) -> (PhotoGroup, PhotoAsset) {
+            sampleIndex += 1
+            let cameraFile = String(format: "DSC%04d.RAF", sampleIndex)
+            let a = PhotoAsset(id: id, filename: cameraFile, origin: .localFile(dir.appendingPathComponent(cameraFile)), sceneTags: tags, sceneTagsIndexed: true)
+            let g = PhotoGroup(id: "g-\(id)", kind: .single, assetIDs: [id])
+            return (g, a)
+        }
+        let samples = [
+            makeSearchSample(id: "s-hiker", tags: ["hiker", "person", "people"]),
+            makeSearchSample(id: "s-portrait", tags: ["portrait", "face", "person", "people"]),
+            makeSearchSample(id: "s-noperson", tags: ["no_person", "nobody", "mountain"]),
+            makeSearchSample(id: "s-surface", tags: ["surface"]),
+            makeSearchSample(id: "s-starling", tags: ["starling", "bird", "animal"]),
+            makeSearchSample(id: "s-train", tags: ["train", "vehicle"]),
+            makeSearchSample(id: "s-street", tags: ["street", "trail"]),
+            makeSearchSample(id: "s-fungi", tags: ["toadstool", "fungi", "mushroom"]),
+            makeSearchSample(id: "s-cabin", tags: ["cabin", "architecture", "building"]),
+            makeSearchSample(id: "s-kayak", tags: ["kayak", "vehicle"]),
+            makeSearchSample(id: "s-fog", tags: ["fog", "weather"]),
+            makeSearchSample(id: "s-astro", tags: ["night_sky", "milky_way", "night"]),
+            makeSearchSample(id: "s-shot", tags: ["screenshot", "document"])
+        ]
+        let sGroups = samples.map(\.0)
+        let sAssets = Dictionary(uniqueKeysWithValues: samples.map { ($0.1.id, $0.1) })
+        func matchIDs(_ query: String) -> Set<String> {
+            let hits = PhotoSearchEngine.filterGroups(query: query, groups: sGroups, assetsByID: sAssets, predictionsByAssetID: [:])
+            return Set(hits.map(\.id))
+        }
+
+        try expect(matchIDs("people") == ["g-s-hiker", "g-s-portrait"], "Query 'people' mismatch: \(matchIDs("people"))")
+        try expect(matchIDs("human") == ["g-s-hiker", "g-s-portrait"], "Query 'human' mismatch: \(matchIDs("human"))")
+        try expect(matchIDs("hiker") == ["g-s-hiker"], "Query 'hiker' mismatch: \(matchIDs("hiker"))")
+        try expect(matchIDs("portrait") == ["g-s-portrait"], "Query 'portrait' mismatch: \(matchIDs("portrait"))")
+        try expect(!matchIDs("person").contains("g-s-noperson"), "Legacy 'no_person' must never match 'person'")
+        try expect(!matchIDs("face").contains("g-s-surface"), "'face' must not match 'surface'")
+        try expect(!matchIDs("star").contains("g-s-starling"), "'star' must not match 'starling'")
+        try expect(!matchIDs("rain").contains("g-s-train"), "'rain' must not match 'train'")
+        try expect(!matchIDs("tree").contains("g-s-street"), "'tree' must not match 'street'")
+        try expect(matchIDs("mushroom") == ["g-s-fungi"], "Query 'mushroom' mismatch")
+        try expect(matchIDs("cabin") == ["g-s-cabin"], "Query 'cabin' mismatch")
+        try expect(matchIDs("kayak") == ["g-s-kayak"], "Query 'kayak' mismatch")
+        try expect(matchIDs("fog") == ["g-s-fog"], "Query 'fog' mismatch")
+        try expect(matchIDs("night sky") == ["g-s-astro"], "Query 'night sky' mismatch")
+        try expect(matchIDs("milky way") == ["g-s-astro"], "Query 'milky way' mismatch")
+        try expect(matchIDs("screenshot") == ["g-s-shot"], "Query 'screenshot' mismatch")
+
+        return "scene_tags_version v0->v2 migration + human/fungi/non-animal rollups + zero substring/no_person traps OK"
     }
 
     /// Writes a synthetic JPEG with configurable EXIF orientation, timestamp, subseconds, and GPS fix date.

@@ -5354,6 +5354,521 @@ public final class KestrelAppState {
         }
     }
 
+    // MARK: - Manual Group Combine & Split
+
+    private struct ManualGroupAssetState: Sendable {
+        let manualGroupID: String?
+        let groupKindOverride: GroupKind?
+    }
+
+    private struct GroupSelectionSnapshot: Sendable {
+        let selectedGroupID: String?
+        let selectedGroupIDs: Set<String>
+        let groupSelectionAnchorID: String?
+        let selectedAssetID: String?
+    }
+
+    /// Returns `true` when every member of `group` exists, carries a non-empty `manualGroupID`,
+    /// and shares the exact same `manualGroupID`.
+    ///
+    /// Args:
+    ///   group: Target `PhotoGroup` to inspect.
+    ///
+    /// Returns:
+    ///   `true` if the group is a user-combined manual group.
+    public func isManuallyCombinedGroup(_ group: PhotoGroup) -> Bool {
+        guard !group.assetIDs.isEmpty else { return false }
+        var expectedManualID: String?
+        for assetID in group.assetIDs {
+            guard let item = asset(forID: assetID),
+                  let manualID = item.manualGroupID,
+                  !manualID.isEmpty else {
+                return false
+            }
+            if let expectedManualID {
+                if manualID != expectedManualID {
+                    return false
+                }
+            } else {
+                expectedManualID = manualID
+            }
+        }
+        return expectedManualID != nil
+    }
+
+    /// Combines all currently multi-selected groups in `groups` order into a single manually locked group.
+    ///
+    /// Args:
+    ///   explicitKind: Optional `GroupKind` override; when `nil`, inherits the shared non-`.single` kind
+    ///     of source groups or falls back to `.burst`.
+    ///
+    /// Returns:
+    ///   The newly created combined `PhotoGroup`, or `nil` when fewer than 2 live groups are selected.
+    @discardableResult
+    public func combineSelectedGroups(as explicitKind: GroupKind? = nil) -> PhotoGroup? {
+        guard selectedGroupIDs.count >= 2 else { return nil }
+        let selected = groups.filter { selectedGroupIDs.contains($0.id) }
+        guard selected.count >= 2 else { return nil }
+        return combineGroups(selected, as: explicitKind)
+    }
+
+    /// Combines two or more live groups into a single persistent manually locked group with full Undo/Redo,
+    /// linked merged-master preservation, and SQLite `manual_group_id` / `group_kind_override` persistence.
+    ///
+    /// Args:
+    ///   targetGroups: Candidate groups to combine (deduplicated and filtered to live `groups`).
+    ///   explicitKind: Optional `GroupKind` override; when `nil`, inherits the shared non-`.single` kind
+    ///     across `targetGroups` or falls back to `.burst`.
+    ///
+    /// Returns:
+    ///   The newly created combined `PhotoGroup`, or `nil` if fewer than 2 live groups/assets qualify.
+    @discardableResult
+    public func combineGroups(_ targetGroups: [PhotoGroup], as explicitKind: GroupKind? = nil) -> PhotoGroup? {
+        guard targetGroups.count >= 2 else { return nil }
+
+        var seenGroupIDs = Set<String>()
+        var indexedLiveGroups: [(index: Int, group: PhotoGroup)] = []
+        indexedLiveGroups.reserveCapacity(targetGroups.count)
+        for candidate in targetGroups {
+            guard seenGroupIDs.insert(candidate.id).inserted,
+                  let idx = groupIndex(forID: candidate.id),
+                  groups.indices.contains(idx) else {
+                continue
+            }
+            indexedLiveGroups.append((index: idx, group: groups[idx]))
+        }
+        guard indexedLiveGroups.count >= 2 else { return nil }
+        indexedLiveGroups.sort { $0.index < $1.index }
+        let liveTargetGroups = indexedLiveGroups.map(\.group)
+
+        var seenAssetIDs = Set<String>()
+        var memberAssets: [PhotoAsset] = []
+        for grp in liveTargetGroups {
+            for assetID in grp.assetIDs where seenAssetIDs.insert(assetID).inserted {
+                if let item = asset(forID: assetID) {
+                    memberAssets.append(item)
+                }
+            }
+        }
+        guard memberAssets.count >= 2 else { return nil }
+
+        memberAssets.sort(by: PhotoAsset.chronologicalOrder)
+        let combinedIDs = memberAssets.map(\.id)
+        let combinedIDSet = Set(combinedIDs)
+
+        let resolvedKind: GroupKind
+        if let explicitKind {
+            resolvedKind = explicitKind
+        } else {
+            let nonSingleKinds = Set(liveTargetGroups.compactMap { $0.kind == .single ? nil : $0.kind })
+            resolvedKind = nonSingleKinds.count == 1 ? nonSingleKinds.first! : .burst
+        }
+
+        let recommendedAssetID: String?
+        if resolvedKind == .burst {
+            let sharpest = memberAssets
+                .compactMap { item -> (id: String, score: Double)? in
+                    guard let score = item.sharpnessScore else { return nil }
+                    return (item.id, score)
+                }
+                .max { $0.score < $1.score }?.id
+            if let sharpest {
+                recommendedAssetID = sharpest
+            } else {
+                recommendedAssetID = liveTargetGroups
+                    .compactMap(\.recommendedAssetID)
+                    .first(where: { combinedIDSet.contains($0) })
+            }
+        } else {
+            recommendedAssetID = nil
+        }
+
+        let combinedGroup = PhotoGroup(
+            id: "manual-\(UUID().uuidString.lowercased())",
+            kind: resolvedKind,
+            assetIDs: combinedIDs,
+            recommendedAssetID: recommendedAssetID,
+            startDate: memberAssets.first?.metadata.captureDate,
+            endDate: memberAssets.last?.metadata.captureDate,
+            customTitle: liveTargetGroups.compactMap(\.customTitle).first
+        )
+
+        var nextAssetStates: [String: ManualGroupAssetState] = [:]
+        nextAssetStates.reserveCapacity(combinedIDs.count)
+        for assetID in combinedIDs {
+            nextAssetStates[assetID] = ManualGroupAssetState(
+                manualGroupID: combinedGroup.id,
+                groupKindOverride: resolvedKind
+            )
+        }
+
+        let bestMasterSourceID = bestOverlappingMasterSourceGroupID(
+            among: liveTargetGroups,
+            targetAssetIDSet: combinedIDSet
+        )
+        let masterRekey: (from: String, to: String)? = bestMasterSourceID.map { ($0, combinedGroup.id) }
+
+        let nextAssetID = selectedAssetID.flatMap { combinedIDSet.contains($0) ? $0 : nil }
+            ?? combinedGroup.primaryAssetID
+        let nextSelection = GroupSelectionSnapshot(
+            selectedGroupID: combinedGroup.id,
+            selectedGroupIDs: [combinedGroup.id],
+            groupSelectionAnchorID: combinedGroup.id,
+            selectedAssetID: nextAssetID
+        )
+
+        let actionName = "Combine \(liveTargetGroups.count) Groups"
+        let hudMessage = "Combined \(combinedGroup.count) Photos as \(resolvedKind.displayName)"
+        let undoHUDMessage = "Undid \(actionName)"
+        let scoreGroupID: String? = (resolvedKind == .burst && recommendedAssetID == nil) ? combinedGroup.id : nil
+
+        applyGroupTopologyTransition(
+            removedGroupIDs: Set(liveTargetGroups.map(\.id)),
+            insertedGroups: [combinedGroup],
+            orderedAssetIDs: combinedIDs,
+            assetStates: nextAssetStates,
+            lockedAssetIDs: combinedIDSet,
+            masterRekey: masterRekey,
+            restoreExcludedSlices: nil,
+            selection: nextSelection,
+            actionName: actionName,
+            hudMessage: hudMessage,
+            undoHUDMessage: undoHUDMessage,
+            redoHUDMessage: hudMessage,
+            scoreIfUnrankedBurstGroupID: scoreGroupID
+        )
+
+        return combinedGroup
+    }
+
+    /// Splits a manually combined group back into temporal groups, clearing `manual_group_id` and
+    /// `group_kind_override` in memory and SQLite, preserving sharpness scores and linked merged masters,
+    /// and registering full Undo/Redo.
+    ///
+    /// Args:
+    ///   group: Target manually combined `PhotoGroup` to split.
+    ///
+    /// Returns:
+    ///   The resulting split `PhotoGroup` entries, or an empty array if `group` is not eligible.
+    @discardableResult
+    public func splitCombinedGroup(_ group: PhotoGroup) -> [PhotoGroup] {
+        guard let idx = groupIndex(forID: group.id), groups.indices.contains(idx) else {
+            return []
+        }
+        let liveGroup = groups[idx]
+        let memberAssets = liveGroup.assetIDs.compactMap { asset(forID: $0) }
+        guard memberAssets.contains(where: { !($0.manualGroupID?.isEmpty ?? true) }) else {
+            return []
+        }
+
+        let clearedMembers = memberAssets.map { item -> PhotoAsset in
+            var copy = item
+            copy.manualGroupID = nil
+            copy.groupKindOverride = nil
+            return copy
+        }
+        let splitGroups = TemporalGrouper(maxBurstGapSeconds: burstMaxGapSeconds).group(assets: clearedMembers)
+        guard !splitGroups.isEmpty else { return [] }
+
+        let memberIDs = memberAssets.map(\.id)
+        var nextAssetStates: [String: ManualGroupAssetState] = [:]
+        nextAssetStates.reserveCapacity(memberIDs.count)
+        for assetID in memberIDs {
+            nextAssetStates[assetID] = ManualGroupAssetState(
+                manualGroupID: nil,
+                groupKindOverride: nil
+            )
+        }
+
+        let masterRekey: (from: String, to: String)?
+        if hasMergedMasterState(for: liveGroup.id),
+           let bestChildID = bestSplitChildGroupID(for: liveGroup, among: splitGroups),
+           bestChildID != liveGroup.id {
+            masterRekey = (liveGroup.id, bestChildID)
+        } else {
+            masterRekey = nil
+        }
+
+        let targetChild = selectedAssetID.flatMap { activeID in
+            splitGroups.first(where: { $0.assetIDs.contains(activeID) })
+        } ?? splitGroups[0]
+        let nextAssetID = selectedAssetID.flatMap { targetChild.assetIDs.contains($0) ? $0 : nil }
+            ?? targetChild.primaryAssetID
+        let nextSelection = GroupSelectionSnapshot(
+            selectedGroupID: targetChild.id,
+            selectedGroupIDs: [targetChild.id],
+            groupSelectionAnchorID: targetChild.id,
+            selectedAssetID: nextAssetID
+        )
+
+        let actionName = "Split Combined Group"
+        let hudMessage = "Split Combined Group into \(splitGroups.count)"
+        let undoHUDMessage = "Undid \(actionName)"
+        let scoreGroupID: String? = (targetChild.kind == .burst && targetChild.recommendedAssetID == nil)
+            ? targetChild.id
+            : nil
+
+        applyGroupTopologyTransition(
+            removedGroupIDs: [liveGroup.id],
+            insertedGroups: splitGroups,
+            orderedAssetIDs: memberIDs,
+            assetStates: nextAssetStates,
+            lockedAssetIDs: [],
+            masterRekey: masterRekey,
+            restoreExcludedSlices: nil,
+            selection: nextSelection,
+            actionName: actionName,
+            hudMessage: hudMessage,
+            undoHUDMessage: undoHUDMessage,
+            redoHUDMessage: hudMessage,
+            scoreIfUnrankedBurstGroupID: scoreGroupID
+        )
+
+        return splitGroups
+    }
+
+    private func hasMergedMasterState(for groupID: String) -> Bool {
+        let workflow = ContextualWorkflowController.shared(for: self)
+        return focusStackResults[groupID] != nil
+            || panoramaResults[groupID] != nil
+            || linkedMergedMastersByGroupID[groupID] != nil
+            || savedMasterIdentifierByGroupID[groupID] != nil
+            || unsavedMergedGroupIDs.contains(groupID)
+            || excludedFocusSliceIDs[groupID] != nil
+            || workflow.hiddenMergedGroupIDs.contains(groupID)
+    }
+
+    private func bestOverlappingMasterSourceGroupID(
+        among sourceGroups: [PhotoGroup],
+        targetAssetIDSet: Set<String>
+    ) -> String? {
+        var bestID: String?
+        var bestOverlap = -1
+        var bestCreatedAt: Date = .distantPast
+        for grp in sourceGroups where hasMergedMasterState(for: grp.id) {
+            let candidateIDs = linkedMergedMastersByGroupID[grp.id]?.sourceAssetIDs ?? grp.assetIDs
+            var overlap = 0
+            for id in candidateIDs where targetAssetIDSet.contains(id) {
+                overlap += 1
+            }
+            if overlap == 0 && linkedMergedMastersByGroupID[grp.id] != nil {
+                for id in grp.assetIDs where targetAssetIDSet.contains(id) {
+                    overlap += 1
+                }
+            }
+            let createdAt = linkedMergedMastersByGroupID[grp.id]?.createdAt ?? .distantPast
+            if bestID == nil
+                || overlap > bestOverlap
+                || (overlap == bestOverlap && createdAt > bestCreatedAt) {
+                bestID = grp.id
+                bestOverlap = overlap
+                bestCreatedAt = createdAt
+            }
+        }
+        return bestID
+    }
+
+    private func bestSplitChildGroupID(
+        for sourceGroup: PhotoGroup,
+        among splitGroups: [PhotoGroup]
+    ) -> String? {
+        guard let first = splitGroups.first else { return nil }
+        let candidateSet = Set(linkedMergedMastersByGroupID[sourceGroup.id]?.sourceAssetIDs ?? sourceGroup.assetIDs)
+        var bestID = first.id
+        var bestOverlap = -1
+        for child in splitGroups {
+            var overlap = 0
+            for id in child.assetIDs where candidateSet.contains(id) {
+                overlap += 1
+            }
+            if overlap > bestOverlap {
+                bestOverlap = overlap
+                bestID = child.id
+            }
+        }
+        if bestOverlap == 0 {
+            let sourceSet = Set(sourceGroup.assetIDs)
+            for child in splitGroups {
+                var overlap = 0
+                for id in child.assetIDs where sourceSet.contains(id) {
+                    overlap += 1
+                }
+                if overlap > bestOverlap {
+                    bestOverlap = overlap
+                    bestID = child.id
+                }
+            }
+        }
+        return bestID
+    }
+
+    private func applyGroupTopologyTransition(
+        removedGroupIDs: Set<String>,
+        insertedGroups: [PhotoGroup],
+        orderedAssetIDs: [String],
+        assetStates: [String: ManualGroupAssetState],
+        lockedAssetIDs: Set<String>,
+        masterRekey: (from: String, to: String)?,
+        restoreExcludedSlices: Set<String>?,
+        selection: GroupSelectionSnapshot,
+        actionName: String,
+        hudMessage: String,
+        undoHUDMessage: String,
+        redoHUDMessage: String,
+        scoreIfUnrankedBurstGroupID: String?
+    ) {
+        let previousRemovedGroups = groups.filter { removedGroupIDs.contains($0.id) }
+        var previousAssetStates: [String: ManualGroupAssetState] = [:]
+        previousAssetStates.reserveCapacity(orderedAssetIDs.count)
+        var previousLockedAssetIDs = Set<String>()
+        for id in orderedAssetIDs {
+            let item = asset(forID: id)
+            previousAssetStates[id] = ManualGroupAssetState(
+                manualGroupID: item?.manualGroupID,
+                groupKindOverride: item?.groupKindOverride
+            )
+            if userLockedGroupAssetIDs.contains(id) {
+                previousLockedAssetIDs.insert(id)
+            }
+        }
+        let previousSelection = GroupSelectionSnapshot(
+            selectedGroupID: selectedGroupID,
+            selectedGroupIDs: selectedGroupIDs,
+            groupSelectionAnchorID: groupSelectionAnchorID,
+            selectedAssetID: selectedAssetID
+        )
+        let capturedExcludedSlices: Set<String>? = masterRekey.flatMap { excludedFocusSliceIDs[$0.from] }
+
+        func earliestAssetIndex(of grp: PhotoGroup) -> Int {
+            var minIdx = Int.max
+            for id in grp.assetIDs {
+                if let idx = assetIndexByID[id], idx < minIdx {
+                    minIdx = idx
+                }
+            }
+            return minIdx
+        }
+
+        let survivingGroups = groups.filter { !removedGroupIDs.contains($0.id) }
+        let sortedInserted = insertedGroups
+            .enumerated()
+            .sorted { lhs, rhs in
+                let leftIdx = earliestAssetIndex(of: lhs.element)
+                let rightIdx = earliestAssetIndex(of: rhs.element)
+                if leftIdx != rightIdx {
+                    return leftIdx < rightIdx
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
+
+        var mergedGroups: [PhotoGroup] = []
+        mergedGroups.reserveCapacity(survivingGroups.count + sortedInserted.count)
+        var surviveIdx = 0
+        var insertIdx = 0
+        while surviveIdx < survivingGroups.count && insertIdx < sortedInserted.count {
+            if earliestAssetIndex(of: sortedInserted[insertIdx]) < earliestAssetIndex(of: survivingGroups[surviveIdx]) {
+                mergedGroups.append(sortedInserted[insertIdx])
+                insertIdx += 1
+            } else {
+                mergedGroups.append(survivingGroups[surviveIdx])
+                surviveIdx += 1
+            }
+        }
+        if surviveIdx < survivingGroups.count {
+            mergedGroups.append(contentsOf: survivingGroups[surviveIdx...])
+        }
+        if insertIdx < sortedInserted.count {
+            mergedGroups.append(contentsOf: sortedInserted[insertIdx...])
+        }
+
+        let finalGroups = sanitizeGroupsAgainstLiveAssets(mergedGroups)
+        setGroupsAsSystemUpdate(finalGroups)
+
+        var batchWrites: [CatalogBatchWrite] = []
+        batchWrites.reserveCapacity(orderedAssetIDs.count)
+        mutateAssetsInPlace(ids: orderedAssetIDs, invalidatesFilters: true) { item in
+            guard let nextState = assetStates[item.id] else { return }
+            item.manualGroupID = nextState.manualGroupID
+            item.groupKindOverride = nextState.groupKindOverride
+            batchWrites.append(
+                CatalogBatchWrite(
+                    assetID: item.id,
+                    groupKindOverrideUpdate: .set(nextState.groupKindOverride),
+                    manualGroupIDUpdate: .set(nextState.manualGroupID)
+                )
+            )
+        }
+
+        for id in orderedAssetIDs {
+            if lockedAssetIDs.contains(id) {
+                userLockedGroupAssetIDs.insert(id)
+            } else {
+                userLockedGroupAssetIDs.remove(id)
+            }
+        }
+
+        if let masterRekey {
+            rekeyMergedMasterState(from: masterRekey.from, to: masterRekey.to)
+            if let restoreExcludedSlices {
+                excludedFocusSliceIDs[masterRekey.to] = restoreExcludedSlices
+            }
+        }
+
+        do {
+            isUpdatingMultiSelectionInternally = true
+            defer { isUpdatingMultiSelectionInternally = false }
+            let liveSelectedGroupID = selection.selectedGroupID.flatMap { groupIndexByID[$0] != nil ? $0 : nil }
+            let liveSelectedGroupIDs = selection.selectedGroupIDs.filter { groupIndexByID[$0] != nil }
+            let liveAnchorID = selection.groupSelectionAnchorID.flatMap { groupIndexByID[$0] != nil ? $0 : nil }
+            selectedGroupID = liveSelectedGroupID
+            if let nextAssetID = selection.selectedAssetID, assetIndexByID[nextAssetID] != nil {
+                if selectedAssetID != nextAssetID {
+                    selectAsset(id: nextAssetID)
+                }
+            } else {
+                selectedAssetID = selection.selectedAssetID
+            }
+            selectedGroupID = liveSelectedGroupID
+            selectedGroupIDs = liveSelectedGroupIDs
+            groupSelectionAnchorID = liveAnchorID
+        }
+
+        if let scoreGroupID = scoreIfUnrankedBurstGroupID,
+           selectedGroupID == scoreGroupID,
+           let grp = group(forID: scoreGroupID),
+           grp.kind == .burst,
+           grp.recommendedAssetID == nil {
+            ensureSelectedGroupScoredIfNeeded()
+        }
+
+        showTransientHUD(hudMessage)
+        persistFeedbackAndBatchWrites(batchWrites: batchWrites, feedbackRecords: [])
+
+        let inverseMasterRekey: (from: String, to: String)? = masterRekey.map { ($0.to, $0.from) }
+        let inverseRemovedIDs = Set(sortedInserted.map(\.id))
+
+        undoManager.setActionName(actionName)
+        undoManager.registerUndo(withTarget: self) { target in
+            let nextHUD = target.undoManager.isRedoing ? redoHUDMessage : undoHUDMessage
+            target.applyGroupTopologyTransition(
+                removedGroupIDs: inverseRemovedIDs,
+                insertedGroups: previousRemovedGroups,
+                orderedAssetIDs: orderedAssetIDs,
+                assetStates: previousAssetStates,
+                lockedAssetIDs: previousLockedAssetIDs,
+                masterRekey: inverseMasterRekey,
+                restoreExcludedSlices: capturedExcludedSlices,
+                selection: previousSelection,
+                actionName: actionName,
+                hudMessage: nextHUD,
+                undoHUDMessage: undoHUDMessage,
+                redoHUDMessage: redoHUDMessage,
+                scoreIfUnrankedBurstGroupID: nil
+            )
+        }
+    }
+
     /// Flags a wildlife species misidentification on `asset` (and optionally its owning group),
     /// clearing the wildlife ID when `correctedSpecies` is `nil`/blank or updating to `correctedSpecies`
     /// (promoting a matching alternative `SpeciesCandidate` when present), with Undo/Redo,
@@ -7217,6 +7732,14 @@ public final class KestrelAppState {
             return
         }
 
+        let manualLockedIDs = visibleLoaded.compactMap { item -> String? in
+            guard let manualID = item.manualGroupID, !manualID.isEmpty else { return nil }
+            return item.id
+        }
+        if !manualLockedIDs.isEmpty {
+            self.userLockedGroupAssetIDs.formUnion(manualLockedIDs)
+        }
+
         let grouper = services.grouper
         let gapSeconds = burstMaxGapSeconds
 
@@ -7345,7 +7868,10 @@ public final class KestrelAppState {
 
                 for ep in chunk.episodes {
                     guard ep.isMultiFrameCandidate else { continue }
-                    guard ep.initialAssetIDs.allSatisfy({ !self.userLockedGroupAssetIDs.contains($0) }) else {
+                    guard ep.initialAssetIDs.allSatisfy({ id in
+                        !self.userLockedGroupAssetIDs.contains(id)
+                            && (self.asset(forID: id)?.manualGroupID?.isEmpty ?? true)
+                    }) else {
                         continue
                     }
                     let liveEpisodeAssets: [PhotoAsset] = ep.initialAssetIDs.compactMap { id in
@@ -7503,7 +8029,10 @@ public final class KestrelAppState {
         var unlockedLiveAssetIDs = Set<String>()
         for batch in pendingBatches {
             for ep in batch.episodes {
-                guard ep.initialAssetIDs.allSatisfy({ !userLockedGroupAssetIDs.contains($0) }) else {
+                guard ep.initialAssetIDs.allSatisfy({ id in
+                    !userLockedGroupAssetIDs.contains(id)
+                        && (asset(forID: id)?.manualGroupID?.isEmpty ?? true)
+                }) else {
                     continue
                 }
                 for id in ep.initialAssetIDs where assetIndexByID[id] != nil && !currentStagedIDs.contains(id) {
@@ -8157,6 +8686,9 @@ public final class KestrelAppState {
                     }
                     if let groupOverride = state.groupKindOverride {
                         copy.groupKindOverride = groupOverride
+                    }
+                    if let manualGroupID = state.manualGroupID, !manualGroupID.isEmpty {
+                        copy.manualGroupID = manualGroupID
                     }
                 }
                 return copy
